@@ -3,7 +3,7 @@ import { Ed25519Keypair } from "@peerbit/crypto";
 import { expect } from "chai";
 import sinon from "sinon";
 import { createEntry } from "../src/entry-create.js";
-import type { Entry } from "../src/entry.js";
+import { Entry } from "../src/entry.js";
 import { Log } from "../src/log.js";
 
 const deferred = <T = void>() => {
@@ -64,10 +64,15 @@ describe("join caller cancellation", () => {
 	const join = (entries: Entry<Uint8Array>[], signal?: AbortSignal) =>
 		target.join(entries, { signal });
 
-	const prepareBatch = async () => {
+	const prepareBatch = async (changed?: string[]) => {
 		const identity = target.identity;
 		await target.close();
-		await target.open(store, identity, { nativeGraph: true });
+		await target.open(store, identity, {
+			nativeGraph: true,
+			onChange: ({ added }) => {
+				for (const { entry } of added) changed?.push(entry.hash);
+			},
+		});
 		const root = await createEntry({
 			store: sourceStore,
 			identity: source.identity,
@@ -230,6 +235,204 @@ describe("join caller cancellation", () => {
 		expect(await target.has(middle.hash)).to.equal(false);
 		expect(await target.has(head.hash)).to.equal(false);
 	});
+
+	for (const route of ["entries", "facts"] as const) {
+		for (const duplicate of ["during planning", "within input"] as const) {
+			it(`counts and publishes each hash once for overlapping ${route} ${duplicate}`, async () => {
+				const changed: string[] = [];
+				const entries = await prepareBatch(changed);
+				const expected = entries.map((entry) => entry.hash);
+				// Separate deliveries own distinct prepared blocks for the same CID.
+				await sourceStore.put(Entry.getPreparedStorageBytes(entries[0]!)!);
+				const copy = await Entry.fromMultihash<Uint8Array>(
+					sourceStore,
+					expected[0]!,
+				);
+				if (duplicate === "within input") {
+					entries.push(copy);
+				} else {
+					const plan = target.entryIndex.planJoinBatch.bind(target.entryIndex);
+					sinon
+						.stub(target.entryIndex, "planJoinBatch")
+						.callThrough()
+						.onFirstCall()
+						.callsFake(async (...args) => {
+							const snapshot = await plan(...args);
+							await target.join([copy]);
+							return snapshot;
+						});
+				}
+				const options = {
+					signal: new AbortController().signal,
+					__peerbitBatchIndependent: true,
+					__peerbitEntriesAlreadyMissing: true,
+					__peerbitDeferIndexWrite: true,
+					__peerbitCanAppendAlreadyValidated: true,
+					__peerbitOnJoinCommitted: () => {},
+				};
+				const joined =
+					route === "facts" &&
+					(await target["joinPreparedAppendFactsBatch"](
+						entries.map((entry) => ({
+							hash: entry.hash,
+							meta: entry.meta,
+							bytes: Entry.getPreparedStorageBytes(entry)!,
+							byteLength: entry.size,
+							getShallowEntry: (head = true) => entry.toShallow(head),
+							materializeEntry: () => entry,
+						})),
+						options,
+					));
+				if (!joined) await target.join(entries, options);
+				expect(target.length).to.equal(expected.length);
+				expect(changed).to.have.members(expected);
+				expect(
+					(await target.getHeads().all()).map((entry) => entry.hash),
+				).to.have.members(expected);
+			});
+		}
+	}
+
+	it("admits a waiting follower when native validation declines the prepared join", async () => {
+		const bytes = (await sourceStore.get(root.hash))!;
+		const decision = deferred<boolean>();
+		cleanup.push(() => decision.resolve(false));
+		const owner = target["joinPreparedAppendFactsBatch"](
+			[{ hash: root.hash, meta: root.meta, bytes, byteLength: bytes.length }],
+			{
+				__peerbitCanAppendAlreadyValidated: true,
+				__peerbitNativePreparedJoinCommitValidatesPlan: true,
+				__peerbitNativePreparedJoinCommit: () => decision.promise,
+			},
+		);
+		const borrowed = sinon.spy(target as any, "waitForBorrowedJoin");
+		const changed: string[] = [];
+		const follower = target.join([root], {
+			onChange: ({ added }) => {
+				for (const { entry } of added) changed.push(entry.hash);
+			},
+		});
+		await turn();
+		expect(borrowed.calledOnce).to.equal(true);
+		decision.resolve(false);
+		expect(await owner).to.equal(false);
+		await follower;
+		expect(changed).to.deep.equal([root.hash]);
+		expect(await target.has(root.hash)).to.equal(true);
+	});
+
+	it("leaves prepared bytes intact if cancelled while waiting for ownership", async () => {
+		const entries = await prepareBatch();
+		const index = target.entryIndex;
+		const lease = await index.acquireHashMutationLocks([entries[0]!.hash]);
+		const acquire = sinon.spy(index, "acquireHashMutationLocks");
+		const controller = new AbortController();
+		const options = {
+			signal: controller.signal,
+			__peerbitBatchIndependent: true,
+		};
+		const joining = outcome(target.join(entries, options));
+		try {
+			await turn();
+			expect(acquire.calledOnce).to.equal(true);
+			controller.abort(new Error("left while waiting"));
+		} finally {
+			index.releaseHashMutationLocks(lease);
+		}
+		expect((await joining).error).to.equal(controller.signal.reason);
+		expect(target.length).to.equal(0);
+		expect(entries.every((entry) => Entry.hasPreparedBlock(entry))).to.equal(
+			true,
+		);
+	});
+
+	it("borrows a parent admitted while its remote block was being fetched", async () => {
+		const parent = holdParent(root.hash);
+		const lease = await target.entryIndex.acquireHashMutationLocks([root.hash]);
+		const changed: string[] = [];
+		const options = {
+			onChange: ({ added }: { added: { entry: Entry<Uint8Array> }[] }) => {
+				for (const { entry } of added) changed.push(entry.hash);
+			},
+		};
+		const child = target.join([middle], options);
+		let owner: Promise<void>;
+		try {
+			await parent.entered;
+			owner = target.join([root], options);
+			await turn();
+			parent.release.resolve();
+			await turn();
+		} finally {
+			target.entryIndex.releaseHashMutationLocks(lease);
+		}
+		await Promise.all([child, owner]);
+		expect(changed).to.deep.equal([root.hash, middle.hash]);
+	});
+
+	it("uses its own references when the parent owner cannot fetch an ancestor", async () => {
+		const parent = holdParent(middle.hash);
+		const missing = deferred<Uint8Array | undefined>();
+		const entered = deferred();
+		parent.stub.withArgs(root.hash, sinon.match.has("remote")).callsFake(() => {
+			entered.resolve();
+			return missing.promise;
+		});
+		cleanup.push(() => missing.resolve(undefined));
+		const child = target.join([{ entry: head, references: [root] }]);
+		await parent.entered;
+		const owner = join([middle]);
+		await entered.promise;
+		const borrowed = sinon.spy(target as any, "waitForBorrowedJoin");
+		parent.release.resolve();
+		await turn();
+		expect(borrowed.calledOnce).to.equal(true);
+		missing.resolve(undefined);
+		await Promise.all([child, owner]);
+		expect((await target.toArray()).map((e) => e.hash)).to.deep.equal([
+			root.hash,
+			middle.hash,
+			head.hash,
+		]);
+	});
+
+	it("does not admit a descendant through an unresolved ancestor", async () => {
+		sinon.stub(store, "get").resolves(undefined);
+		await target.join([{ entry: head, references: [middle] }]);
+		expect(target.length).to.equal(0);
+	});
+
+	for (const phase of ["commit", "callback"]) {
+		it(`lets a parent change callback join a child waiting during ${phase}`, async () => {
+			const gate = holdParent(root.hash);
+			const controller = new AbortController();
+			const child = outcome(join([middle], controller.signal));
+			await gate.entered;
+			const borrowed = sinon.spy(target as any, "waitForBorrowedJoin");
+			const options = {
+				__peerbitOnJoinCommitted: async () => {
+					if (phase !== "commit") return;
+					gate.release.resolve();
+					await turn();
+					expect(borrowed.calledOnce).to.equal(true);
+					expect(target.length).to.equal(1);
+				},
+				onChange: async () => {
+					if (phase === "callback") gate.release.resolve();
+					await join([middle]);
+				},
+			};
+			const owner = target.join([root], options);
+			// Break a wait cycle on test failure so teardown can still drain.
+			cleanup.push(async () => {
+				controller.abort();
+				await owner;
+			});
+			await owner;
+			expect((await child).error).to.equal(undefined);
+			expect(target.length).to.equal(2);
+		});
+	}
 
 	it("does not admit a prepared batch after cancelled planning drains", async () => {
 		const [root, middle] = await prepareBatch();
