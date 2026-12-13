@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.0.52
+
+### Patch Changes
+
+- Updated dependencies [[`e036500`](https://github.com/dao-xyz/peerbit/commit/e03650034269ff287914b75a40b6bf06a7a2554b), [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600), [`0bbc5e5`](https://github.com/dao-xyz/peerbit/commit/0bbc5e5f2c107ad37fc0e11708ad903ffdd79329), [`34b9929`](https://github.com/dao-xyz/peerbit/commit/34b99290be0358c8a4a02f5923c13e41febfbdf8)]:
+  - @peerbit/shared-log@16.0.50
+  - @peerbit/log@6.2.47
+
 ## 6.0.51
 
 ### Patch Changes

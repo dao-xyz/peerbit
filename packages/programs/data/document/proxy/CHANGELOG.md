@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.142
+
+### Patch Changes
+
+- Updated dependencies [[`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600), [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600)]:
+  - @peerbit/document@15.1.21
+  - @peerbit/shared-log-proxy@2.0.135
+  - @peerbit/document-interface@3.2.91
+
 ## 2.0.141
 
 ### Patch Changes
