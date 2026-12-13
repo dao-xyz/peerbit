@@ -27034,43 +27034,6 @@ export class SharedLog<
 		);
 	}
 
-	private async _waitForGidReplicators(
-		gid: string,
-		replicas: number,
-		waitFor: WaitForReplicator[],
-		options: WaitForReplicatorsOptions<R> = {
-			timeout: this.waitForReplicatorTimeout,
-		},
-	): Promise<LeaderMap | false> {
-		if (
-			!this._nativeBackbone &&
-			!this._nativeSharedLogState &&
-			!this._nativeRangePlanner
-		) {
-			return false;
-		}
-		return this.waitForLeaderSelection(
-			waitFor,
-			options,
-			async (checkOptions) => {
-				const plan =
-					(await this._findEntryAssignmentPlanFromHashGid(
-						gid,
-						replicas,
-						checkOptions,
-					)) ??
-					(await this._findLeaderPlanFromHashGid(gid, replicas, checkOptions));
-				if (!plan) {
-					return new Map();
-				}
-				for (const key of plan.leaders.keys()) {
-					checkOptions.onLeader?.(key);
-				}
-				return plan.leaders;
-			},
-		);
-	}
-
 	private async waitForLeaderSelection(
 		waitFor: WaitForReplicator[],
 		options: WaitForReplicatorsOptions<R>,

@@ -1,8 +1,8 @@
 import { Entry, ShallowEntry } from "@peerbit/log";
 import {
 	type EntryWithRefs,
-	getPreparedRawExchangeHeadGid,
 	getPreparedRawExchangeGid,
+	getPreparedRawExchangeHeadGid,
 } from "./exchange-heads.js";
 import { type EntryReplicated, isEntryReplicated } from "./ranges.js";
 
@@ -32,14 +32,14 @@ const getHeadGidSync = <
 	head: T,
 ): string | undefined =>
 	head instanceof Entry
-		? getPreparedRawExchangeGid(head) ?? getEntryGidSync(head)
+		? (getPreparedRawExchangeGid(head) ?? getEntryGidSync(head))
 		: head instanceof ShallowEntry
 			? head.meta.gid
 			: isEntryReplicated(head)
 				? head.gid
-				: getPreparedRawExchangeHeadGid(head) ??
+				: (getPreparedRawExchangeHeadGid(head) ??
 					getPreparedRawExchangeGid(head.entry) ??
-					getEntryGidSync(head.entry);
+					getEntryGidSync(head.entry));
 
 export const tryGroupByGidSync = <
 	T extends
@@ -89,31 +89,8 @@ export const groupByGid = async <
 					? head.meta.gid
 					: isEntryReplicated(head)
 						? head.gid
-						: getPreparedRawExchangeHeadGid(head) ??
-							(await getEntryGid(head.entry));
-		let value = groupByGid.get(gid);
-		if (!value) {
-			value = [];
-			groupByGid.set(gid, value);
-		}
-		value.push(head);
-	}
-	return groupByGid;
-};
-
-export const groupByGidSync = async <
-	T extends ShallowEntry | EntryReplicated<any>,
->(
-	entries: T[],
-): Promise<Map<string, T[]>> => {
-	const groupByGid: Map<string, T[]> = new Map();
-	for (const head of entries) {
-		const gid =
-			head instanceof Entry
-				? (await head.getMeta()).gid
-				: head instanceof ShallowEntry
-					? head.meta.gid
-					: head.gid;
+						: (getPreparedRawExchangeHeadGid(head) ??
+							(await getEntryGid(head.entry)));
 		let value = groupByGid.get(gid);
 		if (!value) {
 			value = [];

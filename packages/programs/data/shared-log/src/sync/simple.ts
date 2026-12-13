@@ -2332,25 +2332,6 @@ export class SimpleSyncronizer<R extends "u32" | "u64">
 		}
 	}
 
-	private getQueuedSyncKey(key: SyncableKey): SyncableKey | undefined {
-		if (this.syncInFlightQueue.has(key)) {
-			return key;
-		}
-		if (typeof key === "string") {
-			for (const queuedKey of this.syncInFlightQueue.keys()) {
-				if (
-					typeof queuedKey === "bigint" &&
-					this.coordinateToHash.get(queuedKey) === key
-				) {
-					return queuedKey;
-				}
-			}
-			return undefined;
-		}
-		const hash = this.coordinateToHash.get(key);
-		return hash && this.syncInFlightQueue.has(hash) ? hash : undefined;
-	}
-
 	startRepairSession(properties: {
 		entries: Map<string, SyncEntryCoordinates<R>>;
 		targets: string[];
@@ -2362,12 +2343,7 @@ export class SimpleSyncronizer<R extends "u32" | "u64">
 		const startedAt = Date.now();
 		const timeoutMs = Math.max(
 			1,
-			Math.floor(
-				properties.timeoutMs ??
-					(mode === "convergent"
-						? DEFAULT_CONVERGENT_REPAIR_TIMEOUT_MS
-						: DEFAULT_CONVERGENT_REPAIR_TIMEOUT_MS),
-			),
+			Math.floor(properties.timeoutMs ?? DEFAULT_CONVERGENT_REPAIR_TIMEOUT_MS),
 		);
 		const retryIntervalsMs = this.normalizeRetryIntervals(
 			mode,
