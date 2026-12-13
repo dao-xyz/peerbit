@@ -1,7 +1,9 @@
 import { serialize } from "@dao-xyz/borsh";
+import { EncryptedThing, X25519Keypair } from "@peerbit/crypto";
 import {
 	Entry,
 	EntryType,
+	EntryV0,
 	LamportClock,
 	Meta,
 	ShallowEntry,
@@ -42,6 +44,39 @@ describe("document callback signed-entry detachment", () => {
 
 	afterEach(async () => {
 		await session.stop();
+	});
+
+	it("keeps encrypted entry bytes and decrypted signature caches local to the callback", async () => {
+		const peer = session.peers[0];
+		const keypair = await X25519Keypair.create();
+		const { publicKey } = keypair;
+		const entry = await EntryV0.create({
+			store: peer.services.blocks,
+			identity: peer.identity,
+			data: new Uint8Array([1, 2, 3]),
+			deferStore: true,
+			meta: { clock: new LamportClock({ id: new Uint8Array([1]) }) },
+			encryption: {
+				keypair,
+				receiver: {
+					meta: publicKey,
+					payload: publicKey,
+					signatures: publicKey,
+				},
+			},
+		});
+		const bytes = entry.getStorageBytes();
+		const view = detachEntryPayloadForCallback(entry) as EntryV0<Uint8Array>;
+		const signature = view._signatures!.signatures[0]!;
+		expect(await view.verifySignatures()).equal(true);
+		for (const field of [view._meta, view._payload, signature]) {
+			expect(field).instanceOf(EncryptedThing);
+			(field as EncryptedThing<unknown>)._encrypted.fill(0);
+			field.decrypted._data!.fill(1);
+		}
+		signature.decrypted._value!.signature.fill(2);
+		expect(entry.getStorageBytes()).deep.equal(bytes);
+		expect(await entry.verifySignatures()).equal(true);
 	});
 
 	it("isolates materialized metadata, signatures, public keys, and digest facts", async () => {
