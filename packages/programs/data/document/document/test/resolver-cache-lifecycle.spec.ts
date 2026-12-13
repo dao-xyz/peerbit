@@ -4,12 +4,13 @@ import { expect } from "chai";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import sinon from "sinon";
 import { Documents } from "../src/program.js";
 import { Document, TestStore } from "./data.js";
 
 type ResolverCache = {
 	size: number;
-	get(id: string): Document | null | undefined;
+	get(id: string): { head: string; value: Document } | null | undefined;
 };
 
 const resolverCache = (index: object): ResolverCache | undefined =>
@@ -53,6 +54,64 @@ describe("document resolver cache lifecycle", function () {
 		expect(resolverCache(index)).to.be.undefined;
 	};
 
+	it("does not resolve a refused document write as the previous head", async () => {
+		const store = await session.peers[0].open(createStore(), { args });
+		const original = createDocument();
+		const { entry } = await put(store, original);
+		const fault = new Error("index unavailable");
+		const stub = sinon.stub(store.docs.index.index, "put").rejects(fault);
+		try {
+			const update = new Document({ id: original.id, name: "rejected" });
+			await expect(store.docs.put(update, { target: "none" })).rejectedWith(
+				fault,
+			);
+		} finally {
+			stub.restore();
+		}
+		const local = { local: true, remote: false } as const;
+		const indexed = await store.docs.index.get(original.id, {
+			...local,
+			resolve: false,
+		});
+		expect(indexed?.__context.head).equal(entry.hash);
+		expect((await store.docs.get(original.id, local))?.name).equal(
+			original.name,
+		);
+	});
+
+	it("ignores copied context when a transform rejects an update", async () => {
+		const fault = new Error("transform refused");
+		const store = await session.peers[0].open(createStore(), {
+			args: {
+				...args,
+				index: {
+					type: Document,
+					transform: (doc: Document) => {
+						if (doc.name === "rejected") throw fault;
+						return new Document({ id: doc.id, name: "projected" });
+					},
+				},
+			},
+		});
+		const original = createDocument();
+		const { entry } = await put(store, original);
+		const local = { local: true, remote: false } as const;
+		const prior = await store.docs.index.get(original.id, local);
+		const update = Object.assign(new Document({}), prior, { name: "rejected" });
+		await expect(store.docs.put(update, { target: "none" })).rejectedWith(
+			fault,
+		);
+		const resolved = await store.docs.index.get(original.id, local);
+		expect(resolved.__context.head).equal(entry.hash);
+		expect(resolved.name).equal(original.name);
+		expect(resolved.__indexed.name).equal("projected");
+		const replicated = await store.docs.get(original.id, {
+			local: true,
+			remote: { replicate: true },
+		});
+		expect(replicated?.name).equal(original.name);
+	});
+
 	it("releases the cache when the already-stopped index rejects stop", async () => {
 		const store = await session.peers[0].open(createStore(), { args });
 		await put(store, createDocument());
@@ -85,14 +144,14 @@ describe("document resolver cache lifecycle", function () {
 			const index = store.docs.index;
 			const cache = resolverCache(index)!;
 			expect(cache.size).to.equal(1);
-			expect(cache.get(document.id)).to.be.instanceOf(Document);
+			expect(cache.get(document.id)?.value).to.be.instanceOf(Document);
 
 			expect(await store[operation]()).to.be.true;
 			expect(index.closed).to.be.true;
 			expectReleased(index, cache);
 
 			// This existing admission seam is also reached by delayed projection work.
-			index._cacheResolvedIdentityValue("late", createDocument());
+			index._cacheResolvedIdentityValue("late", createDocument(), "late-head");
 			expectReleased(index, cache);
 
 			if (operation === "close") {
@@ -121,7 +180,7 @@ describe("document resolver cache lifecycle", function () {
 			const index = store.docs.index;
 			expect(resolverCache(index)).to.be.undefined;
 			expect(await store[operation]()).to.be.true;
-			index._cacheResolvedIdentityValue("late", createDocument());
+			index._cacheResolvedIdentityValue("late", createDocument(), "late-head");
 			expect(resolverCache(index)).to.be.undefined;
 		});
 
@@ -130,7 +189,7 @@ describe("document resolver cache lifecycle", function () {
 			await put(store, createDocument());
 			const index = store.docs.index;
 			const cache = resolverCache(index)!;
-			const cached = cache.get("cached");
+			const cached = cache.get("cached")!;
 			const root = await session.peers[0].open(index, { existing: "reuse" });
 			expect(root).to.equal(index);
 			expect(index.parents).to.include(store.docs);
@@ -142,7 +201,7 @@ describe("document resolver cache lifecycle", function () {
 			expect(cache.get("cached")).to.equal(cached);
 			expect(cache.size).to.equal(1);
 			expect(await store.docs.get("cached", { remote: false })).to.equal(
-				cached,
+				cached.value,
 			);
 		});
 
@@ -174,7 +233,11 @@ describe("document resolver cache lifecycle", function () {
 				expect(failure).to.equal(callbackError);
 				expect(index.closed).to.be.true;
 				expectReleased(index, cache);
-				index._cacheResolvedIdentityValue("late", createDocument());
+				index._cacheResolvedIdentityValue(
+					"late",
+					createDocument(),
+					"late-head",
+				);
 				expectReleased(index, cache);
 			} finally {
 				rejectCallback = false;
@@ -187,7 +250,7 @@ describe("document resolver cache lifecycle", function () {
 			await put(store, createDocument());
 			const index = store.docs.index;
 			const cache = resolverCache(index)!;
-			const cached = cache.get("cached");
+			const cached = cache.get("cached")!;
 
 			await expect(index[operation](createStore())).to.be.rejectedWith(
 				"Could not find from in parents",
@@ -197,7 +260,7 @@ describe("document resolver cache lifecycle", function () {
 			expect(cache.size).to.equal(1);
 			expect(cache.get("cached")).to.equal(cached);
 			expect(await store.docs.get("cached", { remote: false })).to.equal(
-				cached,
+				cached.value,
 			);
 		});
 	}
