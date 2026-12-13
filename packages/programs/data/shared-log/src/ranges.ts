@@ -503,90 +503,6 @@ export function toSegmentsBigInt<N extends NumericType>(
 }
 
 /**
- * Build an array of new GeneralRange<N> objects from leftover `[bigint, bigint]` segments.
- * We split them in pairs, each range can hold up to two segments:
- *
- * - [seg1Start, seg1End)
- * - [seg2Start, seg2End) (if available)
- *
- * We convert bigints back to the correct numeric type, if needed.
- */
-function buildRangesFromBigIntSegments<N extends NumericType>(
-	segments: Array<[bigint, bigint]>,
-	templateRange: ReplicationRangeIndexable<N>,
-): Array<ReplicationRangeIndexable<N>> {
-	// Sort by start
-	segments.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-
-	const result: Array<ReplicationRangeIndexable<N>> = [];
-	let i = 0;
-	const proto = Object.getPrototypeOf(templateRange);
-
-	while (i < segments.length) {
-		const seg1 = segments[i];
-		i++;
-		let seg2: [bigint, bigint] | null = null;
-		if (i < segments.length) {
-			seg2 = segments[i];
-			i++;
-		}
-
-		// Convert back to the original numeric type
-		const [s1, e1] = toOriginalType<N>(seg1, templateRange);
-		const [s2, e2] = seg2
-			? toOriginalType<N>(seg2, templateRange)
-			: ([s1, e1] as [NumberFromType<N>, NumberFromType<N>]);
-
-		// Build a new range object. You can clone or replicate metadata as needed.
-		const newRange = Object.assign(Object.create(proto), {
-			...templateRange,
-			start1: s1,
-			end1: e1,
-			start2: s2,
-			end2: e2,
-		});
-
-		result.push(newRange);
-	}
-	return result;
-}
-
-/**
- * Subtract one bigint segment [bStart, bEnd) from [aStart, aEnd).
- * Returns 0..2 leftover segments in bigint form.
- */
-
-function subtractBigIntSegment(
-	aStart: bigint,
-	aEnd: bigint,
-	bStart: bigint,
-	bEnd: bigint,
-): Array<[bigint, bigint]> {
-	const result: Array<[bigint, bigint]> = [];
-
-	// No overlap
-	if (bEnd <= aStart || bStart >= aEnd) {
-		result.push([aStart, aEnd]);
-		return result;
-	}
-
-	// Fully contained
-	if (bStart <= aStart && bEnd >= aEnd) {
-		return [];
-	}
-
-	// Partial overlaps
-	if (bStart > aStart) {
-		result.push([aStart, bStart]);
-	}
-	if (bEnd < aEnd) {
-		result.push([bEnd, aEnd]);
-	}
-
-	return result;
-}
-
-/**
  * Helper: convert `[bigint, bigint]` to `[number, number]` if N is "u32",
  * or keep as `[bigint, bigint]` if N is "u64".
  */
@@ -648,63 +564,6 @@ function isU32Range<N extends NumericType>(
 
 	// If "start1" is a number (not a bigint), we treat it as u32
 	return typeof range.start1 === "number";
-}
-
-export function symmetricDifferenceRanges<N extends NumericType>(
-	rangeA: ReplicationRangeIndexable<N>,
-	rangeB: ReplicationRangeIndexable<N>,
-): {
-	rangesFromA: Array<ReplicationRangeIndexable<N>>;
-	rangesFromB: Array<ReplicationRangeIndexable<N>>;
-} {
-	const segmentsA = toSegmentsBigInt(rangeA);
-	const segmentsB = toSegmentsBigInt(rangeB);
-
-	const resultSegmentsA: Array<[bigint, bigint]> = [];
-	const resultSegmentsB: Array<[bigint, bigint]> = [];
-
-	// Compute symmetric difference for A
-	for (const [aStart, aEnd] of segmentsA) {
-		let leftover = [[aStart, aEnd]] as Array<[bigint, bigint]>;
-		for (const [bStart, bEnd] of segmentsB) {
-			const newLeftover = [];
-			for (const [start, end] of leftover) {
-				newLeftover.push(...subtractBigIntSegment(start, end, bStart, bEnd));
-			}
-			leftover = newLeftover;
-		}
-		resultSegmentsA.push(...leftover);
-	}
-
-	// Compute symmetric difference for B
-	for (const [bStart, bEnd] of segmentsB) {
-		let leftover = [[bStart, bEnd]] as Array<[bigint, bigint]>;
-		for (const [aStart, aEnd] of segmentsA) {
-			const newLeftover = [];
-			for (const [start, end] of leftover) {
-				newLeftover.push(...subtractBigIntSegment(start, end, aStart, aEnd));
-			}
-			leftover = newLeftover;
-		}
-		resultSegmentsB.push(...leftover);
-	}
-
-	// Remove zero-length or invalid segments
-	const validSegmentsA = resultSegmentsA.filter(([start, end]) => start < end);
-	const validSegmentsB = resultSegmentsB.filter(([start, end]) => start < end);
-
-	// Merge and deduplicate segments
-	const mergedSegmentsA = mergeBigIntSegments(validSegmentsA);
-	const mergedSegmentsB = mergeBigIntSegments(validSegmentsB);
-
-	// Build ranges
-	const rangesFromA = buildRangesFromBigIntSegments(mergedSegmentsA, rangeA);
-	const rangesFromB = buildRangesFromBigIntSegments(mergedSegmentsB, rangeB);
-
-	return {
-		rangesFromA,
-		rangesFromB,
-	};
 }
 
 @variant("range-u32")
@@ -2866,14 +2725,12 @@ const diffReplicationProfiles = <R extends NumericType>(
 	return { geometry: mergeBigIntSegments(geometry), boundary };
 };
 
-const buildStrictQueryRanges = <R extends NumericType>(
+const strictQueryArcs = <R extends NumericType>(
 	segments: Array<[bigint, bigint]>,
 	template: ReplicationRangeIndexable<R>,
-): ReplicationRangeIndexable<R>[] => {
+) => {
 	const merged = mergeBigIntSegments(
-		segments
-			.filter(([start, end]) => start < end)
-			.map(([start, end]) => [start, end]),
+		segments.filter(([start, end]) => start < end),
 	);
 	if (merged.length === 0) {
 		return [];
@@ -2889,6 +2746,7 @@ const buildStrictQueryRanges = <R extends NumericType>(
 		merged[0][0] === 0n &&
 		merged[merged.length - 1][1] === max
 	) {
+		// Keep both pieces of a wrapped range in one task, first in historical order.
 		arcs.push({
 			first: merged[merged.length - 1],
 			second: merged[0],
@@ -2902,8 +2760,15 @@ const buildStrictQueryRanges = <R extends NumericType>(
 		}
 	}
 
+	return arcs;
+};
+
+const buildStrictQueryRanges = <R extends NumericType>(
+	segments: Array<[bigint, bigint]>,
+	template: ReplicationRangeIndexable<R>,
+): ReplicationRangeIndexable<R>[] => {
 	const proto = Object.getPrototypeOf(template);
-	return arcs.map(({ first, second }) => {
+	return strictQueryArcs(segments, template).map(({ first, second }) => {
 		const [start1, end1] = toOriginalType(first, template);
 		const [start2, end2] = second
 			? toOriginalType(second, template)
@@ -3003,41 +2868,7 @@ const buildStrictQueryRangeDTOs = <R extends NumericType>(
 	segments: Array<[bigint, bigint]>,
 	template: ReplicationRangeIndexable<R>,
 ): RebalanceQueryRange<R>[] => {
-	const merged = mergeBigIntSegments(
-		segments
-			.filter(([start, end]) => start < end)
-			.map(([start, end]) => [start, end]),
-	);
-	if (merged.length === 0) {
-		return [];
-	}
-
-	const max = isU32Range(template) ? BigInt(MAX_U32) : MAX_U64;
-	const arcs: Array<{
-		first: [bigint, bigint];
-		second?: [bigint, bigint];
-	}> = [];
-	if (
-		merged.length > 1 &&
-		merged[0][0] === 0n &&
-		merged[merged.length - 1][1] === max
-	) {
-		// Preserve the historical seam-first order. Apart from compatibility, this
-		// keeps the two linear pieces of a wrapped query range in one task.
-		arcs.push({
-			first: merged[merged.length - 1],
-			second: merged[0],
-		});
-		for (let i = 1; i + 1 < merged.length; i++) {
-			arcs.push({ first: merged[i] });
-		}
-	} else {
-		for (const segment of merged) {
-			arcs.push({ first: segment });
-		}
-	}
-
-	return arcs.map(({ first, second }) => {
+	return strictQueryArcs(segments, template).map(({ first, second }) => {
 		const [start1, end1] = toOriginalType(first, template);
 		const [start2, end2] = second
 			? toOriginalType(second, template)
@@ -3076,14 +2907,8 @@ const createRebalanceQueryGeometryPlan = <R extends NumericType>(
 	}
 
 	const template = geometryChanges[geometryChanges.length - 1];
-	const exactSegments = mergeBigIntSegments(
-		geometryChanges
-			.flatMap((change) => toSegmentsBigInt(change.range))
-			.filter(([start, end]) => start < end)
-			.map(([start, end]) => [start, end]),
-	);
 	const geometryRanges = buildStrictQueryRangeDTOs(
-		exactSegments,
+		geometryChanges.flatMap((change) => toSegmentsBigInt(change.range)),
 		template.range,
 	);
 
