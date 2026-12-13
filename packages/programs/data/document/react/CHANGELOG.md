@@ -1,5 +1,12 @@
 # @peerbit/document-react
 
+## 1.0.143
+
+### Patch Changes
+
+- Updated dependencies [[`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600), [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600)]:
+  - @peerbit/document@15.1.21
+
 ## 1.0.142
 
 ### Patch Changes

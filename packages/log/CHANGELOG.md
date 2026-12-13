@@ -1,5 +1,24 @@
 # Changelog
 
+## 6.2.47
+
+### Patch Changes
+
+- [#1503](https://github.com/dao-xyz/peerbit/pull/1503) [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Support required independent document batches with JavaScript authorization and
+  the default replication target in auto mode. Authorize each signed entry before
+  batch storage, preserve captured bytes and input order, and retain conservative
+  local commit evidence if later projection or delivery fails. Required batches
+  now reject configured log trimming before append. Ordinary writes keep their
+  existing behavior. Batching does not guarantee atomicity or a particular fsync count.
+
+  Preserve explicit independent heads in native graph batch updates instead of
+  treating those entries as a chain.
+
+- [#1571](https://github.com/dao-xyz/peerbit/pull/1571) [`0bbc5e5`](https://github.com/dao-xyz/peerbit/commit/0bbc5e5f2c107ad37fc0e11708ad903ffdd79329) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Count and report each received log entry once when concurrent deliveries overlap
+  or a single batch contains repeated hashes. Use available parent references when
+  another delivery cannot fetch an ancestor. A child can proceed once its parent
+  commits, even while the parent's change callback is running.
+
 ## 6.2.46
 
 ### Patch Changes

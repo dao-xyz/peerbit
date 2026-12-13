@@ -1,5 +1,28 @@
 # Changelog
 
+## 15.1.21
+
+### Patch Changes
+
+- [#1503](https://github.com/dao-xyz/peerbit/pull/1503) [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Isolate the hash, encoder, signed bytes and decoded fields of materialized
+  entries used by document callbacks. Retaining a callback entry can no longer
+  redirect a prepared write or change how the next entry is encoded.
+
+- [#1503](https://github.com/dao-xyz/peerbit/pull/1503) [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Support required independent document batches with JavaScript authorization and
+  the default replication target in auto mode. Authorize each signed entry before
+  batch storage, preserve captured bytes and input order, and retain conservative
+  local commit evidence if later projection or delivery fails. Required batches
+  now reject configured log trimming before append. Ordinary writes keep their
+  existing behavior. Batching does not guarantee atomicity or a particular fsync count.
+
+  Preserve explicit independent heads in native graph batch updates instead of
+  treating those entries as a chain.
+
+- Updated dependencies [[`e036500`](https://github.com/dao-xyz/peerbit/commit/e03650034269ff287914b75a40b6bf06a7a2554b), [`ffd454d`](https://github.com/dao-xyz/peerbit/commit/ffd454dbfba4515406d8374a683fb4dabfa06600), [`0bbc5e5`](https://github.com/dao-xyz/peerbit/commit/0bbc5e5f2c107ad37fc0e11708ad903ffdd79329), [`34b9929`](https://github.com/dao-xyz/peerbit/commit/34b99290be0358c8a4a02f5923c13e41febfbdf8)]:
+  - @peerbit/shared-log@16.0.50
+  - @peerbit/log@6.2.47
+  - @peerbit/document-interface@3.2.91
+
 ## 15.1.20
 
 ### Patch Changes
