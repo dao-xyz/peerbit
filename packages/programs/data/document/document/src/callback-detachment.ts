@@ -1,6 +1,13 @@
-import type { PublicSignKey, SignatureWithKey } from "@peerbit/crypto";
+import { deserialize, serialize } from "@dao-xyz/borsh";
+import {
+	DecryptedThing,
+	EncryptedThing,
+	type MaybeEncrypted,
+	type PublicSignKey,
+	type SignatureWithKey,
+} from "@peerbit/crypto";
 import * as indexerTypes from "@peerbit/indexer-interface";
-import { Entry } from "@peerbit/log";
+import { Entry, EntryV0, Signatures } from "@peerbit/log";
 import {
 	DeleteByStringKeyOperation,
 	DeleteOperation,
@@ -344,6 +351,7 @@ const createEntryDetachmentContext = () => {
 		detachEntryLike,
 		detachMeta,
 		detachPublicKeys,
+		detachSignature,
 		detachSignatures,
 	};
 };
@@ -579,6 +587,25 @@ export const detachCanPerformCallbackProperties = <
  */
 const detachedCallbackEntries = new WeakSet<object>();
 
+// Wire bytes and decoded values can both be present during authorization.
+// Only encrypted fields need to recreate the nested key exchange envelope.
+const detachField = <T>(
+	field: MaybeEncrypted<T>,
+	copy: (value: T) => T,
+): MaybeEncrypted<T> => {
+	const plain = (value: DecryptedThing<T>) =>
+		new DecryptedThing({
+			data: copyOptionalBytes(value._data),
+			value: value._value == null ? undefined : copy(value._value),
+		});
+	if (field instanceof EncryptedThing) {
+		const clone = deserialize(serialize(field), EncryptedThing);
+		if (field._decrypted) clone._decrypted = plain(field._decrypted);
+		return clone as EncryptedThing<T>;
+	}
+	return plain(field.decrypted);
+};
+
 const detachEntryPayloadForCallbackWithContext = <T>(
 	entry: Entry<T>,
 	getContext: EntryDetachmentContextProvider,
@@ -606,6 +633,9 @@ const detachEntryPayloadForCallbackWithContext = <T>(
 			...descriptors.data,
 			value: data,
 		};
+		if (descriptors.encoding?.value) {
+			descriptors.encoding.value = { ...descriptors.encoding.value };
+		}
 		descriptors._value = {
 			configurable: true,
 			enumerable: false,
@@ -622,6 +652,29 @@ const detachEntryPayloadForCallbackWithContext = <T>(
 		}
 		return detachedPayload;
 	};
+	// A policy can retain an entry beyond CID preparation. EntryV0.toSignable
+	// and init read the backing fields directly, bypassing the proxy getters.
+	if (entry instanceof EntryV0) {
+		const fields: LazyPropertyFactories = new Map();
+		addOwnByteFactories(entry, fields);
+		const encoding = Reflect.get(entry, "_encoding");
+		if (encoding) fields.set("_encoding", () => ({ ...encoding }));
+		const { _meta, _payload, _signatures } = entry;
+		fields.set("_meta", () => detachField(_meta, getContext().detachMeta));
+		fields.set("_payload", () => detachField(_payload, copyPayload));
+		if (_signatures) {
+			fields.set(
+				"_signatures",
+				() =>
+					new Signatures({
+						signatures: _signatures.signatures.map((s) =>
+							detachField(s, getContext().detachSignature),
+						),
+					}),
+			);
+		}
+		entry = cloneWithLazyProperties(entry, fields);
+	}
 	const getPayload = async () => {
 		const entryWithPayloadMethod = entry as Entry<T> & {
 			getPayload?: () => unknown;

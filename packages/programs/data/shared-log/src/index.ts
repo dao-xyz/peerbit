@@ -16794,9 +16794,9 @@ export class SharedLog<
 		}
 		const ownershipLifecycleController =
 			this.captureReplicationOwnershipLifecycle();
-		if (options?.canAppend || options?.onChange) {
+		if (options?.onChange) {
 			throw new Error(
-				"appendLocallyPreparedManyIndependent does not accept canAppend or onChange hooks",
+				"appendLocallyPreparedManyIndependent does not accept onChange hooks",
 			);
 		}
 		if (this._isAdaptiveReplicating) {
@@ -16805,20 +16805,25 @@ export class SharedLog<
 
 		const { appendOptions, minReplicasValue } =
 			this.createLogAppendOptions(options);
-		appendOptions.__peerbitCanAppendAlreadyValidated = true;
+		if (!appendOptions.canAppend) {
+			appendOptions.__peerbitCanAppendAlreadyValidated = true;
+		}
 		attachTrustedLocalCommitEvidence(
 			appendOptions,
 			properties?.localCommitEvidence,
 		);
-		const nativeBackboneBatch =
-			await this.appendLocallyPreparedPayloadsManyNativeBackboneDocumentIndexBatch(
-				data,
-				appendOptions,
-				options,
-				properties,
-				minReplicasValue,
-				ownershipLifecycleController,
-			);
+		// JavaScript policy must authorize the actual signed entries before any
+		// native precommit or storage mutation.
+		const nativeBackboneBatch = appendOptions.canAppend
+			? undefined
+			: await this.appendLocallyPreparedPayloadsManyNativeBackboneDocumentIndexBatch(
+					data,
+					appendOptions,
+					options,
+					properties,
+					minReplicasValue,
+					ownershipLifecycleController,
+				);
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);

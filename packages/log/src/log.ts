@@ -2899,7 +2899,7 @@ export class Log<T> {
 			};
 		}
 		if (
-			options.canAppend ||
+			(options.canAppend && canAppendAlreadyValidated(options)) ||
 			options.onChange ||
 			options.meta?.type === EntryType.CUT
 		) {
@@ -2909,26 +2909,66 @@ export class Log<T> {
 		}
 
 		const onLocalCommit = localCommitEvidenceSink(options);
-		const appendOptions = withCanAppendAlreadyValidated(options);
+		const appendOptions = options.canAppend
+			? options
+			: withCanAppendAlreadyValidated(options);
 		const deferBlockStore = hasPutMany(this._storage);
-		const nativeAppendBatch = await this.createNativePlainAppendEntriesBatch(
-			data,
-			appendOptions,
-			deferBlockStore,
-			properties?.payloadDatas,
-			properties?.nexts,
-		);
-		if (!nativeAppendBatch) {
-			return undefined;
+		let nativeAppendBatch:
+			| OwnedNativeAppend<PreparedAppendChain<T>>
+			| undefined;
+		let entries: Entry<T>[];
+		if (options.canAppend) {
+			if (
+				!deferBlockStore ||
+				typeof this.entryIndex.properties.index.putBatch !== "function" ||
+				this.entryIndex.properties.onGidRemoved ||
+				options.encryption ||
+				options.signers ||
+				options.meta?.timestamp ||
+				options.meta?.gidSeed ||
+				options.meta?.next ||
+				(properties?.nexts && properties.nexts.length !== data.length) ||
+				(properties?.payloadDatas &&
+					properties.payloadDatas.length !== data.length)
+			) {
+				return undefined;
+			}
+			entries = [];
+			for (let i = 0; i < data.length; i++) {
+				const payloadData = properties?.payloadDatas?.[i];
+				const item = payloadData
+					? this._encoding.decoder(payloadData.slice())
+					: data[i]!;
+				// Authorization runs after signing, before storage or index locks.
+				entries.push(
+					await this.createAppendEntry(
+						item,
+						appendOptions,
+						properties?.nexts?.[i] ?? [],
+						{ deferStore: true },
+					),
+				);
+			}
+		} else {
+			nativeAppendBatch = await this.createNativePlainAppendEntriesBatch(
+				data,
+				appendOptions,
+				deferBlockStore,
+				properties?.payloadDatas,
+				properties?.nexts,
+			);
+			if (!nativeAppendBatch) {
+				return undefined;
+			}
+			entries = nativeAppendBatch.entries;
 		}
 
-		const entries = nativeAppendBatch.entries;
 		const externalNextHashes =
 			properties?.nexts?.flatMap((nexts) => nexts.map((next) => next.hash)) ??
 			[];
 		try {
-			if (deferBlockStore && !nativeAppendBatch.nativeBlocksCommitted) {
-				await this.putAppendEntryBlocks(entries, nativeAppendBatch.blocks);
+			if (deferBlockStore && !nativeAppendBatch?.nativeBlocksCommitted) {
+				await this.putAppendEntryBlocks(entries, nativeAppendBatch?.blocks);
 			}
 			await this.putAppendEntries(
 				entries,
@@ -2938,15 +2978,16 @@ export class Log<T> {
 				entries.map(() => true),
 			);
 		} catch (error) {
-			if (nativeAppendBatch.nativeGraphUpdated) {
+			if (nativeAppendBatch?.nativeGraphUpdated) {
 				this.rollbackNativeAppendGraph(entries);
 			}
-			if (nativeAppendBatch.nativeBlocksCommitted) {
+			if (nativeAppendBatch?.nativeBlocksCommitted) {
 				await this.rollbackNativeAppendBlocks(entries);
 			}
 			throw error;
 		} finally {
-			this.releaseNativeAppendMutation(nativeAppendBatch);
+			if (nativeAppendBatch)
+				this.releaseNativeAppendMutation(nativeAppendBatch);
 		}
 		if (onLocalCommit) {
 			onLocalCommit(entries.map((entry) => entry.hash));
@@ -4519,63 +4560,7 @@ export class Log<T> {
 						return prepared;
 					});
 
-		if (blocks.length === 1 && hasPutKnown(this._storage)) {
-			const block = blocks[0]!;
-			const cidResult = this._storage.putKnown(block.cid, block.block.bytes);
-			const cid = isPromiseLike(cidResult) ? await cidResult : cidResult;
-			if (cid !== block.cid) {
-				throw new Error("Unexpected block cid");
-			}
-			await this.waitForDurableWrites();
-			return;
-		}
-		if (hasPutKnownManyColumns(this._storage)) {
-			const cids = new Array<string>(blocks.length);
-			const bytes = new Array<Uint8Array>(blocks.length);
-			for (let i = 0; i < blocks.length; i++) {
-				const block = blocks[i]!;
-				cids[i] = block.cid;
-				bytes[i] = block.block.bytes;
-			}
-			const cidsResult = this._storage.putKnownManyColumns(cids, bytes);
-			const result = isPromiseLike(cidsResult) ? await cidsResult : cidsResult;
-			if (result.length !== blocks.length) {
-				throw new Error("Unexpected block batch result length");
-			}
-			for (let i = 0; i < result.length; i++) {
-				if (result[i] !== cids[i]) {
-					throw new Error("Unexpected block batch cid");
-				}
-			}
-			await this.waitForDurableWrites();
-			return;
-		}
-		if (hasPutKnownMany(this._storage)) {
-			const cidsResult = this._storage.putKnownMany(
-				blocks.map((block) => [block.cid, block.block.bytes] as const),
-			);
-			const cids = isPromiseLike(cidsResult) ? await cidsResult : cidsResult;
-			if (cids.length !== blocks.length) {
-				throw new Error("Unexpected block batch result length");
-			}
-			for (let i = 0; i < cids.length; i++) {
-				if (cids[i] !== blocks[i]!.cid) {
-					throw new Error("Unexpected block batch cid");
-				}
-			}
-			await this.waitForDurableWrites();
-			return;
-		}
-		const cids = await (this._storage as BlocksWithPutMany).putMany!(blocks);
-		if (cids.length !== blocks.length) {
-			throw new Error("Unexpected block batch result length");
-		}
-		for (let i = 0; i < cids.length; i++) {
-			if (cids[i] !== blocks[i].cid) {
-				throw new Error("Unexpected block batch cid");
-			}
-		}
-		await this.waitForDurableWrites();
+		await this.putPreparedAppendBlocks(blocks);
 	}
 
 	private async putKnownEntryBytesBatch(
