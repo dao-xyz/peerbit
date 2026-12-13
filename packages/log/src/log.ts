@@ -31,6 +31,7 @@ import {
 	type EntryIndexDeleteOptions,
 	type EntryIndexHashMutationLockOwner,
 	EntryIndexPostCommitError,
+	type JoinPlan,
 	type MaybeResolveOptions,
 	type NativeCommittedAppendFactsTransaction,
 	type NativeLogGraph,
@@ -367,6 +368,12 @@ const isRecoverableJoinResolveError = (error: unknown): boolean => {
 	);
 };
 
+type PendingJoin = {
+	done: Promise<boolean>;
+	committed?: boolean;
+	dependents?: Set<() => void>;
+};
+
 // Keep cancellation distinguishable inside shared joins. A live borrower can
 // retry after a cancelled owner physically settles, without swallowing a real
 // storage/callback failure or cancelling work owned by somebody else.
@@ -482,6 +489,21 @@ const appendProfile = (options: unknown): InternalProfileSink | undefined => {
 const canAppendAlreadyValidated = (options?: unknown): boolean =>
 	(options as { __peerbitCanAppendAlreadyValidated?: unknown } | undefined)
 		?.__peerbitCanAppendAlreadyValidated === true;
+
+const acceptsJoinBatch = (plans: JoinPlan[], hashes: Set<string>) => {
+	if (plans.length !== hashes.size) return false;
+	for (const plan of plans) {
+		if (
+			!plan ||
+			plan.skip ||
+			plan.coveredByCut ||
+			!plan.cutChecked ||
+			plan.missingParents.some((hash) => !hashes.has(hash))
+		)
+			return false;
+	}
+	return true;
+};
 
 const localCommitEvidenceSink = <T>(
 	options: AppendOptions<T> | undefined,
@@ -650,7 +672,7 @@ export class Log<T> {
 	private _indexer!: Indices;
 	private _openingIndexer?: Indices;
 	private _appendDurability!: AppendDurability;
-	private _joining!: Map<string, Promise<any>>; // entry hashes that are currently joining into this log
+	private _joining!: Map<string, PendingJoin>;
 	private _sortFn!: Sorting.SortFn;
 	private _hasCustomCanAppend = false;
 	private _nativeCommittedAppendFinalizers?: Set<NativeCommittedAppendFinalizer>;
@@ -5014,23 +5036,28 @@ export class Log<T> {
 	}
 
 	private waitForBorrowedJoin(
-		joining: Promise<unknown>,
+		joining: PendingJoin,
 		signal?: AbortSignal,
+		asParent = false,
 	): Promise<boolean> {
 		throwIfJoinCancelled(signal);
+		if (asParent && joining.committed) return Promise.resolve(true);
 		return new Promise((resolve, reject) => {
 			let settled = false;
 			const finish = (callback: () => void) => {
 				if (settled) return;
 				settled = true;
+				joining.dependents?.delete(admit);
 				signal?.removeEventListener("abort", abort);
 				callback();
 			};
+			const admit = () => finish(() => resolve(true));
+			if (asParent) (joining.dependents ??= new Set()).add(admit);
 			const abort = () => finish(() => reject(new JoinCancelledError(signal!)));
 			signal?.addEventListener("abort", abort, { once: true });
 			if (signal?.aborted) abort();
-			joining.then(
-				() => finish(() => resolve(true)),
+			joining.done.then(
+				(joined) => finish(() => resolve(joined)),
 				(error) =>
 					finish(() => {
 						if (error instanceof JoinCancelledError) resolve(false);
@@ -5040,24 +5067,24 @@ export class Log<T> {
 		});
 	}
 
-	// Registers an in-flight join in the `_joining` dedup map and removes it again
-	// once the join settles.
-	//
-	// The removal must not be written as a bare `p.finally(...)`: that returns a
-	// NEW promise which rejects with the same reason as `p` and which nothing ever
-	// awaits. A rejected join would then surface as an unhandled rejection - fatal
-	// under Node's default `--unhandled-rejections=throw` - even though every real
-	// consumer of `p` (the `await p` below, and other joiners awaiting the same
-	// hash) handled the failure. Only the bookkeeping derivative is neutralized
-	// here; `p` itself is still awaited by the caller, so genuine join errors keep
-	// propagating exactly as before.
-	private trackJoining(hash: string, p: Promise<any>): void {
-		this._joining.set(hash, p);
-		p.finally(() => {
-			if (this._joining.get(hash) === p) this._joining.delete(hash);
-		}).catch(() => {
-			// Ownership of this rejection belongs to whoever awaits `p`.
-		});
+	// A parent's change callback may itself await its child. Once storage and
+	// coordinates have committed, only same-entry callers need to drain callbacks.
+	private markJoinCommitted(hash: string) {
+		const join = this._joining.get(hash)!;
+		join.committed = true;
+		join.dependents?.forEach((admit) => admit());
+	}
+
+	private trackJoining(hashes: string | Set<string>, done: Promise<boolean>) {
+		const keys = typeof hashes === "string" ? [hashes] : hashes;
+		const join = { done };
+		for (const hash of keys) this._joining.set(hash, join);
+		const cleanup = () => {
+			for (const hash of keys)
+				if (this._joining.get(hash) === join) this._joining.delete(hash);
+		};
+		// Avoid an unhandled rejection from a detached finally() promise.
+		done.then(cleanup, cleanup);
 	}
 
 	// Internal trusted receive path for callers that can supply prepared append facts.
@@ -5106,6 +5133,7 @@ export class Log<T> {
 			}
 		}
 		const batchHashes = new Set(entryHashes);
+		if (batchHashes.size !== entries.length) return false;
 		let heads: Map<string, boolean> | undefined;
 		if (hasAnyNext) {
 			heads = new Map();
@@ -5130,6 +5158,7 @@ export class Log<T> {
 		const nativeCommitValidatesPlan =
 			resolvedOptions.__peerbitNativePreparedJoinCommitValidatesPlan === true &&
 			!!resolvedOptions.__peerbitNativePreparedJoinCommit;
+		const generation = this.entryIndex.captureMutationGeneration();
 		const headFlags: boolean[] = [];
 		const headFlagsBytes = new Uint8Array(entries.length);
 		const pushHeadFlag = (index: number, isHead: boolean) => {
@@ -5169,17 +5198,9 @@ export class Log<T> {
 				messages: 1,
 			});
 			const validatePlanStartedAt = internalProfileStart(profile);
+			if (!acceptsJoinBatch(joinPlans, batchHashes)) return false;
 			for (let i = 0; i < entries.length; i++) {
 				const entry = entries[i]!;
-				const joinPlan = joinPlans[i]!;
-				if (
-					joinPlan.skip ||
-					joinPlan.coveredByCut ||
-					!joinPlan.cutChecked ||
-					joinPlan.missingParents.some((hash) => !batchHashes.has(hash))
-				) {
-					return false;
-				}
 				pushHeadFlag(i, heads?.get(entry.hash) ?? true);
 			}
 			emitInternalProfileDuration(profile, validatePlanStartedAt, {
@@ -5190,20 +5211,17 @@ export class Log<T> {
 			});
 		}
 
-		let nativeValidatedCommitRejected = false;
+		if (entries.some((entry) => this._joining.has(entry.hash))) return false;
 		let hashMutationLockOwner: EntryIndexHashMutationLockOwner | undefined;
 		let coordinateCompletionPending = false;
 		const batchPromise = (async () => {
-			if (
-				resolvedOptions.__peerbitNativePreparedJoinCommit ||
-				resolvedOptions.__peerbitOnJoinCommitted
-			) {
-				// Native graph/coordinate publication precedes index mirroring. Own
-				// conflicts before that publication, not only during the later mirror.
-				hashMutationLockOwner = await this.entryIndex.acquireHashMutationLocks(
-					entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
-				);
-			}
+			hashMutationLockOwner = await this.lockJoinBatch(
+				entries,
+				batchHashes,
+				generation,
+				nativeCommitValidatesPlan,
+			);
+			if (!hashMutationLockOwner) return false;
 			const clockStartedAt = internalProfileStart(profile);
 			for (const entry of entries) {
 				this._hlc.update(entry.meta.clock.timestamp);
@@ -5216,8 +5234,7 @@ export class Log<T> {
 			});
 
 			const trustedMissing =
-				resolvedOptions.__peerbitEntriesAlreadyMissing === true &&
-				batchHashes.size === entries.length;
+				resolvedOptions.__peerbitEntriesAlreadyMissing === true;
 			let nativePreparedCommitted = false;
 			if (resolvedOptions.__peerbitNativePreparedJoinCommit) {
 				const nativeCommitStartedAt = internalProfileStart(profile);
@@ -5244,8 +5261,7 @@ export class Log<T> {
 				});
 			}
 			if (nativeCommitValidatesPlan && !nativePreparedCommitted) {
-				nativeValidatedCommitRejected = true;
-				return;
+				return false;
 			}
 			const blocksStartedAt = internalProfileStart(profile);
 			if (!nativePreparedCommitted) {
@@ -5350,6 +5366,7 @@ export class Log<T> {
 				this.entryIndex.releaseHashMutationLocks(hashMutationLockOwner);
 				hashMutationLockOwner = undefined;
 			}
+			this.markJoinCommitted(entryHashes[0]!);
 			const changeStartedAt = internalProfileStart(profile);
 			if (resolvedOptions.__peerbitOnAppendHashes) {
 				await this.runWithMutationCallback(() =>
@@ -5380,6 +5397,7 @@ export class Log<T> {
 				messages: 1,
 				details: { hashOnly: !!resolvedOptions.__peerbitOnAppendHashes },
 			});
+			return true;
 		})()
 			.catch((error) => {
 				if (coordinateCompletionPending) {
@@ -5392,19 +5410,39 @@ export class Log<T> {
 					this.entryIndex.releaseHashMutationLocks(hashMutationLockOwner);
 					hashMutationLockOwner = undefined;
 				}
-				for (const entry of entries) {
-					this._joining.delete(entry.hash);
-				}
 			});
 
-		for (const entry of entries) {
-			this._joining.set(entry.hash, batchPromise);
+		this.trackJoining(batchHashes, batchPromise);
+		return batchPromise;
+	}
+
+	// Planning and policy checks can yield to another delivery. Queue the hash
+	// lease synchronously after checking the generation, and refresh a stale
+	// plan under that lease before consuming any prepared bytes.
+	private async lockJoinBatch(
+		entries: Pick<Entry<T>, "hash" | "meta">[],
+		hashes: Set<string>,
+		generation: symbol | undefined,
+		nativeValidates = false,
+	) {
+		const valid =
+			nativeValidates ||
+			(generation && this.entryIndex.isMutationGenerationCurrent(generation));
+		const owner = await this.entryIndex.acquireHashMutationLocks(
+			entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
+		);
+		if (valid) return owner;
+		try {
+			if (
+				acceptsJoinBatch(await this.entryIndex.planJoinBatch(entries), hashes)
+			)
+				return owner;
+		} catch (error) {
+			this.entryIndex.releaseHashMutationLocks(owner);
+			throw error;
 		}
-		await batchPromise;
-		if (nativeValidatedCommitRejected) {
-			return false;
-		}
-		return true;
+		this.entryIndex.releaseHashMutationLocks(owner);
+		return undefined;
 	}
 
 	private async tryJoinIndependentAppendBatch(
@@ -5426,6 +5464,7 @@ export class Log<T> {
 		const profile = options.__peerbitProfile;
 		const prepareStartedAt = internalProfileStart(profile);
 		const batchHashes = new Set(entries.map((entry) => entry.hash));
+		if (batchHashes.size !== entries.length) return false;
 		const headFlags: boolean[] = [];
 		for (const entry of entries) {
 			if (!entry.hash || !Entry.hasPreparedBlock(entry)) {
@@ -5443,6 +5482,7 @@ export class Log<T> {
 			messages: 1,
 		});
 
+		const generation = this.entryIndex.captureMutationGeneration();
 		const planStartedAt = internalProfileStart(profile);
 		const joinPlans = await this.entryIndex.planJoinBatch(
 			entries,
@@ -5456,17 +5496,8 @@ export class Log<T> {
 			messages: 1,
 		});
 		const validatePlanStartedAt = internalProfileStart(profile);
-		for (let i = 0; i < entries.length; i++) {
-			const entry = entries[i]!;
-			const joinPlan = joinPlans[i]!;
-			if (
-				joinPlan.skip ||
-				joinPlan.coveredByCut ||
-				!joinPlan.cutChecked ||
-				joinPlan.missingParents.some((hash) => !batchHashes.has(hash))
-			) {
-				return false;
-			}
+		if (!acceptsJoinBatch(joinPlans, batchHashes)) return false;
+		for (const entry of entries) {
 			headFlags.push(heads.get(entry.hash) ?? true);
 		}
 		emitInternalProfileDuration(profile, validatePlanStartedAt, {
@@ -5492,22 +5523,23 @@ export class Log<T> {
 		}
 
 		throwIfJoinCancelled(signal);
-		const preparedBatch = this.takePreparedIndependentAppendBatch(
-			entries,
-			headFlags,
-		);
-		if (!preparedBatch) {
-			return false;
-		}
+		if (entries.some((entry) => this._joining.has(entry.hash))) return false;
 
 		let hashMutationLockOwner: EntryIndexHashMutationLockOwner | undefined;
 		let coordinateCompletionPending = false;
 		const batchPromise = (async () => {
-			if (options.__peerbitOnJoinCommitted) {
-				hashMutationLockOwner = await this.entryIndex.acquireHashMutationLocks(
-					entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
-				);
-			}
+			hashMutationLockOwner = await this.lockJoinBatch(
+				entries,
+				batchHashes,
+				generation,
+			);
+			if (!hashMutationLockOwner) return false;
+			throwIfJoinCancelled(signal);
+			const preparedBatch = this.takePreparedIndependentAppendBatch(
+				entries,
+				headFlags,
+			);
+			if (!preparedBatch) return false;
 			const clockStartedAt = internalProfileStart(profile);
 			for (const entry of entries) {
 				this._hlc.update(entry.meta.clock.timestamp);
@@ -5529,9 +5561,7 @@ export class Log<T> {
 				messages: 1,
 			});
 			const indexStartedAt = internalProfileStart(profile);
-			const trustedMissing =
-				options.__peerbitEntriesAlreadyMissing === true &&
-				batchHashes.size === entries.length;
+			const trustedMissing = options.__peerbitEntriesAlreadyMissing === true;
 			coordinateCompletionPending = !!options.__peerbitOnJoinCommitted;
 			await this.entryIndex.putAppendBatch(entries, {
 				unique: trustedMissing,
@@ -5563,6 +5593,7 @@ export class Log<T> {
 				hashMutationLockOwner = undefined;
 			}
 
+			this.markJoinCommitted(entries[0]!.hash);
 			const changeStartedAt = internalProfileStart(profile);
 			if (options.__peerbitOnAppendHashes && !options.onChange) {
 				await options.__peerbitOnAppendHashes(
@@ -5590,6 +5621,7 @@ export class Log<T> {
 					hashOnly: !!options.__peerbitOnAppendHashes && !options.onChange,
 				},
 			});
+			return true;
 		})()
 			.catch((error) => {
 				if (coordinateCompletionPending)
@@ -5599,16 +5631,10 @@ export class Log<T> {
 			.finally(() => {
 				if (hashMutationLockOwner)
 					this.entryIndex.releaseHashMutationLocks(hashMutationLockOwner);
-				for (const entry of entries) {
-					this._joining.delete(entry.hash);
-				}
 			});
 
-		for (const entry of entries) {
-			this._joining.set(entry.hash, batchPromise);
-		}
-		await batchPromise;
-		return true;
+		this.trackJoining(batchHashes, batchPromise);
+		return batchPromise;
 	}
 
 	private takePreparedIndependentAppendBatch(
@@ -5668,13 +5694,8 @@ export class Log<T> {
 		};
 	}
 
-	/**
-	 * Bottom up join of entries into the log
-	 * @param entry
-	 * @param options
-	 * @returns
-	 */
-
+	// False means incomplete ancestry. A borrower may have the missing
+	// references, so let it try. Existing, CUT-covered and denied entries are final.
 	private async joinRecursively(
 		entry: Entry<T>,
 		options: {
@@ -5697,7 +5718,7 @@ export class Log<T> {
 			typeof options.remote === "object" ? options.remote.signal : undefined;
 		throwIfJoinCancelled(signal);
 		if (this.entryIndex.length > (options.length ?? Number.MAX_SAFE_INTEGER)) {
-			return false;
+			return true;
 		}
 
 		if (!entry.hash) {
@@ -5707,7 +5728,7 @@ export class Log<T> {
 		const joinPlan = await this.entryIndex.planJoin(entry, options.reset);
 		throwIfJoinCancelled(signal);
 		if (joinPlan.skip) {
-			return false;
+			return true;
 		}
 
 		entry.init(this);
@@ -5720,7 +5741,7 @@ export class Log<T> {
 		throwIfJoinCancelled(signal);
 
 		if (joinPlan.coveredByCut) {
-			return false;
+			return true;
 		}
 
 		if (!joinPlan.cutChecked) {
@@ -5735,7 +5756,7 @@ export class Log<T> {
 					v.meta.next.includes(entry.hash) &&
 					Sorting.compare(entry, v, this._sortFn) < 0
 				) {
-					return false; // already deleted
+					return true; // already deleted
 				}
 			}
 		}
@@ -5755,7 +5776,7 @@ export class Log<T> {
 					prev;
 					prev = this._joining.get(a)
 				) {
-					if (await this.waitForBorrowedJoin(prev, signal))
+					if (await this.waitForBorrowedJoin(prev, signal, true))
 						continue parentPlanLoop;
 				}
 
@@ -5782,19 +5803,19 @@ export class Log<T> {
 			}
 
 			parentLoop: for (const parent of parents) {
-				throwIfJoinCancelled(signal);
 				const a = parent.hash;
-				for (
-					let prev = this._joining.get(a);
-					prev;
-					prev = this._joining.get(a)
-				) {
-					if (await this.waitForBorrowedJoin(prev, signal)) continue parentLoop;
-				}
-
 				let nested = parent.entry ?? localParentByHash.get(a);
-				try {
-					if (!nested) {
+				// Another delivery can claim the parent during the remote read.
+				for (;;) {
+					throwIfJoinCancelled(signal);
+					const prev = this._joining.get(a);
+					if (prev) {
+						if (await this.waitForBorrowedJoin(prev, signal, true))
+							continue parentLoop;
+						continue;
+					}
+					if (nested) break;
+					try {
 						const from = await options.resolveRemoteFrom?.(a, remote?.signal);
 						nested = await Entry.fromMultihash<T>(this._storage, a, {
 							remote: {
@@ -5803,29 +5824,26 @@ export class Log<T> {
 								...(from && from.length > 0 ? { from } : {}),
 							},
 						});
+					} catch (error) {
+						rethrowJoinCancellation(error, signal);
+						if (isRecoverableJoinResolveError(error)) return false;
+						throw error;
 					}
-				} catch (error) {
-					rethrowJoinCancellation(error, signal);
-					if (isRecoverableJoinResolveError(error)) {
-						return false;
-					}
-					throw error;
 				}
-				throwIfJoinCancelled(signal);
 
 				const p = this.joinRecursively(
 					nested,
 					options.isHead ? { ...options, isHead: false } : options,
 				);
 				this.trackJoining(nested.hash, p);
-				await p;
+				if (!(await p)) return false;
 			}
 		}
 
 		if (this._canAppend) {
 			const allowed = await this._canAppend(entry);
 			throwIfJoinCancelled(signal);
-			if (!allowed) return false;
+			if (!allowed) return true;
 		}
 
 		const clock = await entry.getClock();
@@ -5877,6 +5895,7 @@ export class Log<T> {
 
 		const removed = pendingDeletes.map((x) => x.entry);
 
+		this.markJoinCommitted(entry.hash);
 		if (options.onChange) {
 			await this.runWithMutationCallback(() =>
 				options.onChange!({
