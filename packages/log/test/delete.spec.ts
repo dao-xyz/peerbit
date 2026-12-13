@@ -418,6 +418,80 @@ describe("delete", function () {
 	});
 
 	describe("deleteRecursively", () => {
+		it("stops when a predecessor leaves the log during resolution", async () => {
+			const log = new Log<Uint8Array>();
+			logs.add(log);
+			await log.open(store, signKey, { nativeGraph: false });
+			const { entry: ancestor } = await log.append(Uint8Array.of(1));
+			const { entry: bridge } = await log.append(Uint8Array.of(2));
+			(log.entryIndex as any).cache.clear();
+			const get = store.get.bind(store);
+			store.get = async (cid, options) => {
+				const bytes = await get(cid, options);
+				if (cid === bridge.hash) {
+					store.get = get;
+					await log.delete(cid);
+					await store.put(bytes!);
+				}
+				return bytes;
+			};
+			const { removed } = await log.append(Uint8Array.of(3), {
+				meta: { type: EntryType.CUT, next: [bridge] },
+			});
+			expect(await log.has(bridge.hash)).to.be.false;
+			expect(await store.has(bridge.hash)).to.be.true;
+			expect(removed).to.be.empty;
+			expect(await log.has(ancestor.hash)).to.be.true;
+		});
+
+		for (const nativeGraph of [false, true]) {
+			it(`stops a CUT at an unindexed block (nativeGraph=${nativeGraph})`, async () => {
+				const log = new Log<Uint8Array>();
+				logs.add(log);
+				await log.open(store, signKey, { nativeGraph });
+				const { entry: ancestor } = await log.append(Uint8Array.of(1));
+				const { entry: bridge } = await log.append(Uint8Array.of(2));
+				const bytes = (await store.get(bridge.hash))!;
+				await log.delete(bridge.hash);
+				// A shared block store can still have the bytes outside this log.
+				expect(await store.put(bytes)).equal(bridge.hash);
+				store.get = async () => {
+					throw new Error("Unexpected read outside the log");
+				};
+				const { removed } = await log.append(Uint8Array.of(3), {
+					meta: { type: EntryType.CUT, next: [bridge] },
+				});
+				expect(removed).to.be.empty;
+				expect(await log.has(ancestor.hash)).to.be.true;
+				expect(await store.has(ancestor.hash)).to.be.true;
+				expect(await log.has(bridge.hash)).to.be.false;
+				expect(await store.has(bridge.hash)).to.be.true;
+			});
+
+			it(`ignores stale recursive removal roots (nativeGraph=${nativeGraph})`, async () => {
+				const log = new Log<Uint8Array>();
+				logs.add(log);
+				await log.open(store, signKey, { nativeGraph });
+				const { entry: ancestor } = await log.append(Uint8Array.of(1));
+				const { entry: stale } = await log.append(Uint8Array.of(2));
+				await log.delete(stale.hash);
+				expect(await log.deleteRecursively(stale)).to.be.empty;
+				expect(await log.has(ancestor.hash)).to.be.true;
+			});
+
+			it(`keeps a skipped root even if repeated (nativeGraph=${nativeGraph})`, async () => {
+				const log = new Log<Uint8Array>();
+				logs.add(log);
+				await log.open(store, signKey, { nativeGraph });
+				const { entry: ancestor } = await log.append(Uint8Array.of(1));
+				const { entry: tip } = await log.append(Uint8Array.of(2));
+				const removed = await log.deleteRecursively([tip, tip], true);
+				expect(removed.map((entry) => entry.hash)).deep.equal([ancestor.hash]);
+				expect(await log.has(tip.hash)).to.be.true;
+				expect(log.length).equal(1);
+			});
+		}
+
 		it("deleted unreferences", async () => {
 			const log = new Log();
 			logs.add(log);

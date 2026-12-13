@@ -5960,14 +5960,13 @@ export class Log<T> {
 		return removedEntries;
 	}
 
-	/// TODO simplify methods below
 	async prepareDeleteRecursively(
 		from:
 			| { hash: string; meta: { next: string[] } }
 			| { hash: string; meta: { next: string[] } }[],
 		skipFirst = false,
 	) {
-		const entries = Array.isArray(from) ? [...from] : [from];
+		const entries = Array.isArray(from) ? from : [from];
 		const nativeDeletePlan = this.entryIndex.planDeleteRecursively(
 			entries,
 			skipFirst,
@@ -5982,38 +5981,31 @@ export class Log<T> {
 			return toDelete;
 		}
 
-		const stack = entries;
-		const promises: (Promise<void> | void)[] = [];
-		let counter = 0;
+		// Follow only links admitted to this log. Blocks and caller-supplied
+		// entries may outlive their membership in the index.
+		const stack = entries.map((entry) => entry.hash);
+		const visited = new Set<string>();
 		const toDelete: PendingDelete<T>[] = [];
-
 		while (stack.length > 0) {
-			const entry = stack.pop()!;
-			const skip = counter === 0 && skipFirst;
-			if (!skip) {
-				const deleteFn = await this.prepareDelete(entry.hash);
-				deleteFn.entry &&
-					toDelete.push({ entry: deleteFn.entry, fn: deleteFn.fn });
-			}
+			const hash = stack.pop()!;
+			if (visited.has(hash)) continue;
+			visited.add(hash);
+			const pending = await this.prepareDelete(hash);
+			if (!pending.entry) continue;
+			if (!skipFirst || visited.size > 1) toDelete.push(pending);
 
-			for (const next of entry.meta.next) {
-				const entriesThatHasNext = await this.entryIndex.getJoinChildren(next);
-
-				// if there are no entries which is not of "CUT" type, we can safely delete the next entry
-				// figureately speaking, these means where are cutting all branches to a stem, so we can delete the stem as well
-				let hasAlternativeNext = !!entriesThatHasNext.find(
-					(x) => x.meta.type !== EntryType.CUT && x.hash !== entry.hash, // second arg is to avoid references to the same entry that is to be deleted (i.e we are looking for other entries)
-				);
-				if (!hasAlternativeNext) {
-					const ne = await this.get(next);
-					if (ne) {
-						stack.push(ne);
-					}
-				}
+			for (const next of pending.entry.meta.next) {
+				if (visited.has(next)) continue;
+				const children = await this.entryIndex.getJoinChildren(next);
+				if (
+					children.some((x) => x.meta.type !== EntryType.CUT && x.hash !== hash)
+				)
+					continue;
+				// Observers may need the payload. Check membership before reading
+				// it and again in prepareDelete after the read.
+				if ((await this.has(next)) && (await this.get(next))) stack.push(next);
 			}
-			counter++;
 		}
-		await Promise.all(promises);
 		return toDelete;
 	}
 
