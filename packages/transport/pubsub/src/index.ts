@@ -247,7 +247,13 @@ const DIRECT_SHARD_ROOT_CONFIRM_TIMEOUT_MS = 2_000;
 const RELAY_ROOT_PREFLIGHT_TIMEOUT_MS = 2_000;
 const RELAY_ROOT_PREFLIGHT_REUSE_MS = 2_000;
 
+type SuppressedRootClaim = {
+	bytes: Uint8Array;
+	timestamp: bigint;
+	recheck: boolean;
+};
 type RelayRootProbeResult = {
+	suppression?: SuppressedRootClaim;
 	claim: TopicRootCandidateClaimRecord;
 	routes: string[];
 	status: "alive" | "failed" | "unknown";
@@ -499,7 +505,7 @@ export class TopicControlPlane
 	// the map is bounded by the same retained-origin cap as the claim map.
 	private readonly suppressedDepartedTopicRootCandidateClaims = new Map<
 		string,
-		{ bytes: Uint8Array; timestamp: bigint }
+		SuppressedRootClaim
 	>();
 	// Active claims expire, but their per-origin timestamp floors survive for the
 	// auto-mode lifecycle so a frozen wall clock cannot renew a replayed lease.
@@ -1419,20 +1425,25 @@ export class TopicControlPlane
 	private suppressTopicRootCandidateClaim(
 		origin: string,
 		claim: TopicRootCandidateClaimRecord,
+		recheck = false,
 	): boolean {
+		const previous =
+			this.suppressedDepartedTopicRootCandidateClaims.get(origin);
 		if (
 			!this.autoTopicRootCandidates ||
 			origin === this.publicKeyHash ||
 			this.peers.has(origin) ||
 			this.signedTopicRootCandidateClaims.get(origin) !== claim ||
-			this.isDepartedTopicRootCandidateClaimSuppressed(origin, claim)
+			previous?.recheck === false
 		)
 			return false;
+		// Invalidate outstanding probes even if this origin is already absent.
 		this.suppressedDepartedTopicRootCandidateClaims.set(origin, {
+			recheck,
 			bytes: claim.bytes,
 			timestamp: claim.timestamp,
 		});
-		return true;
+		return !previous;
 	}
 
 	private topicRootRouteObservations(origin: string): string[] {
@@ -1468,6 +1479,7 @@ export class TopicControlPlane
 		const captured = claims.map(([origin, claim]) => ({
 			origin,
 			claim,
+			suppression: this.suppressedDepartedTopicRootCandidateClaims.get(origin),
 			routes: this.topicRootRouteObservations(origin),
 		}));
 		const cohort: RelayRootProbeCohort = {
@@ -1477,9 +1489,10 @@ export class TopicControlPlane
 			promise: Promise.resolve()
 				.then(async () => {
 					const outcomes = await Promise.all(
-						captured.map(async ({ origin, claim, routes }) => {
+						captured.map(async ({ origin, claim, suppression, routes }) => {
 							const cached = previous?.get(origin);
 							if (
+								!suppression &&
 								cached?.claim === claim &&
 								cached.status === "alive" &&
 								performance.now() - cached.observedAt <
@@ -1570,7 +1583,13 @@ export class TopicControlPlane
 							}
 							return [
 								origin,
-								{ claim, routes, status, observedAt: performance.now() },
+								{
+									claim,
+									suppression,
+									routes,
+									status,
+									observedAt: performance.now(),
+								},
 							] as const;
 						}),
 					);
@@ -1606,10 +1625,11 @@ export class TopicControlPlane
 			return false;
 		const claims = [...this.signedTopicRootCandidateClaims.entries()]
 			.filter(
-				([origin, claim]) =>
+				([origin]) =>
 					origin !== this.publicKeyHash &&
 					!this.peers.has(origin) &&
-					!this.isDepartedTopicRootCandidateClaimSuppressed(origin, claim),
+					this.suppressedDepartedTopicRootCandidateClaims.get(origin)
+						?.recheck !== false,
 			)
 			.slice(0, TOPIC_ROOT_CANDIDATES_MAX);
 		if (claims.length === 0) return false;
@@ -1672,17 +1692,15 @@ export class TopicControlPlane
 					let changed = false;
 					let unknown = false;
 					for (const [origin, claim] of claims) {
-						if (
-							this.peers.has(origin) ||
-							this.isDepartedTopicRootCandidateClaimSuppressed(origin, claim)
-						)
-							continue;
+						if (this.peers.has(origin)) continue;
 						const observed = outcomes.get(origin);
+						const suppression =
+							this.suppressedDepartedTopicRootCandidateClaims.get(origin);
 						if (
 							this.signedTopicRootCandidateClaims.get(origin) !== claim ||
 							observed?.claim !== claim
 						) {
-							unknown = true;
+							if (!suppression) unknown = true;
 							continue;
 						}
 						const freshRoute =
@@ -1690,6 +1708,19 @@ export class TopicControlPlane
 							this.topicRootRouteObservations(origin).some(
 								(route) => !observed.routes.includes(route),
 							);
+						if (suppression) {
+							// Only a fresh origin ACK after this route loss can restore
+							// the retained lease. Neither a route hint nor a replay can.
+							if (observed.suppression !== suppression || !suppression.recheck)
+								continue;
+							if (observed.status === "alive") {
+								this.suppressedDepartedTopicRootCandidateClaims.delete(origin);
+								changed = true;
+							} else if (observed.status === "failed" && !freshRoute) {
+								suppression.recheck = false;
+							}
+							continue;
+						}
 						if (freshRoute || observed.status === "alive") continue;
 						if (observed.status === "unknown") unknown = true;
 						else
@@ -4487,7 +4518,7 @@ export class TopicControlPlane
 			!this.maybeDisableAutoTopicRootCandidatesIfExternallyConfigured() &&
 			claim &&
 			!this.routes.isReachable(this.publicKeyHash, publicKeyHash) &&
-			this.suppressTopicRootCandidateClaim(publicKeyHash, claim)
+			this.suppressTopicRootCandidateClaim(publicKeyHash, claim, true)
 		) {
 			this.rebuildAutoTopicRootCandidatesFromClaims(BigInt(Date.now()), {
 				immediate: true,
