@@ -5073,6 +5073,7 @@ export class Documents<
 				this._index._cacheResolvedIdentityValue(
 					commit.key.primitive,
 					commit.document,
+					commit.append.hash,
 				);
 			};
 			const persisted = persistNativeBackboneDocumentIndexCommit();
@@ -5213,6 +5214,7 @@ export class Documents<
 					this._index._cacheResolvedIdentityValue(
 						commit.key.primitive,
 						commit.document,
+						commit.append.hash,
 					);
 					if (!shouldPrepareChange) {
 						modified.add(commit.key.primitive);

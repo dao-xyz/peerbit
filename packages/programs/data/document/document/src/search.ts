@@ -1152,7 +1152,7 @@ export class DocumentIndex<
 	private _queryProfile?: DiagnosticSink;
 
 	private _resolverProgramCache?: Map<string | number | bigint, T>;
-	private _resolverCache?: Cache<T>;
+	private _resolverCache?: Cache<{ head: string; value: T }>;
 	private isProgramValued: boolean;
 	private _maybeOpen: (value: T & Program) => Promise<T & Program>;
 	private canSearch?: CanSearch;
@@ -2782,7 +2782,7 @@ export class DocumentIndex<
 			coerceWithContext(value, context),
 			indexable,
 		);
-		this.cacheResolvedValue(id.primitive, value);
+		this.cacheResolvedValue(id.primitive, value, context.head);
 		const handleError = (error: unknown) => {
 			if (error instanceof indexerTypes.NotStartedError && this.closed) {
 				return indexedValue;
@@ -2827,7 +2827,7 @@ export class DocumentIndex<
 			coerceWithContext(value, context),
 			indexable,
 		);
-		this.cacheResolvedValue(id.primitive, value);
+		this.cacheResolvedValue(id.primitive, value, context.head);
 		const handleError = (error: unknown) => {
 			if (error instanceof indexerTypes.NotStartedError && this.closed) {
 				return indexedValue;
@@ -2877,7 +2877,7 @@ export class DocumentIndex<
 		if (!indexedValue) {
 			return;
 		}
-		this.cacheResolvedValue(id.primitive, value);
+		this.cacheResolvedValue(id.primitive, value, context.head);
 		const valuePrefixBytes = this.nativeBackboneDocumentIndexValuePrefixBytes(
 			nativeDocumentIndex,
 			context,
@@ -3082,7 +3082,7 @@ export class DocumentIndex<
 			if (!valuePrefixBytes) {
 				return;
 			}
-			this.cacheResolvedValue(item.id.primitive, item.value);
+			this.cacheResolvedValue(item.id.primitive, item.value, item.context.head);
 			indexedValues.push(indexedValue);
 			batchValues.push({
 				// Encoded native batches store from encodedValueParts; descriptor
@@ -3172,7 +3172,7 @@ export class DocumentIndex<
 			} else {
 				return;
 			}
-			this.cacheResolvedValue(item.id.primitive, item.value);
+			this.cacheResolvedValue(item.id.primitive, item.value, item.context.head);
 			batchValues.push({
 				id: item.id,
 				encodedValueParts,
@@ -3215,7 +3215,7 @@ export class DocumentIndex<
 
 		const indexedValues = values.map((item) => {
 			const indexable = item.value as any as I;
-			this.cacheResolvedValue(item.id.primitive, item.value);
+			this.cacheResolvedValue(item.id.primitive, item.value, item.context.head);
 			return {
 				indexable,
 				value: coerceWithIndexed(
@@ -3306,7 +3306,7 @@ export class DocumentIndex<
 		orderedSession?: DocumentIndexWriteSession<I>,
 	): Promise<{ context: types.Context; indexable: I }> {
 		const idString = id.primitive;
-		this.cacheResolvedValue(idString, value);
+		this.cacheResolvedValue(idString, value, context.head);
 		const valueToIndex = this.transformerIsIdentity
 			? (value as any as I)
 			: await this.transformWithDetachedFacts(
@@ -3386,7 +3386,11 @@ export class DocumentIndex<
 			transformed = new Array(values.length);
 			for (let i = 0; i < values.length; i++) {
 				const item = values[i]!;
-				this.cacheResolvedValue(item.id.primitive, item.value);
+				this.cacheResolvedValue(
+					item.id.primitive,
+					item.value,
+					item.context.head,
+				);
 				const indexable = item.value as any as I;
 				coerceWithIndexed(item.value, indexable);
 				coerceWithContext(item.value, item.context);
@@ -3395,7 +3399,11 @@ export class DocumentIndex<
 		} else {
 			transformed = await Promise.all(
 				values.map(async (item) => {
-					this.cacheResolvedValue(item.id.primitive, item.value);
+					this.cacheResolvedValue(
+						item.id.primitive,
+						item.value,
+						item.context.head,
+					);
 					const indexable = await this.transformer(item.value, item.context);
 					coerceWithIndexed(item.value, indexable);
 					coerceWithContext(item.value, item.context);
@@ -3471,16 +3479,22 @@ export class DocumentIndex<
 	public _cacheResolvedIdentityValue(
 		id: string | number | bigint,
 		value: T,
+		head?: string,
 	): void {
-		this.cacheResolvedValue(id, value);
+		this.cacheResolvedValue(id, value, head);
 	}
 
-	private cacheResolvedValue(id: string | number | bigint, value: T): void {
+	private cacheResolvedValue(
+		id: string | number | bigint,
+		value: T,
+		head: string | undefined,
+	): void {
 		if (this.isProgramValued) {
 			this._resolverProgramCache!.set(id, value);
 			indexCacheLogger("cache:set:program", { id });
-		} else if (this._resolverCache) {
-			this._resolverCache.add(id, value);
+		} else if (this._resolverCache && head != null) {
+			// A transform may fail before the candidate's mutable __context is set.
+			this._resolverCache.add(id, { head, value });
 			indexCacheLogger("cache:set:value", { id });
 		}
 	}
@@ -3782,7 +3796,7 @@ export class DocumentIndex<
 		const shouldResolve =
 			resolve &&
 			requestClazz === types.SearchRequestIndexed &&
-			!this.indexedTypeIsDocumentType &&
+			!this.canResolveFromIndex &&
 			results;
 
 		if (results) {
@@ -3832,6 +3846,13 @@ export class DocumentIndex<
 		return this.index.getSize();
 	}
 
+	private get canResolveFromIndex() {
+		return (
+			this.indexedTypeIsDocumentType &&
+			(this.transformerIsIdentity || this.isProgramValued)
+		);
+	}
+
 	private async resolveDocument(value: {
 		id?: indexerTypes.IdPrimitive;
 		indexed: I;
@@ -3842,13 +3863,16 @@ export class DocumentIndex<
 			value.id ??
 			indexerTypes.toId(this.indexByResolver(value.indexed)).primitive;
 
-		const cached =
-			this._resolverCache?.get(id) || this._resolverProgramCache?.get(id);
-		if (cached != null) {
-			return { value: cached };
+		const cached = this._resolverCache?.get(id);
+		if (cached && cached.head === value.head) {
+			return cached;
+		}
+		const program = this._resolverProgramCache?.get(id);
+		if (program != null) {
+			return { value: program };
 		}
 
-		if (this.indexedTypeIsDocumentType) {
+		if (this.canResolveFromIndex) {
 			// cast value to T, i.e. convert the class but keep all properties except the __context
 			const obj = Object.assign(
 				Object.create(this.documentType.prototype),

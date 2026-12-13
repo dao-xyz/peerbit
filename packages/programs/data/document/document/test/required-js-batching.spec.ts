@@ -700,6 +700,23 @@ describe("required JS-authorized document batching", function () {
 		await assertCommitted(error);
 	});
 
+	it("reports the exact singleton hash when the log index rejects after applying", async () => {
+		directory = await mkdtemp(join(tmpdir(), "peerbit-required-js-batch-"));
+		await open(() => true, true);
+		const docs = documents().slice(0, 1);
+		const index = store.docs.log.log.entryIndex.properties.index;
+		const put = index.put.bind(index);
+		const cause = new Error("applied then rejected");
+		sinon.stub(index, "put").callsFake(async (row) => {
+			await put(row);
+			throw cause;
+		});
+		const error = await failed(store.docs.putMany(docs, options));
+		expect(error.cause).equal(cause);
+		await assertCommitted(error, docs);
+		await assertAbsent(docs);
+	});
+
 	it("compensates a second 64-row metadata chunk failure and reopens with only the prior document", async () => {
 		directory = await mkdtemp(join(tmpdir(), "peerbit-required-js-batch-"));
 		await open(() => true, true);

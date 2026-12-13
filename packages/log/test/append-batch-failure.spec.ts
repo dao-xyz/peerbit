@@ -10,6 +10,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sinon from "sinon";
+import { Timestamp } from "../src/clock.js";
 import { createEntry } from "../src/entry-create.js";
 import { ShallowEntry } from "../src/entry-shallow.js";
 import { Entry } from "../src/entry.js";
@@ -177,7 +178,76 @@ describe("appendMany persistent metadata failure", () => {
 		return present;
 	};
 
+	it("does not mistake an existing signed row for a fresh commit", async () => {
+		await open(false);
+		const meta = {
+			next: [],
+			timestamp: new Timestamp({ wallTime: 123n }),
+			gidSeed: new Uint8Array([5]),
+		};
+		const data = new Uint8Array([1]);
+		const { entry } = await log!.append(data, { meta });
+		const evidence = sinon.spy();
+		const options = {
+			meta: { ...meta, timestamp: meta.timestamp as Timestamp | undefined },
+			__peerbitOnLocalCommit: evidence,
+			canAppend: () => {
+				options.meta.timestamp = undefined;
+				return true;
+			},
+		};
+		const failure = new Error("refused repeated hash");
+		const fault = sinon
+			.stub(log!.entryIndex.properties.index, "put")
+			.rejects(failure);
+		expect((await outcome(log!.append(data, options))).error).equal(failure);
+		expect(fault.firstCall.args[0].hash).equal(entry.hash);
+		expect(evidence.called).equal(false);
+		expect(log!.length).equal(1);
+	});
+
 	for (const nativeGraph of [false, true]) {
+		for (const applied of [false, true]) {
+			it(`reconciles a refused index write (applied=${applied}, nativeGraph=${nativeGraph})`, async () => {
+				await open(nativeGraph, true);
+				const { entry: parent } = await log!.append(new Uint8Array([1]));
+				await log!.entryIndex.flushPendingWrites();
+				const index = log!.entryIndex.properties.index;
+				const put = index.put.bind(index);
+				const failure = new Error("index unavailable");
+				const fault = sinon.stub(index, "put").callsFake(put);
+				fault.onFirstCall().callsFake(async (row) => {
+					if (applied) await put(row);
+					throw failure;
+				});
+				const evidence = sinon.spy();
+				const options = {
+					meta: { next: [parent] },
+					__peerbitOnLocalCommit: evidence,
+				};
+				const { error } = await outcome(
+					log!.append(new Uint8Array([2]), options),
+				);
+				expect(error).equal(failure);
+				const hash = fault.firstCall.args[0].hash;
+				fault.restore();
+				expect(evidence.args.map(([hashes]) => hashes)).deep.equal(
+					applied ? [[hash]] : [],
+				);
+				const verify = async () => {
+					expect(log!.length).equal(applied ? 2 : 1);
+					expect(await log!.has(hash)).equal(applied);
+					expect((await log!.getHeads().all()).map((e) => e.hash)).deep.equal([
+						applied ? hash : parent.hash,
+					]);
+				};
+				await verify();
+				await close();
+				await open(nativeGraph, true);
+				await verify();
+			});
+		}
+
 		for (const mode of [
 			"success",
 			"second chunk",

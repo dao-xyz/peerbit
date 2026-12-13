@@ -165,6 +165,9 @@ const hasNativeCommitOwnershipAck = (
 type MaybePromise<T> = T | Promise<T>;
 
 type InternalAppendHashesSink = (hashes: string[]) => void | Promise<void>;
+// Caller-supplied clocks can reproduce a previously signed hash. Keep the
+// decision made before authorization, even if a callback changes the options.
+const explicitClockEntries = new WeakSet<Entry<any>>();
 // Private cross-package seam used by SharedLog to bind a post-commit delivery
 // proof to the exact lower-log mutation. Hash-only callers remain supported;
 // append paths additionally expose the just-committed Entry synchronously so a
@@ -4395,9 +4398,10 @@ export class Log<T> {
 		},
 		profile?: InternalProfileSink,
 	): Promise<Entry<T>> {
+		const timestamp = options.meta?.timestamp;
 		const clock = new Clock({
 			id: this._identity.publicKey.bytes,
-			timestamp: options?.meta?.timestamp || this._hlc.now(),
+			timestamp: timestamp ?? this._hlc.now(),
 		});
 
 		const properties = {
@@ -4436,6 +4440,7 @@ export class Log<T> {
 		const entry = await EntryV0.create<T>(
 			withInternalProfile(properties, profile),
 		);
+		if (timestamp) explicitClockEntries.add(entry);
 
 		if (!entry.hash) {
 			throw new Error("Unexpected");
@@ -4484,7 +4489,7 @@ export class Log<T> {
 		try {
 			try {
 				await this.entryIndex.put(entry, {
-					unique: true,
+					unique: !explicitClockEntries.has(entry),
 					isHead: true,
 					toMultiHash: false,
 					deferIndexWrite:
@@ -4553,18 +4558,31 @@ export class Log<T> {
 			return;
 		}
 
-		await this.entryIndex.putAppendBatch(entries, {
-			unique: true,
-			externalNextHashes,
-			heads,
-			prepared,
-			hashMutationLockOwner: preparedAppendChain?.hashMutationLockOwner,
-			deferIndexWrite:
-				options.deferIndexWrite ??
-				(options.durability
-					? options.durability === "buffered"
-					: this._appendDurability === "buffered"),
-		});
+		try {
+			await this.entryIndex.putAppendBatch(entries, {
+				unique: !explicitClockEntries.has(entries[0]!),
+				externalNextHashes,
+				heads,
+				prepared,
+				hashMutationLockOwner: preparedAppendChain?.hashMutationLockOwner,
+				deferIndexWrite:
+					options.deferIndexWrite ??
+					(options.durability
+						? options.durability === "buffered"
+						: this._appendDurability === "buffered"),
+			});
+		} catch (error) {
+			// A one-entry batch delegates to the scalar admission path.
+			if (
+				error instanceof EntryIndexPostCommitError &&
+				entries.length === 1 &&
+				entries[0]!.hash === error.committedHash
+			) {
+				localCommitEvidenceSink(options)?.([error.committedHash], entries);
+				throw error.cause;
+			}
+			throw error;
+		}
 	}
 
 	private async putAppendEntryBlocks(

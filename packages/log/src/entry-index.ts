@@ -2939,6 +2939,16 @@ export class EntryIndex<T> {
 		return existing;
 	}
 
+	private async hasExactRow(expected: ShallowEntry) {
+		try {
+			const row = await this.properties.index.get(toId(expected.hash));
+			return shallowEntryEquals(row?.value, expected);
+		} catch {
+			// A failed read cannot establish admission.
+			return false;
+		}
+	}
+
 	async put(
 		entry: Entry<any>,
 		properties: {
@@ -2988,6 +2998,7 @@ export class EntryIndex<T> {
 			...entry.meta.next,
 		]);
 		let notifyShadowedGids: (() => void) | undefined;
+		let appliedFailure: EntryIndexPostCommitError | undefined;
 
 		try {
 			const existingPromise = this.insertionPromises.get(entry.hash);
@@ -2997,12 +3008,8 @@ export class EntryIndex<T> {
 				const fn = async () => {
 					let admitted = false;
 					try {
-						if (properties.unique === true || !(await this.has(entry.hash))) {
-							this._length++;
-						}
-
-						// add cache after .has check before .has uses the cache
-						this.cache.add(entry.hash, entry);
+						const isNew =
+							properties.unique === true || !(await this.has(entry.hash));
 						const shallowEntry =
 							Entry.takePreparedShallowEntry(entry, properties.isHead) ??
 							entry.toShallow(properties.isHead);
@@ -3023,9 +3030,22 @@ export class EntryIndex<T> {
 								entry.meta.next,
 								hashMutationLockOwner,
 							);
-							await this.properties.index.put(shallowEntry);
+							try {
+								await this.properties.index.put(shallowEntry);
+							} catch (error) {
+								// An adapter may reject after applying the row. Finish
+								// graph and head updates only on exact evidence under lock.
+								if (!isNew || !(await this.hasExactRow(shallowEntry)))
+									throw error;
+								appliedFailure = new EntryIndexPostCommitError(
+									entry.hash,
+									error,
+								);
+							}
 						}
 						admitted = true;
+						if (isNew) this._length++;
+						this.cache.add(entry.hash, entry);
 						this.properties.nativeGraph?.graph.put(nativeEntry);
 
 						// check if gids has been shadowed, by query all nexts that have a different gid
@@ -3063,6 +3083,7 @@ export class EntryIndex<T> {
 				throw new EntryIndexPostCommitError(entry.hash, error);
 			}
 		}
+		if (appliedFailure) throw appliedFailure;
 	}
 
 	async putAppendBatch(
