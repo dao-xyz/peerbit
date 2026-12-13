@@ -205,6 +205,52 @@ describe("pubsub relay root recovery", function () {
 		);
 	});
 
+	it("rechecks a lost indirect route once across shards without reusing a pre-loss ACK", async () => {
+		clock = sinon.useFakeTimers();
+		const f = fixture();
+		await f.run();
+		const { subject, claims } = f;
+		subject.suppressTopicRootCandidateClaim(
+			"origin-0",
+			claims.get("origin-0"),
+			true,
+		);
+		subject.publishMessage.rejects(new DeliveryError("departed"));
+		const pending = Promise.all([f.run(), f.run()]);
+		await clock.tickAsync(2_000);
+		await pending;
+		expect(subject.publishMessage.callCount).to.equal(3);
+		await f.run();
+		expect(subject.publishMessage.callCount).to.equal(3);
+		expect(subject.suppressedDepartedTopicRootCandidateClaims.size).to.equal(1);
+		expectNoTimers();
+	});
+
+	it("does not restore a lease with an ACK from before the latest route loss", async () => {
+		clock = sinon.useFakeTimers();
+		const { subject, claims, run } = fixture();
+		const loseRoute = () =>
+			subject.suppressTopicRootCandidateClaim(
+				"origin-0",
+				claims.get("origin-0"),
+				true,
+			);
+		loseRoute();
+		const policy = pDefer<undefined>();
+		subject.topicRootControlPlane.setTopicRootResolver(() => policy.promise);
+		const pending = run();
+		await clock.tickAsync(0);
+		expect(subject.publishMessage.calledOnce).to.equal(true);
+		loseRoute();
+		policy.resolve(undefined);
+		await pending;
+		expect(subject.suppressedDepartedTopicRootCandidateClaims.size).to.equal(1);
+		await run();
+		expect(subject.publishMessage.callCount).to.equal(2);
+		expect(subject.suppressedDepartedTopicRootCandidateClaims.size).to.equal(0);
+		expectNoTimers();
+	});
+
 	it("shares completed observations with a cold shard arriving during policy recheck", async () => {
 		clock = sinon.useFakeTimers();
 		const f = fixture();
@@ -737,6 +783,12 @@ describe("pubsub relay root recovery", function () {
 			state.rebuildAutoTopicRootCandidatesFromClaims(undefined, {
 				immediate: true,
 			});
+			// A temporary route loss suppresses a still-live origin. A fresh
+			// reply from that origin must suffice before its next lease renewal.
+			receiver!.onPeerUnreachable(origin!.publicKeyHash);
+			const candidates = () =>
+				receiver!.topicRootControlPlane.getTopicRootCandidates();
+			expect(candidates()).not.to.include(origin!.publicKeyHash);
 			const entered = pDefer<DataMessage>();
 			const retried = pDefer<DataMessage>();
 			let writes = 0;
@@ -785,10 +837,15 @@ describe("pubsub relay root recovery", function () {
 				);
 			};
 			await ackFrom(relay!);
+			expect(candidates()).not.to.include(origin!.publicKeyHash);
 			expect(settled).to.equal(false);
 			expect(state._ackCallbacks.size).to.equal(loseFirstAck ? 2 : 1);
 			await ackFrom(origin!);
 			await result;
+			expect(candidates()).to.include(origin!.publicKeyHash);
+			expect(
+				state.topicRootCandidateClaimReplayFloors.get(origin!.publicKeyHash),
+			).to.equal(claim.timestamp);
 			expect(
 				state.suppressedDepartedTopicRootCandidateClaims.has(
 					origin!.publicKeyHash,
