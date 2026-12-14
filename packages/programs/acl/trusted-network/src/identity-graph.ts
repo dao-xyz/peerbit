@@ -16,25 +16,21 @@ export type RelationResolver = {
 	next: (relation: IdentityRelation) => PublicSignKey;
 };
 
-const LOCAL_ONLY_QUERY = { remote: false, local: true } as any;
+const LOCAL_ONLY_QUERY = { remote: false, local: true } as const;
 
 const searchRelations = async (
 	db: DocumentsLike<IdentityRelation, FromTo>,
 	query: { key: "from" | "to"; value: string },
-	options?: any,
+	options?: typeof LOCAL_ONLY_QUERY,
 ): Promise<IdentityRelation[]> => {
-	const request = new SearchRequest({
-		query: [
-			new StringMatch({
-				key: query.key,
-				value: query.value,
-			}),
-		],
-	});
-	const results = options
-		? await db.index.search(request, options)
-		: await db.index.search(request);
-	return Promise.all(results);
+	// search() caps results at the request's fetch count, even for local grants.
+	const request = new SearchRequest({ query: [new StringMatch(query)] });
+	const iterator = db.index.iterate(request, options);
+	try {
+		return await iterator.all();
+	} finally {
+		await iterator.close();
+	}
 };
 
 export const getFromByTo: RelationResolver = {
