@@ -2218,13 +2218,21 @@ export class EntryV0<T>
 	}
 
 	get payloadByteLength() {
-		return this._payload.byteLength;
+		// Prepared entries count the encoded application bytes. Exclude only a
+		// complete V0 Payload frame (variant + u32 length), without decoding it.
+		const payload = this._payload;
+		if (!(payload instanceof DecryptedThing)) return payload.byteLength;
+		const data = payload._data!;
+		if (data.byteLength < 5 || data[0] !== 0) return data.byteLength;
+		const header = new DataView(data.buffer, data.byteOffset, 5);
+		const size = header.getUint32(1, true);
+		return size === data.byteLength - 5 ? size : data.byteLength;
 	}
 
 	toShallow(isHead: boolean): ShallowEntry {
 		return new ShallowEntry({
 			hash: this.hash,
-			payloadSize: this._payload.byteLength,
+			payloadSize: this.payloadByteLength,
 			head: isHead,
 			meta: new ShallowMeta({
 				gid: this.meta.gid,

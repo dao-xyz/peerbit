@@ -427,9 +427,11 @@ describe("raw exchange-head sync", () => {
 				expect(db2.log.log.length).to.equal(1);
 				expect(lowerPutAppendFactsBatchSpy.callCount).to.equal(1);
 				expect(lowerPutAppendFactsBatchSpy.firstCall.args[0]).to.have.length(1);
-				expect(
-					lowerPutAppendFactsBatchSpy.firstCall.args[0][0].shallowEntry,
-				).to.exist;
+				const [{ shallowEntry }] = lowerPutAppendFactsBatchSpy.firstCall.args[0];
+				expect(shallowEntry?.payloadSize).to.equal(entry.payload.byteLength);
+				expect(entry.toShallow(true).payloadSize).to.equal(
+					shallowEntry?.payloadSize,
+				);
 				expect(putAppendChainSpy.callCount).to.equal(1);
 				expect(putBatchSpy.callCount).to.equal(0);
 				expect(lowerPutAppendBatchSpy.callCount).to.equal(0);
