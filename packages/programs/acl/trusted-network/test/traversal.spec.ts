@@ -121,6 +121,31 @@ describe("trust graph traversal", () => {
 			await session.stop();
 		});
 
+		it("lists incoming and outgoing grants across iterator pages", async () => {
+			const writers = await Promise.all(
+				Array.from({ length: 101 }, () => Ed25519Keypair.create()),
+			);
+			const reader = key(42);
+			for (const identity of writers) {
+				await network.add(identity.publicKey);
+				await network.add(reader, { identity });
+			}
+
+			const ids = writers.map(({ publicKey }) => publicKey.hashcode());
+			const incoming = await getFromByToLocalOnly.resolve(
+				reader,
+				network.trustGraph,
+			);
+			expect(incoming.map((edge) => edge.from.hashcode())).to.have.members(ids);
+			expect(
+				(await network.getTrusted()).map((k) => k.hashcode()),
+			).to.have.members([
+				network.rootTrust.hashcode(),
+				...ids,
+				reader.hashcode(),
+			]);
+		});
+
 		it("returns every trusted diamond participant exactly once", async () => {
 			const [a, b, c, d, e] = await Promise.all(
 				Array.from({ length: 5 }, () => Ed25519Keypair.create()),
