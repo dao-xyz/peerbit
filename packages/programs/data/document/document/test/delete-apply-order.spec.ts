@@ -203,6 +203,30 @@ describe("delete apply order", () => {
 		}
 	});
 
+	it("reports the deleted head when an older indexed payload is missing", async () => {
+		await openPeers();
+		const id = "missing-predecessor";
+		const { original, update } = await writeAncestorDelete(id);
+		await target.docs.log.join([original.entry, update.entry]);
+		const log = target.docs.log.log;
+		(log.entryIndex as any).cache.clear();
+		await log.blocks.rm(original.entry.hash);
+		expect(await log.has(original.entry.hash)).equal(true);
+		expect(await log.get(original.entry.hash)).equal(undefined);
+		expect(await getName(target, id)).equal("update");
+
+		const removed: string[] = [];
+		target.docs.events.addEventListener("change", (event) => {
+			removed.push(...event.detail.removed.map((doc) => doc.name!));
+		});
+		const { entry } = await source.docs.del(id, { target: "none" });
+		await target.docs.log.join([entry]);
+		expect(await getName(target, id)).equal(undefined);
+		expect(removed).deep.equal(["update"]);
+		expect(await log.has(update.entry.hash)).equal(false);
+		expect(await log.has(original.entry.hash)).equal(true);
+	});
+
 	it("removes a descendant when a delete names its ancestor", async () => {
 		await openPeers();
 		const id = "ancestor-delete";
