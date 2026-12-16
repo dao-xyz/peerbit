@@ -174,17 +174,35 @@ describe("trim", function () {
 		});
 	});
 
+	it("trims by encoded payload bytes after append and cold join", async () => {
+		const hashes: string[] = [];
+		for (const size of [1, 2, 3]) {
+			const { entry } = await log.append(new Uint8Array(size), {
+				meta: { next: [] },
+			});
+			hashes.push(entry.hash);
+		}
+		const replica = new Log<Uint8Array>();
+		logs.add(replica);
+		await replica.open(store, signKey);
+		await replica.join(hashes);
+		for (const copy of [log, replica]) {
+			expect(BigInt(await copy.entryIndex.getMemoryUsage())).equal(6n);
+			const removed = await copy.trim({ type: "bytelength", to: 5 });
+			expect(removed?.map((e) => e.hash)).deep.equal([hashes[0]]);
+			expect(BigInt(await copy.entryIndex.getMemoryUsage())).equal(5n);
+			expect(copy.length).equal(2);
+		}
+	});
+
 	it("cut back to bytelength", async () => {
 		const log = new Log<Uint8Array>();
 		logs.add(log);
-		await log.open(
-			store,
-			signKey,
-			{
-				trim: { type: "bytelength", to: 15, filter: { canTrim: () => true } },
-				encoding: JSON_ENCODING,
-			}, // bytelength is 15 so for every new helloX we hav eto delete the previous helloY
-		);
+		const to = JSON_ENCODING.encoder(new Uint8Array([1])).byteLength;
+		await log.open(store, signKey, {
+			trim: { type: "bytelength", to, filter: { canTrim: () => true } },
+			encoding: JSON_ENCODING,
+		});
 
 		const { entry: a1, removed: r1 } = await log.append(new Uint8Array([1]), {
 			meta: { next: [] },

@@ -242,6 +242,23 @@ describe("entry", function () {
 			expect(entry.meta.next.length).equal(0);
 		});
 
+		it("counts the serialized payload independently of cached values", async () => {
+			const entry = await createEntry({
+				store,
+				identity: signKey,
+				data: new Uint8Array(),
+			});
+			assert(entry instanceof EntryV0);
+			entry.payload.data = new Uint8Array(12);
+			expect(entry.toShallow(true).payloadSize).equal(0);
+			for (const bytes of [[0], [1, 0, 0, 0, 0], [0, 1, 0, 0, 0]]) {
+				entry._payload = new DecryptedThing<Payload<Uint8Array>>({
+					data: Uint8Array.from(bytes),
+				});
+				expect(entry.payloadByteLength).equal(bytes.length);
+			}
+		});
+
 		it("creates a encrypted entry with payload", async () => {
 			const payload = new Uint8Array([1]);
 			const senderKey = await X25519Keypair.create();
@@ -265,6 +282,14 @@ describe("entry", function () {
 			});
 			assert(entry.payload instanceof Payload);
 			expect(entry.payload.getValue()).to.deep.equal(payload);
+			assert(entry instanceof EntryV0);
+			expect(entry.toShallow(true).payloadSize).equal(
+				entry._payload.byteLength,
+			);
+			entry._payload.clear();
+			expect(entry.toShallow(true).payloadSize).equal(
+				entry._payload.byteLength,
+			);
 
 			// We can not have a hash check because nonce of encryption will always change
 			expect(entry.meta.gid).equal(sha256Base64Sync(Buffer.from("a")));
