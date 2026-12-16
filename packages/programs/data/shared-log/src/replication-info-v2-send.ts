@@ -24,6 +24,7 @@ const logger = loggerFn("peerbit:shared-log:replication-info-v2-send");
 const MAX_U64 = (1n << 64n) - 1n;
 const DEFAULT_SEND_RETRY_MS = 1_000;
 const DEFAULT_MAX_SEND_RETRY_MS = 30_000;
+const EARLY_CONFIRM_QUERY_MS = 100;
 const DEFAULT_CONFIRM_RETRY_MS = 1_000;
 const DEFAULT_CONFIRM_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_CONFIRMATION_WAITERS = 1_024;
@@ -42,7 +43,9 @@ type SendRequest =
 			revision: bigint;
 	  };
 
-type PendingRequest = SendRequest | { kind: "confirmation"; revision: bigint };
+type PendingRequest =
+	| SendRequest
+	| { kind: "confirmation"; revision: bigint; early: boolean };
 
 type ApplicationConfirmationRequest = {
 	sequence: bigint;
@@ -470,18 +473,38 @@ export class ReplicationInfoV2SendCoordinator<R extends "u32" | "u64"> {
 		return false;
 	}
 
-	private scheduleConfirmationRetry(): void {
+	private scheduleConfirmationRetry(initial: boolean): void {
 		if (this._confirmations.size === 0 || this._confirmationRetryTimer) {
 			return;
 		}
-		this._confirmationRetryTimer = setTimeout(() => {
+		const retry = () => {
 			this._confirmationRetryTimer = undefined;
-			this.nudgeConfirmations(true);
-		}, this.confirmationRetryMs);
+			this.nudgeConfirmations("retry");
+		};
+		// The first query can beat the receiver's commit by a few ms. Give
+		// that same sequence one more chance before the readiness watchdog
+		// rearms the stream. Share one timer and keep normal repair on schedule.
+		if (initial && this.confirmationRetryMs > EARLY_CONFIRM_QUERY_MS) {
+			const due = performance.now() + this.confirmationRetryMs;
+			this._confirmationRetryTimer = setTimeout(() => {
+				const remaining = Math.ceil(due - performance.now());
+				if (remaining <= 0) return retry();
+				this._confirmationRetryTimer = setTimeout(retry, remaining);
+				this._confirmationRetryTimer.unref?.();
+				this.nudgeConfirmations("query");
+			}, EARLY_CONFIRM_QUERY_MS);
+		} else {
+			this._confirmationRetryTimer = setTimeout(
+				retry,
+				this.confirmationRetryMs,
+			);
+		}
 		this._confirmationRetryTimer.unref?.();
 	}
 
-	private nudgeConfirmations(forceReassert = false): void {
+	private nudgeConfirmations(
+		mode: "initial" | "query" | "retry" = "initial",
+	): void {
 		this.settleConfirmations();
 		if (this._confirmations.size === 0 || this.deps.isClosed()) {
 			return;
@@ -499,25 +522,27 @@ export class ReplicationInfoV2SendCoordinator<R extends "u32" | "u64"> {
 					(state.inFlightRevision !== undefined &&
 						state.inFlightRevision >= revision) ||
 					(state.pending !== undefined && state.pending.revision >= revision) ||
-					(!forceReassert &&
+					(mode === "initial" &&
 						state.applicationConfirmationRequest !== undefined &&
 						state.applicationConfirmationRequest.revision >= revision)
 				) {
 					continue;
 				}
 				const requested = state.applicationConfirmationRequest;
+				if (mode === "query" && !requested) continue;
 				// A Full reserves the receiver's apply lane, which also closes its
 				// confirmation gate. Leave increasingly long query-only intervals
 				// for that commit to finish, while retaining Full repair for a quiet
 				// stream whose update reached transport but missed host admission.
 				if (
-					forceReassert &&
 					requested &&
-					Date.now() < requested.nextFullReassertAt
+					(mode === "query" ||
+						(mode === "retry" && Date.now() < requested.nextFullReassertAt))
 				) {
 					this.enqueueState(state, {
 						kind: "confirmation",
 						revision: requested.revision,
+						early: mode === "query",
 					});
 				} else {
 					if (requested) {
@@ -543,7 +568,7 @@ export class ReplicationInfoV2SendCoordinator<R extends "u32" | "u64"> {
 				}
 			}
 		}
-		this.scheduleConfirmationRetry();
+		this.scheduleConfirmationRetry(mode === "initial");
 	}
 
 	private waitForConfirmation(properties: {
@@ -1393,6 +1418,7 @@ export class ReplicationInfoV2SendCoordinator<R extends "u32" | "u64"> {
 	private async queryApplication(
 		state: ReplicationInfoV2SendState,
 		requested: ApplicationConfirmationRequest,
+		early = false,
 	): Promise<void> {
 		const signal = AbortSignal.any([
 			state.controller.signal,
@@ -1412,6 +1438,9 @@ export class ReplicationInfoV2SendCoordinator<R extends "u32" | "u64"> {
 			);
 		} catch (error) {
 			if (state.applicationConfirmationRequest === requested) {
+				// A failed early retry says nothing about the original query.
+				// Its reply can still arrive before the regular retry is due.
+				if (early && this.isCurrent(state)) return;
 				state.applicationConfirmationRequest = undefined;
 			}
 			if (!requested.controller.signal.aborted) {
@@ -1435,7 +1464,7 @@ export class ReplicationInfoV2SendCoordinator<R extends "u32" | "u64"> {
 			if (request.kind === "confirmation") {
 				const requested = state.applicationConfirmationRequest;
 				if (requested && this.supportsApplicationConfirmation(state)) {
-					await this.queryApplication(state, requested);
+					await this.queryApplication(state, requested, request.early);
 				}
 				state.inFlightRevision = undefined;
 				continue;
