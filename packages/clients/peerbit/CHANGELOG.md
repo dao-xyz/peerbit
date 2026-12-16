@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.4.17
+
+### Patch Changes
+
+- Updated dependencies [[`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58)]:
+  - @peerbit/pubsub@5.4.18
+  - @peerbit/program@6.0.74
+
 ## 5.4.16
 
 ### Patch Changes

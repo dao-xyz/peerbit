@@ -1,5 +1,19 @@
 # Changelog
 
+## 15.1.22
+
+### Patch Changes
+
+- [#1574](https://github.com/dao-xyz/peerbit/pull/1574) [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep log counts and heads consistent when a single index write fails and its outcome can be verified. Preserve the committed hash for a one-item batch. Check the indexed head before returning a cached document so a rejected update cannot replace the last readable value.
+
+- Updated dependencies [[`80b997b`](https://github.com/dao-xyz/peerbit/commit/80b997b44c8f74c9f71724512632e89d4e6bf50c), [`f034b20`](https://github.com/dao-xyz/peerbit/commit/f034b2056a0018ab3d2269459453692d91af974e), [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2), [`5b8e521`](https://github.com/dao-xyz/peerbit/commit/5b8e5218c337bc417f539ff980bb5b994efb18ca), [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58)]:
+  - @peerbit/log@6.2.48
+  - @peerbit/shared-log@16.0.51
+  - @peerbit/pubsub@5.4.18
+  - @peerbit/document-interface@3.2.92
+  - @peerbit/program@6.0.74
+  - @peerbit/rpc@6.2.10
+
 ## 15.1.21
 
 ### Patch Changes

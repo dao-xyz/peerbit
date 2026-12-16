@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.2.92
+
+### Patch Changes
+
+- Updated dependencies [[`80b997b`](https://github.com/dao-xyz/peerbit/commit/80b997b44c8f74c9f71724512632e89d4e6bf50c), [`f034b20`](https://github.com/dao-xyz/peerbit/commit/f034b2056a0018ab3d2269459453692d91af974e), [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2)]:
+  - @peerbit/log@6.2.48
+
 ## 3.2.91
 
 ### Patch Changes
