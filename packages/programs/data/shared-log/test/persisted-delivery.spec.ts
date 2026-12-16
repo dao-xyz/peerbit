@@ -2463,6 +2463,34 @@ describe("append delivery options — persisted receipts", function () {
 		).to.equal(false);
 	});
 
+	it("leaves receipt ingress headroom when the initial burst arrives late", async () => {
+		session = await TestSession.disconnected(2);
+		const [sender, receiver] = await Promise.all(
+			session.peers.map((peer) => peer.open(new EventStore<string, any>())),
+		);
+		let now = 3_000_000;
+		for (let i = 0; i < 38; i++) {
+			const reserve = () =>
+				(sender.log as any).reservePersistedReceiptEgress("peer", 1n, 512, now);
+			const wait = reserve();
+			if (wait > 0) {
+				now += wait;
+				expect(reserve()).to.equal(0);
+			}
+			// A short queue can delay the start of the receiver's refill clock.
+			const arrival = Math.max(3_000_005, now);
+			expect(
+				(receiver.log as any).admitPersistedReceiptIngress(
+					"peer",
+					1n,
+					512,
+					arrival,
+				),
+				`request ${i + 1}`,
+			).to.equal(true);
+		}
+	});
+
 	it("paces receipt egress across programs and sizes the omitted deadline", async () => {
 		session = await TestSession.disconnected(1);
 		const first = await session.peers[0].open(new EventStore<string, any>());
@@ -2471,12 +2499,10 @@ describe("append delivery options — persisted receipts", function () {
 		const secondLog = second.log as any;
 		const now = 3_000_000;
 
-		for (let request = 0; request < 8; request++) {
+		for (let request = 0; request < 15; request++) {
+			const log = request % 2 === 0 ? firstLog : secondLog;
 			expect(
-				firstLog.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
-			).to.equal(0);
-			expect(
-				secondLog.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
+				log.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
 			).to.equal(0);
 		}
 		expect(
@@ -2499,13 +2525,13 @@ describe("append delivery options — persisted receipts", function () {
 			60_000,
 		);
 		expect(firstLog.persistedDeliveryTimeoutMs(delivery, 8_193)).to.equal(
-			76_125,
+			76_250,
 		);
 		expect(firstLog.persistedDeliveryTimeoutMs(delivery, 100_000)).to.equal(
-			814_500,
+			814_625,
 		);
 		expect(firstLog.persistedDeliveryTimeoutMs(delivery, 1_000_000)).to.equal(
-			8_066_250,
+			8_066_375,
 		);
 		expect(
 			firstLog.persistedDeliveryTimeoutMs({ ...delivery, timeout: 7 }, 100_000),
@@ -2515,7 +2541,7 @@ describe("append delivery options — persisted receipts", function () {
 		const abortController = new AbortController();
 		const cancellation = new Error("cancel receipt pacing");
 		try {
-			for (let request = 0; request < 16; request++) {
+			for (let request = 0; request < 15; request++) {
 				expect(
 					firstLog.reservePersistedReceiptEgress("abort-peer", 1n, 512, now),
 				).to.equal(0);

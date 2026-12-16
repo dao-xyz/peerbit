@@ -268,6 +268,116 @@ describe("receive admission replication-info V2 sender streams", () => {
 		expect(coordinator._confirmationRetryTimer).to.be.undefined;
 	});
 
+	it("shares one 100 ms query retry without shifting the normal confirmation cadence", async () => {
+		const clock = sinon.useFakeTimers();
+		const peerSession = {};
+		openSessions.add(peerSession);
+		expect(accept(peerA, peerSession, challenge(87))).to.be.true;
+		await coordinator.drain();
+		const target = {
+			peerHash: peerA.hashcode(),
+			peerSession,
+			receiverTransportSession: 2n,
+		};
+		const queries: [number, RequestReplicationInfoV2AppliedMessage][] = [];
+		const snapshots: number[] = [];
+		rpcSend.callsFake(async (message) => {
+			if (message instanceof RequestReplicationInfoV2AppliedMessage) {
+				queries.push([Date.now(), message]);
+			} else if (message instanceof FullReplicationInfoV2Message) {
+				snapshots.push(Date.now());
+			}
+			return [];
+		});
+
+		// Delivery and its readiness watchdog can wait on the same Full.
+		const controller = new AbortController();
+		const wait = () =>
+			coordinator
+				.confirmLatestForPeer(target, { signal: controller.signal })
+				.catch((error) => error);
+		const first = wait();
+		await clock.tickAsync(50);
+		const second = wait();
+		await clock.tickAsync(2_950);
+		expect(snapshots).to.deep.equal([0, 2_000]);
+		expect(queries.map(([time]) => time)).to.deep.equal([
+			0, 100, 1_000, 2_000, 3_000,
+		]);
+		for (const [, query] of queries.slice(1)) {
+			expect(query).to.deep.equal(queries[0][1]);
+		}
+
+		const cancellation = new Error("cancel both confirmations");
+		controller.abort(cancellation);
+		expect(await first).to.equal(cancellation);
+		expect(await second).to.equal(cancellation);
+		expect(coordinator._confirmations.size).to.equal(0);
+		expect(coordinator._confirmationRetryTimer).to.be.undefined;
+	});
+
+	it("accepts a delayed first confirmation when the early query fails", async () => {
+		const clock = sinon.useFakeTimers();
+		const peerSession = {};
+		openSessions.add(peerSession);
+		expect(accept(peerA, peerSession, challenge(89))).to.be.true;
+		await coordinator.drain();
+		rpcSend.resetHistory();
+		const queries: RequestReplicationInfoV2AppliedMessage[] = [];
+		rpcSend.callsFake(async (message) => {
+			if (message instanceof RequestReplicationInfoV2AppliedMessage) {
+				queries.push(message);
+				if (queries.length === 2) throw new Error("early query failed");
+			}
+			return [];
+		});
+
+		const confirmation = coordinator.confirmLatest({ timeout: 500 });
+		void confirmation.catch(() => {});
+		await clock.tickAsync(120);
+		expect(queries).to.have.length(2);
+		expect(queries[1]).to.deep.equal(queries[0]);
+		expect(
+			coordinator.acceptApplied(
+				new ReplicationInfoV2AppliedMessage({
+					receiverChallenge: queries[0].receiverChallenge.slice(),
+					senderEpoch: queries[0].senderEpoch.slice(),
+					sequence: queries[0].sequence,
+					revision: queries[0].revision,
+				}),
+				{ from: peerA, receiverTransportSession: 2n },
+			),
+		).to.be.true;
+		await confirmation;
+		await clock.tickAsync(2_000);
+		expect(rpcSend.callCount).to.equal(3); // One Full and two queries.
+		expect(clock.countTimers()).to.equal(0);
+	});
+
+	it("cancels the early query when the last confirmation waiter aborts", async () => {
+		const clock = sinon.useFakeTimers();
+		const peerSession = {};
+		openSessions.add(peerSession);
+		expect(accept(peerA, peerSession, challenge(88))).to.be.true;
+		await coordinator.drain();
+		const controller = new AbortController();
+		const observed = coordinator
+			.confirmLatest({ signal: controller.signal })
+			.catch((error) => error);
+		await clock.tickAsync(99);
+		const state = coordinator._sendStates.get(peerA.hashcode())!;
+		expect(state.applicationConfirmationRequest).to.exist;
+		rpcSend.resetHistory();
+		const cancellation = new Error("cancel before early query");
+		controller.abort(cancellation);
+		expect(await observed).to.equal(cancellation);
+		expect(state.applicationConfirmationRequest).to.be.undefined;
+		expect(coordinator._confirmationRetryTimer).to.be.undefined;
+		expect(clock.countTimers()).to.equal(0);
+		await clock.tickAsync(2_000);
+		expect(rpcSend.notCalled).to.be.true;
+	});
+
 	it("reasserts a dropped first update until remote application is confirmed", async () => {
 		const clock = sinon.useFakeTimers();
 		coordinator.clearForClose();
