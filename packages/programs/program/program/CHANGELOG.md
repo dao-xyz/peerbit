@@ -1,5 +1,12 @@
 # Changelog
 
+## 6.0.74
+
+### Patch Changes
+
+- Updated dependencies [[`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58)]:
+  - @peerbit/pubsub@5.4.18
+
 ## 6.0.73
 
 ### Patch Changes

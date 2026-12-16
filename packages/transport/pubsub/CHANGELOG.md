@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.4.18
+
+### Patch Changes
+
+- [#1572](https://github.com/dao-xyz/peerbit/pull/1572) [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Recover a live topic root after a relay reconnects by checking for a fresh signed reply before joining the shard. This avoids waiting for the next lease renewal when peers disagree on the root.
+
 ## 5.4.17
 
 ### Patch Changes

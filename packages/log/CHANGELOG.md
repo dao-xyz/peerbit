@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.2.48
+
+### Patch Changes
+
+- [#1575](https://github.com/dao-xyz/peerbit/pull/1575) [`80b997b`](https://github.com/dao-xyz/peerbit/commit/80b997b44c8f74c9f71724512632e89d4e6bf50c) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep recursive deletion within the indexed log. A delayed CUT or stale removal request can no longer delete an ancestor through an entry that has left the log.
+
+- [#1577](https://github.com/dao-xyz/peerbit/pull/1577) [`f034b20`](https://github.com/dao-xyz/peerbit/commit/f034b2056a0018ab3d2269459453692d91af974e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Count plaintext payload bytes consistently on append, ordinary replay and prepared replication when trimming by byte length. Newly indexed entries exclude the five-byte V0 payload wrapper. Existing index rows retain their stored sizes until rebuilt. Encrypted payload sizes are unchanged.
+
+- [#1574](https://github.com/dao-xyz/peerbit/pull/1574) [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep log counts and heads consistent when a single index write fails and its outcome can be verified. Preserve the committed hash for a one-item batch. Check the indexed head before returning a cached document so a rejected update cannot replace the last readable value.
+
 ## 6.2.47
 
 ### Patch Changes

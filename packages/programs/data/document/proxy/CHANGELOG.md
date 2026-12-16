@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.0.143
+
+### Patch Changes
+
+- Updated dependencies [[`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2)]:
+  - @peerbit/document@15.1.22
+  - @peerbit/document-interface@3.2.92
+  - @peerbit/shared-log-proxy@2.0.136
+  - @peerbit/program@6.0.74
+  - @peerbit/canonical-host@1.0.97
+  - @peerbit/canonical-client@1.1.77
+
 ## 2.0.142
 
 ### Patch Changes

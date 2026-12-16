@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.81
+
+### Patch Changes
+
+- Updated dependencies []:
+  - peerbit@5.4.17
+  - @peerbit/program@6.0.74
+  - @peerbit/canonical-client@1.1.77
+  - @peerbit/program-react@0.4.78
+
 ## 1.1.80
 
 ### Patch Changes

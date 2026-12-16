@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.2.177
+
+### Patch Changes
+
+- Updated dependencies [[`80b997b`](https://github.com/dao-xyz/peerbit/commit/80b997b44c8f74c9f71724512632e89d4e6bf50c), [`b0d18f9`](https://github.com/dao-xyz/peerbit/commit/b0d18f9049b5a7bb770c401b8151b4914add4dea), [`f034b20`](https://github.com/dao-xyz/peerbit/commit/f034b2056a0018ab3d2269459453692d91af974e), [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2), [`5b8e521`](https://github.com/dao-xyz/peerbit/commit/5b8e5218c337bc417f539ff980bb5b994efb18ca)]:
+  - @peerbit/log@6.2.48
+  - @peerbit/trusted-network@6.0.153
+  - @peerbit/shared-log@16.0.51
+  - @peerbit/program@6.0.74
+  - @peerbit/rpc@6.2.10
+
 ## 3.2.176
 
 ### Patch Changes
