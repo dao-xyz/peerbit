@@ -10,6 +10,37 @@ The TypeScript `benchmark:*` harnesses in `package.json` run with
 environment knobs are documented in each file's header. `BENCH_JSON=1`
 switches every harness to machine-readable JSON on stdout.
 
+## three-peer-append.mjs
+
+This harness uses three separate Node processes and three TCP proxies on one
+host. After `pnpm run build` at the repository root, run from this package:
+
+```sh
+node benchmark/three-peer-append.mjs log 128 1 0 3
+node benchmark/three-peer-append.mjs log 128 3 0 3
+node benchmark/three-peer-append.mjs chain 64 1 50 2
+node benchmark/three-peer-append.mjs chain 128 1 50 2
+```
+
+Arguments: mode, 1 KiB values per writer per burst, writers, added RTT in ms,
+bursts. Compare identical commands on two builds, copying only the harness
+to the older tree if needed. The first burst starts after replication and
+session readiness; later bursts extend the same logs.
+
+- `log`: simultaneous independent writes with two remote persisted receipts
+  each, default deadline. Compare the maximum writer `wallMs`, summed
+  `receiptRPCs` and `timeouts`. A post-commit timeout fails the process after
+  offline checks; eventual visibility alone does not count as confirmation.
+- `chain`: one ordinary ordered appendMany per burst. Compare maximum
+  `visibleMs` across peers (15 ms polling), summed `blockRequests`, and the
+  sum of both directions on every link. Local return is not a remote ack.
+
+JSON includes all bursts, followed by verification on three freshly started
+offline peers (identities, hashes, values, parent links, and heads). The
+traffic window includes 150 ms plus one configured RTT after convergence
+and local completion, including control messages and repair. These are
+loopback measurements, not WAN or crash-durability tests.
+
 ## sync-peer-state.ts
 
 Deterministic in-process microbenchmark for the state a per-peer state fold
