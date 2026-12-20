@@ -6335,6 +6335,9 @@ export class SharedLog<
 	private get persistedReceiptBatcher() {
 		return (this._persistedReceiptBatcher ??= new PersistedReceiptBatcher(
 			PERSISTED_RECEIPT_CHUNK_SIZE,
+			MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER,
+			PERSISTED_RECEIPT_RETRY_MS,
+			MAX_PERSISTED_RECEIPT_ATTEMPT_MS,
 			(probe, count, signal) =>
 				this.waitForPersistedReceiptEgressAdmission(
 					probe.peer,
@@ -6342,7 +6345,14 @@ export class SharedLog<
 					count,
 					signal,
 				),
-			async (probe, hashes, timeout, signal, isCurrent) => {
+			async (
+				probe,
+				hashes,
+				timeout,
+				signal,
+				isCurrent,
+				onPhysicalSettlement,
+			) => {
 				const replies = await this.requestPersistedReceipt(
 					probe.peer,
 					probe.capabilitySession,
@@ -6351,6 +6361,7 @@ export class SharedLog<
 					timeout,
 					signal,
 					isCurrent,
+					onPhysicalSettlement,
 				);
 				return this.validatePersistedReplies(
 					probe.peer,
@@ -6370,6 +6381,7 @@ export class SharedLog<
 		timeout: number,
 		signal: AbortSignal,
 		isCurrent?: () => boolean,
+		onPhysicalSettlement?: (settled: Promise<void>) => void,
 	) {
 		return this.rpc.request(
 			new RequestPersistedEntriesV1({
@@ -6383,6 +6395,7 @@ export class SharedLog<
 				timeout,
 				signal,
 				isCurrent,
+				onPhysicalSettlement,
 			},
 		);
 	}
