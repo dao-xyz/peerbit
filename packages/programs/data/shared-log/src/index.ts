@@ -300,6 +300,11 @@ import {
 	maxReplicas,
 } from "./replication.js";
 import { ReplicatorLivenessMonitor } from "./replicator-liveness.js";
+import {
+	type AppendChain,
+	captureAppendChain,
+	prepareAppendPredecessors,
+} from "./sync/append-predecessors.js";
 import { SyncReceiveAbortError } from "./sync/dispatch-lifecycle.js";
 import {
 	type EntryInventoryPass,
@@ -4131,6 +4136,7 @@ export class SharedLog<
 	private _persistedReceiptRequestsInFlight!: Map<string, number>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
+	private _appendPredecessorsBusy?: boolean;
 	// Pending live raw exchange-head gossip, coalesced per recipient set and
 	// flushed at the end of the current event-loop turn (or when a batch cap
 	// is hit). Only used when every recipient advertised raw capability.
@@ -6183,7 +6189,17 @@ export class SharedLog<
 		};
 	}
 
-	private persistedReceiptPeerSession(peerHash: string):
+	private persistedReceiptPeerSession(peerHash: string) {
+		return this.currentReplicationPeerSession(
+			peerHash,
+			SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
+		);
+	}
+
+	private currentReplicationPeerSession(
+		peerHash: string,
+		extraCapabilities = 0,
+	):
 		| {
 				capabilitySession: bigint;
 				peerSession: PeerSession;
@@ -6198,8 +6214,7 @@ export class SharedLog<
 		const peerSession = this._peerSessions.current(peerHash);
 		const receiveEpoch = this._peerSessions.receiveEpoch(peerHash);
 		const requiredCapabilities =
-			SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
-			SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM;
+			extraCapabilities | SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM;
 		if (
 			this.closed ||
 			capabilitySession == null ||
@@ -7145,11 +7160,12 @@ export class SharedLog<
 								const timeout = () =>
 									getAttemptTimeout(maxReceiptResponseAttemptMs);
 								try {
-									// No other candidate or chunk can be using this operation's queue.
-									// Keep explicit deadlines and multi-peer scheduling on the direct path.
+									// Each candidate finishes its transfer before its one singleton
+									// probe. In a single wave even all candidates together fit the
+									// operation limit. Larger fanouts still need the shared queue.
 									if (
 										records.size === 1 &&
-										hashesByPeer.size === 1 &&
+										candidateWaves === 1 &&
 										delivery.timeout == null &&
 										this.canSharePersistedReceipt(requestedHashes[0]!)
 									) {
@@ -7486,6 +7502,144 @@ export class SharedLog<
 		};
 	}
 
+	// Optional acceleration only. A stalled store or publish must not hold up
+	// the ordinary head path or allow more speculative work to accumulate.
+	private async offerAppendPredecessors(
+		chain: AppendChain,
+		recipients: Iterable<string>,
+		replicas: number,
+		lifecycle: AbortController,
+	) {
+		if (
+			this._appendPredecessorsBusy ||
+			this._logProperties?.domain ||
+			this._isTrustedReplicator ||
+			this.domain.type !== "hash" ||
+			this.findLeadersFromEntry !== SharedLog.prototype.findLeadersFromEntry
+		)
+			return;
+		const self = this.node.identity.publicKey.hashcode();
+		const targets: string[] = [];
+		for (const peer of recipients) {
+			if (peer !== self) targets.push(peer);
+			if (targets.length > 8) return;
+		}
+		if (!targets.length) return;
+		const budget = new AbortController();
+		const signal = AbortSignal.any([
+			lifecycle.signal,
+			this._closeController.signal,
+			budget.signal,
+		]);
+		if (signal.aborted) return;
+		this._appendPredecessorsBusy = true;
+		const timeoutMs = 100;
+		const deadline = performance.now() + timeoutMs;
+		const timer = setTimeout(() => budget.abort(), timeoutMs);
+		const stopped = pDefer<void>();
+		const stop = () => stopped.resolve();
+		signal.addEventListener("abort", stop, { once: true });
+		const send = this.sendAppendPredecessors(
+			chain,
+			targets,
+			replicas,
+			lifecycle,
+			signal,
+			deadline,
+		)
+			.catch(() => budget.abort())
+			.finally(() => {
+				this._appendPredecessorsBusy = false;
+			});
+		try {
+			await Promise.race([send, stopped.promise]);
+		} finally {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", stop);
+		}
+	}
+
+	private async sendAppendPredecessors(
+		chain: AppendChain,
+		targets: string[],
+		replicas: number,
+		lifecycle: AbortController,
+		signal: AbortSignal,
+		deadline: number,
+	) {
+		const lower = this.log.entryIndex;
+		const generation = lower.captureMutationGeneration();
+		if (generation === undefined) return;
+		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
+		// Restrict speculative traffic to confirmed, current V2 sessions. Older
+		// peers still receive the ordinary head.
+		const sessions = targets
+			.map((peer) => ({
+				peer,
+				session: this.currentReplicationPeerSession(peer),
+			}))
+			.filter(({ session }) => !!session);
+		const current = () =>
+			!signal.aborted &&
+			performance.now() < deadline &&
+			lower === this.log.entryIndex &&
+			lower.isMutationGenerationCurrent(generation) &&
+			this.isReceiveOwnershipSnapshotStable(revision) &&
+			!chain.hashes.some((hash) => this._checkedPrune.hasActiveWork(hash)) &&
+			sessions.every(({ peer, session }) => {
+				const active = this.currentReplicationPeerSession(peer);
+				return (
+					active &&
+					active.peerSession === session!.peerSession &&
+					active.receiveEpoch === session!.receiveEpoch &&
+					active.capabilitySession === session!.capabilitySession
+				);
+			});
+		if (
+			!sessions.length ||
+			!current() ||
+			!(await lower.getShallow(chain.headHash))?.value.head ||
+			!current()
+		)
+			return;
+		const hashes = [...chain.hashes];
+		const present = await lower.hasMany(hashes);
+		if (!current() || present.size !== hashes.length) return;
+		const blocks = await this.remoteBlocks.localStore.getMany(hashes, {
+			remote: false,
+		});
+		const prepared = await prepareAppendPredecessors<T>(chain, blocks, current);
+		if (!prepared || !current()) return;
+		const { head, message } = prepared;
+		if (
+			decodeReplicas(head).getValue(this) !== replicas ||
+			message.heads.some(
+				({ entry }) => decodeReplicas(entry).getValue(this) !== replicas,
+			)
+		)
+			return;
+
+		// Native plans can include full-replica fallback targets; the head can
+		// also pick up other GIDs' leaders. Never expand their access to history.
+		const leaders = await this.findLeadersFromEntry(
+			head,
+			replicas,
+			{ freshLeaderPlan: true },
+			lifecycle,
+		);
+		if (!current() || !leaders.has(this.node.identity.publicKey.hashcode()))
+			return;
+		const to = sessions
+			.map(({ peer }) => peer)
+			.filter((peer) => leaders.has(peer));
+		if (!to.length) return;
+		await this.rpc.send(message, {
+			mode: new SilentDelivery({ redundancy: 1, to }),
+			signal,
+			isCurrent: current,
+		});
+	}
+
 	private async _appendDeliverToReplicators(
 		entry: Entry<T>,
 		coordinates: NumberFromType<R>[],
@@ -7496,6 +7650,7 @@ export class SharedLog<
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		nativeDeliveryPlan?: AppendDeliveryPlan,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
+		chain?: AppendChain,
 	) {
 		const throwIfInactive = () =>
 			this.throwIfReplicationOwnershipLifecycleInactive(
@@ -7576,6 +7731,22 @@ export class SharedLog<
 				!!nativeDeliveryPlan &&
 				nativeDeliveryPlan.hasRemoteRecipients &&
 				leaders.size === leaderCountBeforeReferenceMerge;
+			if (
+				chain &&
+				entry.hash === chain.headHash &&
+				entry.meta.gid === chain.gid &&
+				!delivery &&
+				isLeader &&
+				(!canUseNativeDeliveryPlan || nativeDeliveryPlan.defaultSendSilent)
+			) {
+				await this.offerAppendPredecessors(
+					chain,
+					canUseNativeDeliveryPlan ? nativeDeliveryPlan.sendTo : leaders.keys(),
+					minReplicasValue,
+					ownershipLifecycleController,
+				);
+				throwIfInactive();
+			}
 			if (canUseNativeDeliveryPlan) {
 				if (!delivery) {
 					for (const peer of nativeDeliveryPlan.repairTargets) {
@@ -17110,6 +17281,22 @@ export class SharedLog<
 			options,
 			ownershipLifecycleController,
 		);
+		let chain: AppendChain | undefined;
+		if (
+			data.length > 1 &&
+			!appendOptions.encryption &&
+			!appendOptions.signers &&
+			!options?.delivery &&
+			options?.target !== "none" &&
+			options?.target !== "all" &&
+			options?.replicate !== true
+		) {
+			const onChange = appendOptions.onChange!;
+			appendOptions.onChange = (change) => {
+				if (!change.removed.length) chain = captureAppendChain(change.added);
+				return onChange(change);
+			};
+		}
 		const result = await this.log.appendMany(data, appendOptions);
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
@@ -17133,6 +17320,7 @@ export class SharedLog<
 
 		if (this.canCoalesceLocalAppendMany(result.entries, options)) {
 			await this.processLocalAppendManyCoalesced(result, options, {
+				chain,
 				minReplicasValue,
 				ownershipLifecycleController,
 			});
@@ -17339,6 +17527,7 @@ export class SharedLog<
 		},
 		options: SharedAppendOptions<T> | undefined,
 		properties: {
+			chain?: AppendChain;
 			minReplicasValue: number;
 			ownershipLifecycleController: AbortController;
 		},
@@ -17351,6 +17540,7 @@ export class SharedLog<
 		const head = result.entries[result.entries.length - 1]!;
 		await this.processLocalAppend(head, result.removed, options, {
 			minReplicasValue: properties.minReplicasValue,
+			chain: properties.chain,
 			deferHeadCoordinatePersistence: false,
 			extraCoordinateDeleteHashes: [
 				...result.entries[0]!.meta.next,
@@ -18120,6 +18310,7 @@ export class SharedLog<
 			nativeAppendPlan?: NativeAppendEntryPlan<R>;
 			coordinatesAlreadyPersisted?: boolean;
 			extraCoordinateDeleteHashes?: string[];
+			chain?: AppendChain;
 			ownershipLifecycleController?: AbortController;
 		},
 	): Promise<NativeAppendEntryPlan<R> | undefined> {
@@ -18403,6 +18594,7 @@ export class SharedLog<
 					deliveryArg,
 					nativeDeliveryPlan,
 					ownershipLifecycleController,
+					properties.chain,
 				);
 			}
 			this.throwIfReplicationOwnershipLifecycleInactive(

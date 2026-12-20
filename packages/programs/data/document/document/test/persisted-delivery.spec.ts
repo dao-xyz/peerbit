@@ -775,18 +775,26 @@ describe("document persisted delivery", function () {
 		}
 	});
 
-	it("confirms 128 concurrent persisted puts at the default deadline and reopens every value offline", async () => {
+	const confirmConcurrentPuts = async (replicaCount: number) => {
 		const directory = await fs.mkdtemp(
 			path.join(os.tmpdir(), "peerbit-persisted-concurrent-"),
 		);
 		let writer: Peerbit | undefined;
-		let receiver: Peerbit | undefined;
+		const receivers: Peerbit[] = [];
+		const sandbox = sinon.createSandbox();
 		try {
 			writer = await Peerbit.create();
-			receiver = await Peerbit.create({ directory });
-			await writer.dial(receiver);
+			const directories = Array.from({ length: replicaCount }, (_, index) =>
+				path.join(directory, String(index)),
+			);
+			for (const replicaDirectory of directories) {
+				const receiver = await Peerbit.create({ directory: replicaDirectory });
+				receivers.push(receiver);
+				await writer.dial(receiver);
+			}
+			if (receivers.length === 2) await receivers[0]!.dial(receivers[1]!);
 			const args = {
-				replicas: { min: 1 },
+				replicas: { min: replicaCount },
 				timeUntilRoleMaturity: 0,
 				canPerform: policy.allowAll<Document>(),
 				index: { type: Document, transform: transform.identity<Document>() },
@@ -798,15 +806,22 @@ describe("document persisted delivery", function () {
 			const replica = {
 				args: { ...args, replicate: { offset: 0, factor: 1 } },
 			};
-			await receiver.open(source.clone(), replica);
-			const receiverKey = receiver.identity.publicKey;
-			await source.docs.log.waitForReplicator(receiverKey, {
-				roleAge: 0,
-				timeout: 15_000,
-			});
-			await source.docs.log.waitForPersistedReceiptPeerReadiness(receiverKey, {
-				timeout: 15_000,
-			});
+			for (const receiver of receivers) {
+				await receiver.open(source.clone(), replica);
+			}
+			const keys = receivers.map((receiver) => receiver.identity.publicKey);
+			for (const key of keys) {
+				await source.docs.log.waitForReplicator(key, {
+					roleAge: 0,
+					timeout: 15_000,
+				});
+				await source.docs.log.waitForPersistedReceiptPeerReadiness(key, {
+					timeout: 15_000,
+				});
+			}
+			expect([...(await source.docs.log.getReplicators())]).to.have.members(
+				keys.map((key) => key.hashcode()),
+			);
 
 			// Each independent call needs its own confirmation, even when several
 			// hashes share a receipt request. Only the setup waits override timeouts.
@@ -818,10 +833,10 @@ describe("document persisted delivery", function () {
 						data: new Uint8Array(32).fill(index),
 					}),
 			);
+			const requests = sandbox.spy(source.docs.log.rpc, "request");
+			const delivery = { ...persistedDelivery, minAcks: replicaCount };
 			const results = await Promise.allSettled(
-				docs.map((doc) =>
-					source.docs.put(doc, { unique: true, delivery: persistedDelivery }),
-				),
+				docs.map((doc) => source.docs.put(doc, { unique: true, delivery })),
 			);
 			const failed = results.filter((result) => result.status === "rejected");
 			if (failed.length > 0) {
@@ -830,26 +845,78 @@ describe("document persisted delivery", function () {
 				});
 			}
 
-			const clone = source.clone();
+			const hashes = results
+				.filter((result) => result.status === "fulfilled")
+				.map((result) => result.value.entry.hash);
+			expect(new Set(hashes).size).equal(docs.length);
+			// Count physical receipt RPCs, including retries, not the number of
+			// callers observing a shared result. Avoid a fixed scheduling threshold.
+			for (const key of keys) {
+				const peer = key.hashcode();
+				const calls = requests
+					.getCalls()
+					.filter(({ args: [message, options] }) => {
+						const mode = options?.mode;
+						return (
+							message.constructor.name === "RequestPersistedEntriesV1" &&
+							mode &&
+							"to" in mode &&
+							mode.to.includes(peer)
+						);
+					});
+				expect(calls.length, peer).to.be.lessThan(docs.length);
+				const confirmed = new Set<string>();
+				for (const call of calls) {
+					// A failed attempt can be retried, but is never evidence.
+					const replies = await call.returnValue.catch(() => []);
+					for (const { from, response } of replies) {
+						expect(from?.hashcode()).equal(peer);
+						if ("hashes" in response && Array.isArray(response.hashes)) {
+							for (const hash of response.hashes) confirmed.add(hash);
+						}
+					}
+				}
+				expect([...confirmed], peer).to.have.members(hashes);
+			}
+
+			const clones = receivers.map(() => source.clone());
 			await writer.stop();
 			writer = undefined;
-			await receiver.stop();
-			receiver = await Peerbit.create({ directory });
-			const reopened = await receiver.open(clone, replica);
-			expect(await reopened.docs.index.getSize()).equal(docs.length);
-			for (const doc of docs) {
-				const value = await reopened.docs.get(doc.id, {
-					local: true,
-					remote: false,
-				});
-				expect(value, doc.id).to.exist;
-				expect(serialize(value!), doc.id).deep.equal(serialize(doc));
+			for (const receiver of receivers) await receiver.stop();
+			receivers.length = 0;
+			// Reopen one directory at a time: neither the writer nor a sibling
+			// replica may supply missing values.
+			for (const [index, replicaDirectory] of directories.entries()) {
+				const reader = await Peerbit.create({ directory: replicaDirectory });
+				try {
+					const reopened = await reader.open(clones[index]!, replica);
+					expect(await reopened.docs.index.getSize()).equal(docs.length);
+					for (const doc of docs) {
+						const value = await reopened.docs.get(doc.id, {
+							local: true,
+							remote: false,
+						});
+						expect(value, doc.id).to.exist;
+						expect(serialize(value!), doc.id).deep.equal(serialize(doc));
+					}
+				} finally {
+					await reader.stop();
+				}
 			}
 		} finally {
-			await Promise.allSettled([writer?.stop(), receiver?.stop()]);
+			sandbox.restore();
+			await Promise.allSettled([
+				writer?.stop(),
+				...receivers.map((r) => r.stop()),
+			]);
 			await fs.rm(directory, { recursive: true, force: true });
 		}
-	});
+	};
+
+	for (const replicaCount of [1, 2]) {
+		it(`confirms 128 concurrent persisted puts at the default deadline and reopens every value offline (minAcks=${replicaCount})`, () =>
+			confirmConcurrentPuts(replicaCount));
+	}
 
 	it("does not settle twice when a generic append owns the receipt", async () => {
 		const opened = await openStore("auto");
