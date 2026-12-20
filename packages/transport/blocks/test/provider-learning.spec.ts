@@ -5,8 +5,10 @@ import {
 	stringifyCid,
 } from "@peerbit/blocks-interface";
 import { Ed25519Keypair } from "@peerbit/crypto";
+import { AbortError } from "@peerbit/time";
 import { expect } from "chai";
 import pDefer from "p-defer";
+import sinon from "sinon";
 import { AnyBlockStore } from "../src/any-blockstore.js";
 import { BlockRequest, BlockResponse, RemoteBlocks } from "../src/remote.js";
 
@@ -80,6 +82,129 @@ describe("validated block provider learning", () => {
 				_providerCache: ProviderCache;
 			}
 		)._providerCache.get(cid);
+
+	describe("remote getMany", () => {
+		afterEach(() => sinon.restore());
+
+		it("discovers, requests and replicates a repeated cold CID once", async () => {
+			const requestSeen = pDefer<void>();
+			const requestTargets: string[][] = [];
+			const discovery = pDefer<string[]>();
+			const started = pDefer<void>();
+			const resolveProviders = sinon.spy(() => {
+				started.resolve();
+				return discovery.promise;
+			});
+			const remote = await createRemote({
+				requestSeen,
+				requestTargets,
+				resolveProviders,
+			});
+			const get = sinon.spy(remote.localStore, "get");
+			const put = sinon.spy(remote.localStore, "putKnown");
+			const cids = Array<string>(32).fill(CID);
+			const read = remote.getMany(cids, {
+				remote: { replicate: true, timeout: 1000 },
+			});
+			await started.promise;
+			expect(requestTargets).to.deep.equal([]);
+			discovery.resolve(["provider"]);
+			await requestSeen.promise;
+			await remote.onMessage(
+				new BlockResponse(CID, new Uint8Array(VALID_BYTES)),
+				{ from: "provider" },
+			);
+			const values = await read;
+			expect(get.callCount).to.equal(1);
+			expect(resolveProviders.callCount).to.equal(1);
+			expect(requestTargets).to.deep.equal([["provider"]]);
+			expect(put.callCount).to.equal(1);
+			expect(values).to.deep.equal(cids.map(() => VALID_BYTES));
+			values[0]![0] = 0;
+			expect(values[1]).to.deep.equal(VALID_BYTES);
+			expect(await remote.get(CID)).to.deep.equal(VALID_BYTES);
+		});
+
+		it("aligns interleaved hits and misses without aliasing the store or revisiting the input", async () => {
+			const remote = await createRemote();
+			const a = await remote.put(new Uint8Array([1]));
+			const b = await remote.put(new Uint8Array([2]));
+			const cids = [a, CID, b, a, CID];
+			const get = sinon.spy(remote.localStore, "get");
+			const read = remote.getMany(cids, { remote: true });
+			cids.length = 0;
+			const values = await read;
+			expect(values).to.deep.equal([
+				new Uint8Array([1]),
+				undefined,
+				new Uint8Array([2]),
+				new Uint8Array([1]),
+				undefined,
+			]);
+			expect(get.callCount).to.equal(3);
+			values[3]![0] = 0;
+			expect(values[0]).to.deep.equal(new Uint8Array([1]));
+			expect(await remote.get(a)).to.deep.equal(new Uint8Array([1]));
+			expect(await remote.getMany([], { remote: true })).to.deep.equal([]);
+		});
+
+		it("aborts pending discovery without sending and allows a later read", async () => {
+			const controller = new AbortController();
+			const discovery = pDefer<string[]>();
+			const started = pDefer<void>();
+			const requestTargets: string[][] = [];
+			const requestSeen = pDefer<void>();
+			const remote = await createRemote({
+				requestTargets,
+				requestSeen,
+				resolveProviders: () => {
+					started.resolve();
+					return discovery.promise;
+				},
+			});
+			const read = remote.getMany([CID, CID], {
+				remote: { signal: controller.signal },
+			});
+			await started.promise;
+			controller.abort();
+			discovery.resolve(["provider"]);
+			expect(await read.catch((error: unknown) => error)).to.be.instanceOf(
+				AbortError,
+			);
+			expect(requestTargets).to.deep.equal([]);
+			const retry = remote.getMany([CID], {
+				remote: { from: ["other"], timeout: 1000 },
+			});
+			await requestSeen.promise;
+			await remote.onMessage(new BlockResponse(CID, VALID_BYTES), {
+				from: "other",
+			});
+			expect(await retry).to.deep.equal([VALID_BYTES]);
+			expect(requestTargets).to.deep.equal([["other"]]);
+		});
+
+		it("propagates a failed replication write once and delegates local-only batches unchanged", async () => {
+			const requestSeen = pDefer<void>();
+			const remote = await createRemote({ requestSeen });
+			const failure = new Error("replication write failed");
+			const put = sinon.stub(remote.localStore, "putKnown").rejects(failure);
+			const read = remote.getMany([CID, CID], {
+				remote: { from: ["peer"], replicate: true, timeout: 1000 },
+			});
+			await requestSeen.promise;
+			await remote.onMessage(new BlockResponse(CID, VALID_BYTES), {
+				from: "peer",
+			});
+			expect(await read.catch((error: unknown) => error)).to.equal(failure);
+			expect(put.callCount).to.equal(1);
+			const local = sinon.spy(remote.localStore, "getMany");
+			expect(await remote.getMany([CID, CID], { remote: false })).to.deep.equal(
+				[undefined, undefined],
+			);
+			expect(local.calledOnceWithExactly([CID, CID], { remote: false })).to.be
+				.true;
+		});
+	});
 
 	it("does not learn the sender of an invalid active response", async () => {
 		const requestSeen = pDefer<void>();
