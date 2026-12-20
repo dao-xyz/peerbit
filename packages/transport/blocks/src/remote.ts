@@ -1127,7 +1127,35 @@ export class RemoteBlocks implements IBlocks {
 		if (!options?.remote) {
 			return this.localStore.getMany(cids, options);
 		}
-		return Promise.all(cids.map((cid) => this.get(cid, options)));
+		// Share the entire read (including discovery and optional replication)
+		// only within this batch, whose options and abort signal are common.
+		const first = new Map<string, number>();
+		const duplicates = new Map<number, number[]>();
+		const values = await Promise.all(
+			cids.map((cid, index) => {
+				const original = first.get(cid);
+				if (original !== undefined) {
+					const positions = duplicates.get(original);
+					if (positions) positions.push(index);
+					else duplicates.set(original, [index]);
+					return undefined;
+				}
+				first.set(cid, index);
+				return this.get(cid, options);
+			}),
+		);
+		// A store may retain the returned buffer. Detach every position of a
+		// repeated hit, including its first occurrence, but leave unique hits alone.
+		for (const [original, positions] of duplicates) {
+			const bytes = values[original];
+			if (bytes !== undefined) {
+				values[original] = new Uint8Array(bytes);
+				for (const index of positions) {
+					values[index] = new Uint8Array(bytes);
+				}
+			}
+		}
+		return values;
 	}
 
 	hintProviders(cid: string, providers: string[]) {
