@@ -5351,6 +5351,80 @@ describe("append delivery options — persisted receipts", function () {
 		}
 	});
 
+	it("keeps each caller's deadline through final leader validation of a shared receipt", async () => {
+		const { log, response, entry, second, deliver } =
+			await openConcurrentReceipts();
+		const clock = sinon.useFakeTimers();
+		const firstDeadline =
+			Date.now() +
+			log.persistedDeliveryTimeoutMs(
+				{ reliability: "persisted", minAcks: 1 },
+				1,
+			);
+		const admit = pDefer<void>();
+		log.pushEntryHashes.callsFake(
+			async (
+				_peer: string,
+				hashes: string[],
+				options: { onChunkAttempted: (hashes: string[]) => void },
+			) => {
+				options.onChunkAttempted(hashes);
+				await admit.promise;
+			},
+		);
+		const request = sinon
+			.stub(log.rpc, "request")
+			.callsFake(async (...args: unknown[]) => {
+				return response((args[0] as RequestPersistedEntriesV1).hashes);
+			});
+		log.findLeadersFromEntry.callsFake(async () => {
+			if (request.called && Date.now() < firstDeadline) {
+				// Cross the earlier deadline during the final plan. Its timer hasn't
+				// run yet, so checking only the abort signal would accept both writes.
+				clock.setSystemTime(firstDeadline + 1);
+			}
+			return new Map([["durable-peer", {}]]);
+		});
+		const stop = new AbortController();
+		const outcomes: unknown[] = [];
+		const pending: Promise<void>[] = [];
+		const start = (index: number, value: typeof entry) =>
+			pending.push(
+				deliver(value, stop.signal).then(
+					() => {
+						outcomes[index] = "confirmed";
+					},
+					(error: unknown) => {
+						outcomes[index] = error;
+					},
+				),
+			);
+		try {
+			start(0, entry);
+			await clock.tickAsync(500);
+			start(1, second);
+			await clock.tickAsync(0);
+			admit.resolve();
+			await clock.tickAsync(10);
+			expect(request.callCount).to.equal(1);
+			expect(request.firstCall.args[0].hashes).to.have.members([
+				entry.hash,
+				second.hash,
+			]);
+			const failure = outcomes[0] as PersistedDeliveryError;
+			expect(failure).to.be.instanceOf(PersistedDeliveryError);
+			expect(failure.cause).to.be.instanceOf(TimeoutError);
+			expect(failure.committedHashes).to.deep.equal([entry.hash]);
+			expect(outcomes[1]).to.equal("confirmed");
+		} finally {
+			admit.resolve();
+			stop.abort();
+			await clock.tickAsync(0);
+			await Promise.allSettled(pending);
+			clock.restore();
+		}
+	});
+
 	it("cancels a shared receipt admission only after the last caller leaves", async () => {
 		const { log, response, entry, second, deliver } =
 			await openConcurrentReceipts();
