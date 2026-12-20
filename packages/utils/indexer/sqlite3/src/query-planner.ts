@@ -53,7 +53,7 @@ const getSortedNameKey = (tableName: string, names: string[]) =>
 	[tableName, ...[...names].sort()].join(",");
 const getIndexColumnKey = (field: IndexColumn) =>
 	`${field.name}${field.collation ? `_collate_${field.collation.toLowerCase()}` : ""}`;
-const createIndexKey = (tableName: string, fields: IndexColumn[]) =>
+export const createIndexKey = (tableName: string, fields: IndexColumn[]) =>
 	`${tableName}_index_${fields.map((x) => getIndexColumnKey(x).replace(/[^a-zA-Z0-9_]/g, "_")).join("_")}`;
 const createIndexColumnSQL = (field: IndexColumn) =>
 	`${escapeColumnName(field.name)}${field.collation ? ` COLLATE ${field.collation}` : ""}`;

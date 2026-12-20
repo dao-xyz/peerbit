@@ -21,10 +21,12 @@ import {
 	PlannableQuery,
 	type PlanningSession,
 	QueryPlanner,
+	createIndexKey,
 } from "./query-planner.js";
 import {
 	type BindableValue,
 	MissingFieldError,
+	PARENT_TABLE_ID,
 	PRIMARY_KEY_ALIAS,
 	ROOT_ORDINAL_ALIAS,
 	type Table,
@@ -742,6 +744,7 @@ export class SQLiteIndex<T extends Record<string, any>>
 		const allTables = tables;
 		const startupStatements: { id: string; sql: string }[] = [];
 		const startupTableStatements = new Map<string, string>();
+		const childIndexes = new Map<string, string>();
 
 		for (const table of allTables) {
 			this._tables.set(table.name, table);
@@ -777,6 +780,13 @@ export class SQLiteIndex<T extends Record<string, any>>
 				},
 			);
 			if (table.parent) {
+				// Full point gets and FK cascades on replacement can run before
+				// the query planner. Use its index name so later queries reuse it.
+				const key = createIndexKey(table.name, [{ name: PARENT_TABLE_ID }]);
+				childIndexes.set(
+					key,
+					`create index if not exists ${key} on ${table.name} (${PARENT_TABLE_ID})`,
+				);
 				startupStatements.push({
 					id: resolveChildrenStatement(table),
 					sql: selectChildren(table),
@@ -825,8 +835,11 @@ export class SQLiteIndex<T extends Record<string, any>>
 				const missingTableStatements = [...startupTableStatements.entries()]
 					.filter(([tableName]) => !existingTables.has(tableName))
 					.map(([, sql]) => sql);
-				if (missingTableStatements.length > 0) {
-					await this.properties.db.exec(missingTableStatements.join(";"));
+				// Include existing databases created before child indexes were
+				// installed at startup. Run DDL under the same connection barrier.
+				const ddl = [...missingTableStatements, ...childIndexes.values()];
+				if (ddl.length > 0) {
+					await this.properties.db.exec(ddl.join(";"));
 				}
 			}
 
@@ -1128,16 +1141,14 @@ export class SQLiteIndex<T extends Record<string, any>>
 			undefined,
 			undefined,
 			{
-				insertSimpleVecRows: async (rows, table) => {
-					if (rows.length === 0) {
-						return;
-					}
-					const key = putStatementBatchNoReturnKey(table, rows.length);
-					const sql = createBatchInsertSQL(table, rows.length);
+				insertSimpleVecRows: async (values, rowCount, table) => {
+					const key = putStatementBatchNoReturnKey(table, rowCount);
 					const statement =
-						this.properties.db.statements.get(key) ||
-						(await this.properties.db.prepare(sql, key));
-					const values = rows.flat();
+						this.properties.db.statements.get(key) ??
+						(await this.properties.db.prepare(
+							createBatchInsertSQL(table, rowCount),
+							key,
+						));
 					this.fkMode === "race-tolerant"
 						? await runIgnoreFK(statement, values)
 						: await statement.run(values);

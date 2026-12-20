@@ -93,6 +93,88 @@ const pauseFirstSavepoint = (database: Database) => {
 	};
 };
 
+describe("SQLite bounded vector inserts", () => {
+	const tags = (length: number) =>
+		Array.from({ length }, (_, i) => `chunk-${i % 997}`);
+
+	it("preserves order and duplicates across the SQLite variable limit", async () => {
+		const { store } = await setup<BatchDocument>({ schema: BatchDocument });
+		// Four parameters per child used to exceed 32,766 at 8,192 tags.
+		const doc = new BatchDocument({ id: "version", tags: tags(8_191) });
+		await store.put(doc);
+		expect((await store.get(toId(doc.id)))?.value.tags).to.deep.equal(doc.tags);
+
+		doc.tags = tags(8_192);
+		await store.putBatch!([doc]);
+		expect((await store.get(toId(doc.id)))?.value.tags).to.deep.equal(doc.tags);
+
+		doc.tags = tags(16_387);
+		await store.withOrderedWriteSession!(async (session) => {
+			await session.put(doc);
+			expect((await session.get(toId(doc.id)))?.value.tags).to.deep.equal(
+				doc.tags,
+			);
+		});
+		expect((await store.get(toId(doc.id)))?.value.tags).to.deep.equal(doc.tags);
+	});
+
+	it("reuses a bounded set of statements across different vector lengths", async () => {
+		const { indices, store } = await setup<BatchDocument>({
+			schema: BatchDocument,
+		});
+		const database = (indices as SQLiteIndices).properties.db;
+		const initial = database.statements.size;
+		for (let length = 2; length <= 128; length++) {
+			await store.put(new BatchDocument({ id: "version", tags: tags(length) }));
+		}
+		// The browser proxy can cache a statement under both its key and its id.
+		expect(database.statements.size - initial).to.be.at.most(24);
+		expect((await store.get(toId("version")))?.value.tags).to.deep.equal(
+			tags(128),
+		);
+	});
+
+	for (const mode of ["put", "putBatch", "ordered"] as const) {
+		it(`rolls back earlier child chunks on a late ${mode} failure`, async () => {
+			const { indices, store } = await setup<BatchDocument>({
+				schema: BatchDocument,
+			});
+			const database = (indices as SQLiteIndices).properties.db;
+			const table = [
+				...(store as SQLiteIndex<BatchDocument>).tables.values(),
+			].find((t) => t.parentPath?.at(-1) === "tags")!;
+			const old = new BatchDocument({
+				id: "version",
+				label: "old",
+				tags: ["old-tag"],
+			});
+			const replacement = new BatchDocument({ id: old.id, tags: tags(8_193) });
+			const prefix = new BatchDocument({ id: "prefix" });
+			await store.put(old);
+			await database.exec(`CREATE TRIGGER fail_last_tag BEFORE INSERT ON ${table.name}
+				WHEN NEW.__index = 8192 BEGIN SELECT RAISE(ABORT, 'late tag'); END;`);
+			const write = async () => {
+				if (mode === "put") return store.put(replacement);
+				if (mode === "putBatch") return store.putBatch!([prefix, replacement]);
+				return store.withOrderedWriteSession!(async (session) => {
+					await session.put(prefix);
+					await session.put(replacement);
+				});
+			};
+			expect(String(await expectRejected(write()))).to.include("late tag");
+			expect((await store.get(toId(old.id)))?.value).to.deep.equal(old);
+			expect((await store.get(toId(prefix.id)))?.value).to.deep.equal(
+				mode === "ordered" ? prefix : undefined,
+			);
+			await database.exec("DROP TRIGGER fail_last_tag");
+			await store.put(replacement);
+			expect((await store.get(toId(old.id)))?.value.tags).to.deep.equal(
+				replacement.tags,
+			);
+		});
+	}
+});
+
 describe("SQLite single put", () => {
 	it("rolls back a new row when a later nested field fails", async () => {
 		const { store } = await setup<BatchDocument>({ schema: BatchDocument });

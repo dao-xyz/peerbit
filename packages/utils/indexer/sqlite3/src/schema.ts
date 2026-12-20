@@ -863,6 +863,13 @@ const isUint8ArrayType = (type: FieldType) => {
 	return false;
 };
 
+// Cap each INSERT at 4,096 binds (1,024 rows for a wrapped scalar). Keep
+// short vectors in one call; larger tails reuse power-of-two statements.
+const simpleVecBatchSize = (remaining: number, columns: number) => {
+	const limit = Math.min(remaining, Math.max(1, Math.floor(4_096 / columns)));
+	return limit <= 8 ? limit : 2 ** Math.floor(Math.log2(limit));
+};
+
 export const insert = async (
 	insertFn: (
 		values: any[],
@@ -880,7 +887,8 @@ export const insert = async (
 	index?: number,
 	options?: {
 		insertSimpleVecRows?: (
-			rows: any[][],
+			values: BindableValue[],
+			rowCount: number,
 			table: Table,
 		) => Promise<void> | void;
 	},
@@ -938,26 +946,31 @@ export const insert = async (
 			) {
 				const subTable = getTableFromValue(table, tables, field, firstItem);
 				if (subTable.isSimpleValue) {
-					const rows: any[][] = [];
-					for (let i = 0; i < arr.length; i++) {
-						const item = arr[i];
-						await insert(
-							(values) => {
-								rows.push(values);
-								return undefined;
-							},
-							toInsertValue(item, subTable),
-							tables,
-							subTable,
-							getSchema(subTable.ctor).fields,
-							handleNestedCallback,
-							parentId,
-							i,
-							options,
+					const childFields = getSchema(subTable.ctor).fields;
+					for (let start = 0; start < arr.length; ) {
+						const count = simpleVecBatchSize(
+							arr.length - start,
+							subTable.fields.length,
 						);
-					}
-					if (rows.length > 0) {
-						await options.insertSimpleVecRows(rows, subTable);
+						const values: BindableValue[] = [];
+						const append = (row: BindableValue[]) => {
+							values.push(...row);
+						};
+						for (let i = start; i < start + count; i++) {
+							await insert(
+								append,
+								toInsertValue(arr[i], subTable),
+								tables,
+								subTable,
+								childFields,
+								handleNestedCallback,
+								parentId,
+								i,
+								options,
+							);
+						}
+						await options.insertSimpleVecRows(values, count, subTable);
+						start += count;
 					}
 					return;
 				}

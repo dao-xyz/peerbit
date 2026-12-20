@@ -1,5 +1,5 @@
-import { field, variant } from "@dao-xyz/borsh";
-import { StringMatch, id } from "@peerbit/indexer-interface";
+import { field, variant, vec } from "@dao-xyz/borsh";
+import { StringMatch, id, toId } from "@peerbit/indexer-interface";
 import { expect } from "chai";
 import type { SQLiteIndices } from "../src/engine.js";
 import { setup } from "./utils.js";
@@ -39,6 +39,68 @@ const createdIndexes = async (indices: SQLiteIndices) => {
 	const rows: { name: string }[] = await statement.all([]);
 	return rows.map((row) => row.name);
 };
+
+@variant("child_key_plan")
+class VectorDocument {
+	@id({ type: "string" })
+	id = "version";
+
+	@field({ type: vec("string") })
+	refs = ["one", "two"];
+
+	@field({ type: vec("u32") })
+	offsets = [0, 1];
+}
+
+describe("SQLite child key indexes", () => {
+	it("indexes each child before point reads and cascades, reusing the planner names", async () => {
+		const { indices, store } = await setup<VectorDocument>({
+			schema: VectorDocument,
+		});
+		const sqlite = indices as SQLiteIndices;
+		const indexes = await createdIndexes(sqlite);
+		expect(indexes).to.have.length(2);
+		for (const index of indexes) {
+			const info = await sqlite.properties.db.prepare(
+				`pragma index_info(${index})`,
+			);
+			try {
+				const columns: { name: string }[] = await info.all([]);
+				expect(columns.map((row) => row.name)).to.deep.equal(["__parent_id"]);
+			} finally {
+				await info.finalize?.();
+			}
+		}
+		const doc = new VectorDocument();
+		await store.put(doc);
+		expect((await store.get(toId(doc.id)))?.value).to.deep.equal(doc);
+		doc.refs = ["three"];
+		doc.offsets = [42];
+		await store.put(doc);
+		expect(
+			(await store.iterate({}).all()).map((row) => row.value),
+		).to.deep.equal([doc]);
+		expect(await createdIndexes(sqlite)).to.deep.equal(indexes);
+		await store.del({ query: [new StringMatch({ key: "id", value: doc.id })] });
+		expect(await store.get(toId(doc.id))).to.equal(undefined);
+	});
+
+	it("adds missing indexes when opening pre-existing child tables", async () => {
+		const { indices, store } = await setup<VectorDocument>({
+			schema: VectorDocument,
+		});
+		const sqlite = indices as SQLiteIndices;
+		const doc = new VectorDocument();
+		await store.put(doc);
+		const indexes = await createdIndexes(sqlite);
+		expect(indexes).to.have.length(2);
+		await store.stop();
+		await sqlite.properties.db.exec(`DROP INDEX ${indexes[0]}`);
+		await store.start();
+		expect(await createdIndexes(sqlite)).to.deep.equal(indexes);
+		expect((await store.get(toId(doc.id)))?.value).to.deep.equal(doc);
+	});
+});
 
 // A query that matches the primary key by equality reaches at most one row
 // through the primary key, so an index on its other columns cannot help it.
