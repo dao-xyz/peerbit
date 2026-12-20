@@ -40,11 +40,49 @@ if (mode !== "persisted" && mode !== "no-receipt") {
 		`PERSISTED_BENCH_MODE must be "persisted" or "no-receipt", got ${mode}`,
 	);
 }
-const count = parseInteger("PERSISTED_BENCH_COUNT", 100_000, 1);
-const warmupCount = parseInteger("PERSISTED_BENCH_WARMUP", 256, 0);
-const timeout = parseInteger("PERSISTED_BENCH_TIMEOUT_MS", 1_800_000, 1);
+// PERSISTED_BENCH_CONCURRENCY=128 node benchmark/persisted-delivery-100k.mjs
+// sends 128 concurrent puts. Set PERSISTED_BENCH_BATCH_SIZE=32 or 128 to
+// compare four or one putMany calls over the same documents. In this mode
+// TIMEOUT_MS bounds setup/convergence, not the persisted delivery deadline.
+const concurrent = process.env.PERSISTED_BENCH_CONCURRENCY != null;
+const concurrency = parseInteger("PERSISTED_BENCH_CONCURRENCY", 1, 1);
+const batchSize = parseInteger("PERSISTED_BENCH_BATCH_SIZE", 1, 1);
+const count = parseInteger(
+	"PERSISTED_BENCH_COUNT",
+	concurrent ? 128 : 100_000,
+	1,
+);
+const warmupCount = parseInteger(
+	"PERSISTED_BENCH_WARMUP",
+	concurrent ? 0 : 256,
+	0,
+);
+const timeout = parseInteger(
+	"PERSISTED_BENCH_TIMEOUT_MS",
+	concurrent ? 60_000 : 1_800_000,
+	1,
+);
 const progressIntervalMs = parseInteger("PERSISTED_BENCH_PROGRESS_MS", 0, 0);
 const verifyReopen = process.env.PERSISTED_BENCH_VERIFY_REOPEN !== "0";
+if (concurrent && (mode !== "persisted" || !verifyReopen)) {
+	throw new Error(
+		"Concurrent puts require persisted delivery and reopen verification",
+	);
+}
+const deliveryTimeout =
+	process.env.PERSISTED_BENCH_DELIVERY_TIMEOUT_MS == null
+		? concurrent
+			? undefined
+			: timeout
+		: parseInteger("PERSISTED_BENCH_DELIVERY_TIMEOUT_MS", undefined, 1);
+if (
+	!concurrent &&
+	(batchSize !== 1 || process.env.PERSISTED_BENCH_DELIVERY_TIMEOUT_MS != null)
+) {
+	throw new Error(
+		"Batch size and delivery deadline require PERSISTED_BENCH_CONCURRENCY",
+	);
+}
 const label = process.env.PERSISTED_BENCH_LABEL;
 const directory = await mkdtemp(join(tmpdir(), "peerbit-persisted-bench-"));
 
@@ -191,6 +229,62 @@ const readEndpoints = async (store) => {
 	return { size, first: first.name, last: last.name };
 };
 
+const latencyMs = (times) => {
+	times.sort((a, b) => a - b);
+	const percentile = (p) => times[Math.ceil(times.length * p) - 1] ?? null;
+	return { p50: percentile(0.5), p95: percentile(0.95), max: percentile(1) };
+};
+const putConcurrently = async (docs, documents, options) => {
+	const calls = Math.ceil(documents.length / batchSize);
+	const settled = [];
+	const confirmed = [];
+	let confirmedDocuments = 0;
+	let timedOutAfterCommit = 0;
+	let firstUnexpectedError;
+	let next = 0;
+	const worker = async () => {
+		while (next < documents.length) {
+			const start = next;
+			next += batchSize;
+			const batch = documents.slice(start, next);
+			const startedAt = performance.now();
+			try {
+				if (batchSize === 1) await docs.put(batch[0], options);
+				else await docs.putMany(batch, options);
+				confirmed.push(performance.now() - startedAt);
+				confirmedDocuments += batch.length;
+			} catch (error) {
+				if (
+					error?.localCommitSucceeded &&
+					error.cause?.constructor?.name === "TimeoutError"
+				) {
+					timedOutAfterCommit++;
+				} else {
+					firstUnexpectedError ??= String(error);
+				}
+			} finally {
+				settled.push(performance.now() - startedAt);
+			}
+		}
+	};
+	await Promise.all(
+		Array.from({ length: Math.min(concurrency, calls) }, worker),
+	);
+	return {
+		concurrency,
+		batchSize,
+		deliveryTimeoutMs: deliveryTimeout ?? null,
+		calls,
+		confirmedCalls: confirmed.length,
+		confirmedDocuments,
+		timedOutAfterCommit,
+		otherFailures: calls - confirmed.length - timedOutAfterCommit,
+		firstUnexpectedError,
+		confirmedLatencyMs: latencyMs(confirmed),
+		settledLatencyMs: latencyMs(settled),
+	};
+};
+
 let writer;
 let receiver;
 let writerStore;
@@ -202,6 +296,7 @@ let measuredStartedAt;
 let localCommitMs;
 let deliveryWaitMs;
 let transferWaitMs;
+let concurrentPuts;
 let phase = "setup";
 
 try {
@@ -284,7 +379,8 @@ try {
 		}
 	};
 
-	if (mode === "persisted") {
+	// The phase offsets below are only meaningful for one bulk operation.
+	if (mode === "persisted" && !concurrent) {
 		const originalDeliver =
 			sharedLog.deliverPersistedPlanningEntries.bind(sharedLog);
 		sharedLog.deliverPersistedPlanningEntries = async (...args) => {
@@ -306,7 +402,7 @@ try {
 					delivery: {
 						reliability: "persisted",
 						minAcks: 1,
-						timeout,
+						...(deliveryTimeout == null ? {} : { timeout: deliveryTimeout }),
 					},
 				}
 			: {
@@ -439,8 +535,25 @@ try {
 		progressSampler.unref?.();
 	}
 
-	await putBatch(documents);
+	if (concurrent) {
+		concurrentPuts = await putConcurrently(
+			writerStore.docs,
+			documents,
+			putOptions,
+		);
+	} else {
+		await putBatch(documents);
+	}
 	const operationWallMs = performance.now() - measuredStartedAt;
+	if (concurrentPuts) {
+		concurrentPuts.receiverCountAtSettlement =
+			await receiverStore.docs.index.getSize();
+		if (concurrentPuts.otherFailures) {
+			throw new Error(
+				`Unexpected write failure: ${concurrentPuts.firstUnexpectedError}`,
+			);
+		}
+	}
 	const expectedReceiverCount = warmupCount + count;
 	await waitFor(
 		async () =>
@@ -483,6 +596,15 @@ try {
 		receiverStore = undefined;
 		await cleanupStep("receiver peer before reopen", () => receiver?.stop());
 		receiver = undefined;
+		if (concurrent) {
+			// No connected writer can repair missing data during verification.
+			await cleanupStep("writer store before reopen", () =>
+				writerStore.close(),
+			);
+			writerStore = undefined;
+			await cleanupStep("writer peer before reopen", () => writer.stop());
+			writer = undefined;
+		}
 
 		receiver = await Peerbit.create({ directory });
 		receiverStore = createStore();
@@ -504,6 +626,28 @@ try {
 				`Reopened log expected ${expectedReceiverCount}, received ${reopen.logLength}`,
 			);
 		}
+		if (concurrent) {
+			reopen.verifiedDocuments = 0;
+			for (const expected of [
+				...makeDocuments("warmup", warmupCount),
+				...documents,
+			]) {
+				const value = await receiverStore.docs.get(expected.id, {
+					local: true,
+					remote: false,
+				});
+				if (
+					value?.id !== expected.id ||
+					value.name !== expected.name ||
+					value.number !== expected.number ||
+					!value.data ||
+					!Buffer.from(expected.data).equals(value.data)
+				) {
+					throw new Error(`Reopened document mismatch: ${expected.id}`);
+				}
+				reopen.verifiedDocuments++;
+			}
+		}
 	}
 
 	console.log(
@@ -514,6 +658,7 @@ try {
 			warmupCount,
 			timeout,
 			operationWallMs,
+			concurrentPuts,
 			receiverConvergenceWallMs,
 			documentsPerSecond: count / (receiverConvergenceWallMs / 1_000),
 			localCommitMs: localCommitMs ?? null,
@@ -552,6 +697,7 @@ try {
 	console.error(
 		JSON.stringify({
 			event: "persisted-benchmark-failure",
+			concurrentPuts,
 			label,
 			mode,
 			count,
@@ -583,4 +729,5 @@ try {
 
 // The native benchmark runtime keeps a background handle alive after explicit
 // shutdown, so terminate only after every store, peer and temporary file closes.
-process.exit(0);
+// A durable value does not turn a missed confirmation into a successful put.
+process.exit(concurrentPuts?.timedOutAfterCommit ? 1 : 0);

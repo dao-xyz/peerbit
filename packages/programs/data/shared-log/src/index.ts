@@ -92,7 +92,7 @@ import {
 	SubscriptionEvent,
 	UnsubcriptionEvent,
 } from "@peerbit/pubsub-interface";
-import { RPC, type RequestContext } from "@peerbit/rpc";
+import { RPC, type RPCResponse, type RequestContext } from "@peerbit/rpc";
 import type {
 	AppendDeliveryPlan,
 	NativeAppendCoordinatePlan,
@@ -318,6 +318,7 @@ import {
 	PERSISTED_DELIVERY_PROFILE_ENTRY_LIMIT,
 	createPersistedDeliveryProfile,
 } from "./sync/persisted-delivery-profile.js";
+import { PersistedReceiptBatcher } from "./sync/persisted-receipt-batcher.js";
 import {
 	emitSyncProfileDuration,
 	emitSyncProfileEvent,
@@ -4129,6 +4130,7 @@ export class SharedLog<
 	private _persistedReceiptStorage?: PersistedReceiptStorage;
 	private _persistedReceiptRequestsInFlight!: Map<string, number>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
+	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
 	// Pending live raw exchange-head gossip, coalesced per recipient set and
 	// flushed at the end of the current event-loop turn (or when a batch cap
 	// is hit). Only used when every recipient advertised raw capability.
@@ -6314,6 +6316,119 @@ export class SharedLog<
 		}
 	}
 
+	private canSharePersistedReceipt(hash: string) {
+		// A single malformed or oversized CID would invalidate the whole request.
+		if (
+			!hash ||
+			hash.length >
+				MAX_PERSISTED_RECEIPT_HASH_BYTES / PERSISTED_RECEIPT_CHUNK_SIZE
+		)
+			return false;
+		try {
+			cidifyString(hash);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	private get persistedReceiptBatcher() {
+		return (this._persistedReceiptBatcher ??= new PersistedReceiptBatcher(
+			PERSISTED_RECEIPT_CHUNK_SIZE,
+			MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER,
+			PERSISTED_RECEIPT_RETRY_MS,
+			MAX_PERSISTED_RECEIPT_ATTEMPT_MS,
+			(probe, count, signal) =>
+				this.waitForPersistedReceiptEgressAdmission(
+					probe.peer,
+					probe.capabilitySession,
+					count,
+					signal,
+				),
+			async (
+				probe,
+				hashes,
+				timeout,
+				signal,
+				isCurrent,
+				onPhysicalSettlement,
+			) => {
+				const replies = await this.requestPersistedReceipt(
+					probe.peer,
+					probe.capabilitySession,
+					hashes,
+					probe.priority,
+					timeout,
+					signal,
+					isCurrent,
+					onPhysicalSettlement,
+				);
+				return this.validatePersistedReplies(
+					probe.peer,
+					probe.capabilitySession,
+					hashes,
+					replies,
+				);
+			},
+		));
+	}
+
+	private requestPersistedReceipt(
+		peer: string,
+		session: bigint,
+		hashes: string[],
+		priority: number | undefined,
+		timeout: number,
+		signal: AbortSignal,
+		isCurrent?: () => boolean,
+		onPhysicalSettlement?: (settled: Promise<void>) => void,
+	) {
+		return this.rpc.request(
+			new RequestPersistedEntriesV1({
+				expectedReceiverSession: session,
+				hashes,
+			}),
+			{
+				mode: new SilentDelivery({ to: [peer], redundancy: 1 }),
+				amount: 1,
+				priority,
+				timeout,
+				signal,
+				isCurrent,
+				onPhysicalSettlement,
+			},
+		);
+	}
+
+	// Validate against the entire wire request before distributing any hashes.
+	// An empty set is a valid negative; undefined means no valid reply.
+	private validatePersistedReplies(
+		peer: string,
+		session: bigint,
+		hashes: string[],
+		responses: RPCResponse<TransportMessage>[],
+	) {
+		const requested = new Set(hashes);
+		let confirmed: Set<string> | undefined;
+		for (const result of responses) {
+			if (
+				!(result.response instanceof ConfirmEntriesMessage) ||
+				result.from?.hashcode() !== peer ||
+				result.message.header.session !== session
+			)
+				continue;
+			const unique = new Set(result.response.hashes);
+			if (
+				unique.size !== result.response.hashes.length ||
+				[...unique].some((hash) => !requested.has(hash))
+			)
+				continue;
+			confirmed ??= new Set();
+			for (const hash of unique) confirmed.add(hash);
+		}
+		return confirmed;
+	}
+
 	private persistedDeliveryTimeoutMs(
 		delivery: PersistedDeliveryOptions,
 		hashCount: number,
@@ -6851,7 +6966,8 @@ export class SharedLog<
 								return (
 									!!current &&
 									current.capabilitySession === captured.capabilitySession &&
-									current.peerSession === captured.peerSession
+									current.peerSession === captured.peerSession &&
+									current.receiveEpoch === captured.receiveEpoch
 								);
 							};
 							try {
@@ -7002,70 +7118,81 @@ export class SharedLog<
 									if (!isRoundOwnershipCurrent()) roundController.abort();
 									break;
 								}
-								let responses;
+								let receipt: ReadonlySet<string> | undefined;
+								let replies: RPCResponse<TransportMessage>[] | undefined;
 								let requestIssued = false;
 								const attempt = offset / PERSISTED_RECEIPT_CHUNK_SIZE + 1;
-								let requestStartedAt: number | undefined;
 								let endRequest:
 									| ((outcome: string, acceptedEntries?: number) => void)
 									| undefined;
-								try {
-									const endEgress = profile?.phase("receipt-egress", {
+								const endEgress = profile?.phase("receipt-egress", {
+									round: profileRound,
+									attempt,
+									requestedEntries: requestedHashes.length,
+									peer,
+								});
+								const onRequest = (timeoutMs: number) => {
+									requestIssued = true;
+									endEgress?.("fulfilled");
+									endRequest = profile?.phase("receipt-request", {
 										round: profileRound,
 										attempt,
 										requestedEntries: requestedHashes.length,
+										timeoutMs,
 										peer,
 									});
-									try {
+								};
+								const timeout = () =>
+									getAttemptTimeout(maxReceiptResponseAttemptMs);
+								try {
+									// No other candidate or chunk can be using this operation's queue.
+									// Keep explicit deadlines and multi-peer scheduling on the direct path.
+									if (
+										records.size === 1 &&
+										hashesByPeer.size === 1 &&
+										delivery.timeout == null &&
+										this.canSharePersistedReceipt(requestedHashes[0]!)
+									) {
+										receipt = await this.persistedReceiptBatcher.query({
+											...captured,
+											peer,
+											ownershipRevision,
+											hash: requestedHashes[0]!,
+											priority: delivery.priority,
+											attemptLimit: maxReceiptResponseAttemptMs,
+											timeout,
+											signal: roundSignal,
+											isCurrent: () =>
+												isPeerRoundCurrent() && Date.now() < deadline.deadline,
+											onRequest,
+										});
+									} else {
 										await this.waitForPersistedReceiptEgressAdmission(
 											peer,
 											captured.capabilitySession,
 											requestedHashes.length,
 											roundSignal,
 										);
-										endEgress?.("fulfilled");
-									} catch (error) {
-										endEgress?.("rejected");
-										throw error;
+										if (!isPeerRoundCurrent()) break;
+										replies =
+											(await operationQueue.add(async () => {
+												if (!isPeerRoundCurrent()) return undefined;
+												const attemptTimeout = timeout();
+												const pending = this.requestPersistedReceipt(
+													peer,
+													captured.capabilitySession,
+													requestedHashes,
+													delivery.priority,
+													attemptTimeout,
+													roundSignal,
+												);
+												onRequest(attemptTimeout);
+												return pending;
+											})) ?? undefined;
 									}
-									if (!isPeerRoundCurrent()) break;
-									responses =
-										(await operationQueue.add(async () => {
-											if (!isPeerRoundCurrent()) return [];
-											// Only a missed response grows this bounded wait. Valid empty
-											// receipts instead back off polling while durability catches up.
-											const attemptTimeout = getAttemptTimeout(
-												maxReceiptResponseAttemptMs,
-											);
-											requestStartedAt = profile?.now();
-											requestIssued = true;
-											const pending = this.rpc.request(
-												new RequestPersistedEntriesV1({
-													expectedReceiverSession: captured.capabilitySession,
-													hashes: requestedHashes,
-												}),
-												{
-													mode: new SilentDelivery({
-														to: [peer],
-														redundancy: 1,
-													}),
-													amount: 1,
-													priority: delivery.priority,
-													timeout: attemptTimeout,
-													signal: roundSignal,
-												},
-											);
-											endRequest = profile?.phase("receipt-request", {
-												round: profileRound,
-												attempt,
-												requestedEntries: requestedHashes.length,
-												timeoutMs: attemptTimeout,
-												peer,
-												startedAt: requestStartedAt,
-											});
-											return pending;
-										})) ?? [];
+									if (!requestIssued) endEgress?.("stale");
 								} catch {
+									if (!requestIssued) endEgress?.("rejected");
 									endRequest?.("rejected", 0);
 									if (roundSignal.aborted) break;
 									if (requestIssued) missedReceiptResponse = true;
@@ -7088,27 +7215,20 @@ export class SharedLog<
 									endRequest?.("stale", 0);
 									break;
 								}
-								const requested = new Set(requestedHashes);
+								if (replies)
+									receipt = this.validatePersistedReplies(
+										peer,
+										captured.capabilitySession,
+										requestedHashes,
+										replies,
+									);
 								const confirmed = new Set<string>();
-								let receivedValidConfirmation = false;
-								for (const result of responses) {
-									if (
-										!(result.response instanceof ConfirmEntriesMessage) ||
-										result.from?.hashcode() !== peer ||
-										result.message.header.session !== captured.capabilitySession
-									) {
-										continue;
-									}
-									const unique = new Set(result.response.hashes);
-									if (
-										unique.size !== result.response.hashes.length ||
-										[...unique].some((hash) => !requested.has(hash))
-									) {
-										continue;
-									}
-									receivedValidConfirmation = true;
+								const receivedValidConfirmation = receipt !== undefined;
+								if (receipt) {
 									receivedValidReceipt = true;
-									for (const hash of unique) {
+									// Only this operation's own hashes count towards its quorum.
+									for (const hash of requestedHashes) {
+										if (!receipt.has(hash)) continue;
 										confirmed.add(hash);
 										const acknowledgements = carriedAcknowledgements.get(hash)!;
 										if (!acknowledgements.has(peer)) receivedNewReceipt = true;
@@ -7120,7 +7240,7 @@ export class SharedLog<
 								}
 								if (receivedValidConfirmation) {
 									const state = ensureRepairState();
-									for (const hash of requested) {
+									for (const hash of requestedHashes) {
 										if (confirmed.has(hash)) {
 											state.hashes.delete(hash);
 										} else {
@@ -7208,6 +7328,13 @@ export class SharedLog<
 						);
 						if (signal.aborted) {
 							throw signal.reason ?? new AbortError();
+						}
+						// A coalesced RPC can outlive a member's deadline while its
+						// timer is still waiting for the event loop.
+						if (Date.now() >= deadline.deadline) {
+							throw new TimeoutError(
+								`Timed out waiting for ${minAcks} persisted remote replicas.`,
+							);
 						}
 						return isRoundOwnershipCurrent();
 					};

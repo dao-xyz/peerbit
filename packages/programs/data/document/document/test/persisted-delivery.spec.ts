@@ -1,3 +1,4 @@
+import { serialize } from "@dao-xyz/borsh";
 import { toId, toIdeable } from "@peerbit/indexer-interface";
 import { EntryType } from "@peerbit/log";
 import { NativeBackboneMemoryCoordinatePersistenceStore } from "@peerbit/native-backbone";
@@ -769,6 +770,82 @@ describe("document persisted delivery", function () {
 			}
 		} finally {
 			await Promise.allSettled([writerStore?.close(), receiverStore?.close()]);
+			await Promise.allSettled([writer?.stop(), receiver?.stop()]);
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("confirms 128 concurrent persisted puts at the default deadline and reopens every value offline", async () => {
+		const directory = await fs.mkdtemp(
+			path.join(os.tmpdir(), "peerbit-persisted-concurrent-"),
+		);
+		let writer: Peerbit | undefined;
+		let receiver: Peerbit | undefined;
+		try {
+			writer = await Peerbit.create();
+			receiver = await Peerbit.create({ directory });
+			await writer.dial(receiver);
+			const args = {
+				replicas: { min: 1 },
+				timeUntilRoleMaturity: 0,
+				canPerform: policy.allowAll<Document>(),
+				index: { type: Document, transform: transform.identity<Document>() },
+			};
+			const source = await writer.open(
+				new TestStore({ docs: new Documents<Document>() }),
+				{ args: { ...args, replicate: false } },
+			);
+			const replica = {
+				args: { ...args, replicate: { offset: 0, factor: 1 } },
+			};
+			await receiver.open(source.clone(), replica);
+			const receiverKey = receiver.identity.publicKey;
+			await source.docs.log.waitForReplicator(receiverKey, {
+				roleAge: 0,
+				timeout: 15_000,
+			});
+			await source.docs.log.waitForPersistedReceiptPeerReadiness(receiverKey, {
+				timeout: 15_000,
+			});
+
+			// Each independent call needs its own confirmation, even when several
+			// hashes share a receipt request. Only the setup waits override timeouts.
+			const docs = Array.from(
+				{ length: 128 },
+				(_, index) =>
+					new Document({
+						id: `concurrent-${index}`,
+						data: new Uint8Array(32).fill(index),
+					}),
+			);
+			const results = await Promise.allSettled(
+				docs.map((doc) =>
+					source.docs.put(doc, { unique: true, delivery: persistedDelivery }),
+				),
+			);
+			const failed = results.filter((result) => result.status === "rejected");
+			if (failed.length > 0) {
+				throw new Error(`${failed.length} puts failed: ${failed[0]!.reason}`, {
+					cause: failed[0]!.reason,
+				});
+			}
+
+			const clone = source.clone();
+			await writer.stop();
+			writer = undefined;
+			await receiver.stop();
+			receiver = await Peerbit.create({ directory });
+			const reopened = await receiver.open(clone, replica);
+			expect(await reopened.docs.index.getSize()).equal(docs.length);
+			for (const doc of docs) {
+				const value = await reopened.docs.get(doc.id, {
+					local: true,
+					remote: false,
+				});
+				expect(value, doc.id).to.exist;
+				expect(serialize(value!), doc.id).deep.equal(serialize(doc));
+			}
+		} finally {
 			await Promise.allSettled([writer?.stop(), receiver?.stop()]);
 			await fs.rm(directory, { recursive: true, force: true });
 		}
