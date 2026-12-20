@@ -28,10 +28,17 @@ const getOrGetSync = (level: AbstractLevel<any, any, any>): GetFn => {
 
 export class LevelStore implements AnyStore {
 	private getFn: GetFn;
+	readonly hasMany?: (keys: string[]) => Promise<boolean[]>;
 	private crashSafe = false;
 	private _crashSafeDurability?: CrashSafeAtomicReplaceDurability;
 	constructor(readonly store: AbstractLevel<any, any, any>) {
 		this.getFn = getOrGetSync(store);
+		// AbstractLevel exposes hasMany even on drivers that throw
+		// LEVEL_NOT_SUPPORTED. Leave those on the block store's get fallback.
+		if (store.supports.has === true && typeof store.hasMany === "function") {
+			this.hasMany = async (keys) =>
+				keys.length === 0 ? [] : store.hasMany(keys);
+		}
 		if (store instanceof ClassicLevel) {
 			this.enableCrashSafeDurability();
 		}
