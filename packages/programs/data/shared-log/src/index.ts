@@ -7145,11 +7145,12 @@ export class SharedLog<
 								const timeout = () =>
 									getAttemptTimeout(maxReceiptResponseAttemptMs);
 								try {
-									// No other candidate or chunk can be using this operation's queue.
-									// Keep explicit deadlines and multi-peer scheduling on the direct path.
+									// Each candidate finishes its transfer before its one singleton
+									// probe. In a single wave even all candidates together fit the
+									// operation limit. Larger fanouts still need the shared queue.
 									if (
 										records.size === 1 &&
-										hashesByPeer.size === 1 &&
+										candidateWaves === 1 &&
 										delivery.timeout == null &&
 										this.canSharePersistedReceipt(requestedHashes[0]!)
 									) {

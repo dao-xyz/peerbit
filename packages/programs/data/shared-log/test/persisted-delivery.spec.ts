@@ -5114,10 +5114,11 @@ describe("append delivery options — persisted receipts", function () {
 			value: typeof entry,
 			signal?: AbortSignal,
 			priority?: number,
+			minAcks = 1,
 		) =>
 			writer.log.deliverPersistedEntries([value], {
 				target: "replicators",
-				delivery: { reliability: "persisted", minAcks: 1, signal, priority },
+				delivery: { reliability: "persisted", minAcks, signal, priority },
 			});
 		return {
 			writer,
@@ -5159,6 +5160,139 @@ describe("append delivery options — persisted receipts", function () {
 			);
 		});
 	}
+
+	const openMultiLeaderReceipts = async (count = 2) => {
+		const fixture = await openConcurrentReceipts();
+		const peers = Array.from({ length: count }, (_, i) => `leader-${i}`);
+		fixture.log.findLeadersFromEntry.resolves(
+			new Map(peers.map((peer) => [peer, {}])),
+		);
+		for (const peer of peers) {
+			fixture.log.persistedReceiptPeerSession.withArgs(peer).returns({
+				capabilitySession: 1n,
+				peerSession: { peer },
+			});
+		}
+		return { ...fixture, peers };
+	};
+
+	it("coalesces singleton receipts per leader but counts distinct signers per hash", async () => {
+		const { log, peers, hashes, entry, second, deliver, response } =
+			await openMultiLeaderReceipts();
+		const requests = new Map<string, string[][]>();
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const query = args[0] as RequestPersistedEntriesV1;
+			const peer = (args[1] as { mode: { to: string[] } }).mode.to[0]!;
+			const calls = requests.get(peer) ?? [];
+			requests.set(peer, calls);
+			calls.push([...query.hashes]);
+			// Opposite subsets: neither hash has quorum yet, even if a
+			// signer returns its partial receipt twice.
+			if (calls.length === 1) {
+				const partial = response([hashes[peers.indexOf(peer)]!], peer);
+				return [...partial, ...partial];
+			}
+			return response(query.hashes, peer);
+		});
+		await Promise.all([
+			deliver(entry, undefined, undefined, 2),
+			deliver(second, undefined, undefined, 2),
+		]);
+		for (const [i, peer] of peers.entries()) {
+			const calls = requests.get(peer)!;
+			expect(calls[0]).to.have.members(hashes);
+			expect(calls.slice(1)).to.deep.equal([[hashes[1 - i]]]);
+		}
+	});
+
+	for (const minAcks of [1, 2]) {
+		it(`cancels a losing leader probe only after all callers have quorum (second minAcks=${minAcks})`, async () => {
+			const { log, peers, entry, second, hashes, deliver, response } =
+				await openMultiLeaderReceipts();
+			const fast = pDefer<void>();
+			const slow = pDefer<void>();
+			let slowSignal: AbortSignal | undefined;
+			const request = sinon
+				.stub(log.rpc, "request")
+				.callsFake(async (...args: unknown[]) => {
+					const query = args[0] as RequestPersistedEntriesV1;
+					const { mode, signal } = args[1] as {
+						mode: { to: string[] };
+						signal: AbortSignal;
+					};
+					const peer = mode.to[0]!;
+					if (peer === peers[0]) await fast.promise;
+					else {
+						slowSignal = signal;
+						await slow.promise;
+					}
+					return response(query.hashes, peer);
+				});
+			const clock = sinon.useFakeTimers();
+			const stop = new AbortController();
+			const confirmed: string[] = [];
+			const pending = [
+				deliver(entry, stop.signal).then(() => confirmed.push(entry.hash)),
+				deliver(second, stop.signal, undefined, minAcks).then(() =>
+					confirmed.push(second.hash),
+				),
+			];
+			try {
+				await clock.tickAsync(10);
+				expect(request.callCount).to.equal(2);
+				for (const call of request.getCalls())
+					expect(call.args[0].hashes).to.have.members(hashes);
+				fast.resolve();
+				await clock.tickAsync(10);
+				expect(confirmed).to.have.members(
+					minAcks === 1 ? hashes : [entry.hash],
+				);
+				expect(slowSignal?.aborted).to.equal(minAcks === 1);
+				slow.resolve();
+				await clock.tickAsync(10);
+				expect(confirmed).to.have.members(hashes);
+				expect(request.callCount).to.equal(2);
+			} finally {
+				const done = Promise.allSettled(pending);
+				fast.resolve();
+				slow.resolve();
+				stop.abort();
+				await clock.tickAsync(0);
+				await done;
+				clock.restore();
+			}
+		});
+	}
+
+	it("bounds singleton receipt work when leaders exceed one operation wave", async () => {
+		const { log, entry, deliver, response } = await openMultiLeaderReceipts(9);
+		const release = pDefer<void>();
+		const request = sinon
+			.stub(log.rpc, "request")
+			.callsFake(async (...args: unknown[]) => {
+				const peer = (args[1] as { mode: { to: string[] } }).mode.to[0]!;
+				await release.promise;
+				return response([entry.hash], peer);
+			});
+		const clock = sinon.useFakeTimers();
+		const stop = new AbortController();
+		const pending = deliver(entry, stop.signal, undefined, 9);
+		try {
+			await clock.tickAsync(10);
+			expect(request.callCount).to.equal(8);
+			release.resolve();
+			await clock.tickAsync(10);
+			expect(request.callCount).to.equal(9);
+			await pending;
+		} finally {
+			const done = Promise.allSettled([pending]);
+			release.resolve();
+			stop.abort();
+			await clock.tickAsync(0);
+			await done;
+			clock.restore();
+		}
+	});
 
 	it("keeps interleaved priorities separate and charges egress once per unique receipt batch", async () => {
 		const { log, response, entry, second, deliver } =
