@@ -13,6 +13,7 @@ describe(`level`, function () {
 	let store: AnyBlockStore;
 
 	afterEach(async () => {
+		sinon.restore();
 		await store.stop();
 	});
 
@@ -132,10 +133,25 @@ describe(`level`, function () {
 		putManyImmutableSpy.restore();
 	});
 
+	it("falls back to scalar presence checks without a batch API", async () => {
+		const memory = createStore();
+		store = new AnyBlockStore(memory);
+		await store.start();
+		const cid = await store.put(new Uint8Array());
+		const get = sinon.spy(memory, "get");
+		expect(await store.hasMany([cid, "missing", cid])).to.deep.equal([
+			true,
+			false,
+			true,
+		]);
+		expect(get.callCount).to.equal(3);
+	});
+
 	describe("on a LevelDB store", () => {
 		let directory: string;
 		let backingStore: AnyStore & {
 			putMany(entries: Iterable<readonly [string, Uint8Array]>): Promise<void>;
+			hasMany(keys: string[]): Promise<boolean[]>;
 		};
 		let putSpy: sinon.SinonSpy;
 		let putManySpy: sinon.SinonSpy;
@@ -163,6 +179,21 @@ describe(`level`, function () {
 			new Uint8Array([4, 5, 6]),
 			new Uint8Array([7, 8, 9]),
 		];
+
+		it("checks presence in one batch without materializing values", async () => {
+			const [a, b] = await store.putMany([new Uint8Array(), datas[0]]);
+			const get = sinon.spy(backingStore, "get");
+			const hasMany = sinon.spy(backingStore, "hasMany");
+			const keys = [b, "missing", a, b];
+			expect(await store.hasMany(keys)).to.deep.equal([
+				true,
+				false,
+				true,
+				true,
+			]);
+			expect(hasMany.calledOnceWithExactly(keys)).to.be.true;
+			expect(get.called).to.be.false;
+		});
 
 		it("writes known blocks with one putMany", async () => {
 			const blocks = await Promise.all(

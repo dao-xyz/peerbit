@@ -1,11 +1,13 @@
+import { AbstractLevel } from "abstract-level";
 import { expect } from "chai";
+import { rejects } from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { CrashSafeTwoSlotCheckpoint } from "../src/checkpoint.js";
-import type { LevelStore } from "../src/level.js";
+import { LevelStore } from "../src/level.js";
 import { createStore } from "../src/store.js";
 
 const within = async <T>(promise: Promise<T>, timeoutMs = 15_000) => {
@@ -229,6 +231,77 @@ describe("LevelStore crash-safe durability", function () {
 			}
 			await reopened?.close();
 			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("LevelStore hasMany", () => {
+	it("keeps hits, misses, empty values and duplicates scoped across reopen", async () => {
+		const directory = await fs.mkdtemp(
+			path.join(os.tmpdir(), "peerbit-level-has-many-"),
+		);
+		let store = createStore(directory) as LevelStore;
+		try {
+			await store.open();
+			await store.put("root", new Uint8Array([1]));
+			const blocks = await (await store.sublevel("log")).sublevel("blocks");
+			const sibling = await (await store.sublevel("log")).sublevel("other");
+			await blocks.open();
+			await sibling.open();
+			await blocks.putMany([
+				["empty", new Uint8Array()],
+				["present", new Uint8Array([2])],
+			]);
+			await sibling.put("sibling", new Uint8Array([3]));
+
+			const keys = [
+				"missing",
+				"present",
+				"empty",
+				"root",
+				"sibling",
+				"present",
+			];
+			const expected = [false, true, true, false, false, true];
+			expect(await blocks.hasMany!(keys)).to.deep.equal(expected);
+			expect(await store.hasMany!(keys)).to.deep.equal([
+				false,
+				false,
+				false,
+				true,
+				false,
+				false,
+			]);
+			await store.close();
+			expect(await store.hasMany!([])).to.deep.equal([]);
+			await rejects(store.hasMany!(keys), { code: "LEVEL_DATABASE_NOT_OPEN" });
+
+			store = createStore(directory) as LevelStore;
+			await store.open();
+			const reopened = await (await store.sublevel("log")).sublevel("blocks");
+			await reopened.open();
+			expect(await reopened.hasMany!(keys)).to.deep.equal(expected);
+			await reopened.del("present");
+			expect(await reopened.hasMany!(["present", "empty"])).to.deep.equal([
+				false,
+				true,
+			]);
+		} finally {
+			await store.close();
+			await fs.rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves unsupported drivers on the scalar fallback", async () => {
+		const driver = new AbstractLevel({ encodings: { view: true } });
+		const store = new LevelStore(driver);
+		try {
+			await store.open();
+			expect(driver.hasMany).to.be.a("function");
+			expect(driver.supports.has).to.equal(false);
+			expect(store.hasMany).to.equal(undefined);
+		} finally {
+			await store.close();
 		}
 	});
 });
