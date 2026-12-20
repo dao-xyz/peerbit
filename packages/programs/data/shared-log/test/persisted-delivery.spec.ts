@@ -5069,12 +5069,15 @@ describe("append delivery options — persisted receipts", function () {
 		}
 	});
 
-	const openScriptedReceiptDelivery = async () => {
+	const openScriptedReceiptDelivery = async (pair = false) => {
 		session = await TestSession.disconnected(1);
 		const writer = await session.peers[0].open(new EventStore<string, any>());
 		const { entry } = await writer.add("bounded-receipt-retry", {
 			target: "none",
 		});
+		const second = pair
+			? (await writer.add("concurrent-receipt", { target: "none" })).entry
+			: undefined;
 		const log = writer.log as any;
 		const peer = "durable-peer";
 		const receiptSession = {
@@ -5101,8 +5104,149 @@ describe("append delivery options — persisted receipts", function () {
 				message: { header: { session: receiptSession.capabilitySession } },
 			},
 		];
-		return { writer, log, entry, response };
+		return { writer, log, entry, second, response };
 	};
+
+	const openConcurrentReceipts = async () => {
+		const { writer, log, entry, second, response } =
+			await openScriptedReceiptDelivery(true);
+		const deliver = (
+			value: typeof entry,
+			signal?: AbortSignal,
+			priority?: number,
+		) =>
+			writer.log.deliverPersistedEntries([value], {
+				target: "replicators",
+				delivery: { reliability: "persisted", minAcks: 1, signal, priority },
+			});
+		return {
+			log,
+			response,
+			hashes: [entry.hash, second!.hash],
+			deliver,
+			entry,
+			second: second!,
+			start: (signal?: AbortSignal) =>
+				[deliver(entry, signal), deliver(second!)] as const,
+		};
+	};
+
+	for (const reply of ["subset", "duplicate", "extra", "stale session"]) {
+		it(`coalesces singleton receipts and retries only unconfirmed hashes (${reply})`, async () => {
+			const { log, response, hashes, start } = await openConcurrentReceipts();
+			const requests: string[][] = [];
+			sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+				const message = args[0] as RequestPersistedEntriesV1;
+				requests.push([...message.hashes]);
+				if (requests.length === 1) {
+					if (reply === "subset") return response([hashes[0]!]);
+					if (reply === "duplicate") return response([...hashes, hashes[0]!]);
+					if (reply === "extra") return response([...hashes, "unexpected"]);
+					// Even an identical transport session number cannot carry a
+					// receipt across replacement of the peer session object.
+					log.persistedReceiptPeerSession.returns({
+						capabilitySession: 1n,
+						peerSession: { peer: "durable-peer" },
+					});
+				}
+				return response(message.hashes);
+			});
+			await Promise.all(start());
+			expect(requests[0]).to.have.members(hashes);
+			expect(requests.slice(1).flat()).to.have.members(
+				reply === "subset" ? [hashes[1]!] : hashes,
+			);
+		});
+	}
+
+	it("keeps interleaved priorities separate and charges egress once per unique receipt batch", async () => {
+		const { log, response, entry, second, deliver } =
+			await openConcurrentReceipts();
+		const admission = sinon.spy(log, "waitForPersistedReceiptEgressAdmission");
+		const requests = new Map<number, string[]>();
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			requests.set((args[1] as { priority: number }).priority, hashes);
+			return response(hashes);
+		});
+		await Promise.all([
+			deliver(entry, undefined, 1),
+			deliver(second, undefined, 2),
+			deliver(second, undefined, 1),
+			deliver(entry, undefined, 1),
+		]);
+		expect(requests.get(1)).to.have.members([entry.hash, second.hash]);
+		expect(requests.get(2)).to.deep.equal([second.hash]);
+		expect(admission.getCalls().map((call) => call.args[2])).to.have.members([
+			2, 1,
+		]);
+	});
+
+	it("cancels a shared receipt admission only after the last caller leaves", async () => {
+		const { log, response, entry, second, deliver } =
+			await openConcurrentReceipts();
+		const entered = pDefer<AbortSignal>();
+		const admission = sinon.stub(log, "waitForPersistedReceiptEgressAdmission");
+		admission.onFirstCall().callsFake((...args: unknown[]) => {
+			const signal = args[3] as AbortSignal;
+			entered.resolve(signal);
+			return new Promise<void>((_, reject) =>
+				signal.addEventListener("abort", () => reject(signal.reason), {
+					once: true,
+				}),
+			);
+		});
+		const request = sinon
+			.stub(log.rpc, "request")
+			.resolves(response([entry.hash]));
+		const a = new AbortController();
+		const b = new AbortController();
+		const first = deliver(entry, a.signal).catch((error: unknown) => error);
+		const last = deliver(second, b.signal).catch((error: unknown) => error);
+		const shared = await entered.promise;
+		a.abort();
+		expect(await first).to.be.instanceOf(PersistedDeliveryError);
+		expect(shared.aborted).to.equal(false);
+		b.abort();
+		expect(await last).to.be.instanceOf(PersistedDeliveryError);
+		expect(shared.aborted).to.equal(true);
+		expect(request.callCount).to.equal(0);
+		await deliver(entry);
+		expect(request.callCount).to.equal(1);
+	});
+
+	it("cancels one coalesced singleton receipt without aborting its sibling", async () => {
+		const { log, response, hashes, start } = await openConcurrentReceipts();
+		const entered = pDefer<AbortSignal>();
+		const release = pDefer<void>();
+		const request = sinon
+			.stub(log.rpc, "request")
+			.callsFake(async (...args: unknown[]) => {
+				entered.resolve((args[1] as { signal: AbortSignal }).signal);
+				await release.promise;
+				return response((args[0] as RequestPersistedEntriesV1).hashes);
+			});
+		const controller = new AbortController();
+		const cancellation = new Error("cancel first receipt");
+		const [first, second] = start(controller.signal);
+		const outcome = first.catch((error: unknown) => error);
+		try {
+			const signal = await entered.promise;
+			controller.abort(cancellation);
+			const failure = await outcome;
+			expect(failure).to.be.instanceOf(PersistedDeliveryError);
+			expect((failure as PersistedDeliveryError).cause).to.equal(cancellation);
+			expect((failure as PersistedDeliveryError).committedHashes).to.deep.equal(
+				[hashes[0]],
+			);
+			expect(signal.aborted).to.equal(false);
+		} finally {
+			release.resolve();
+			await second;
+		}
+		expect(request.callCount).to.equal(1);
+		expect(request.firstCall.args[0].hashes).to.have.members(hashes);
+	});
 
 	it("bounds receipt silence after valid empty rounds until a coordinate becomes receiptable", async () => {
 		const { writer, log, entry, response } =
