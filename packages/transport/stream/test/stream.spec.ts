@@ -2359,18 +2359,14 @@ describe("streams", function () {
 				await streams[0].stream.maybePruneConnections();
 				expect(streams[0].stream.peers.size).equal(2);
 
-				[...streams[0].stream.peers.values()].forEach((x) => {
-					const active = (x as any)._getActiveOutboundPushable?.();
-					if (active) {
-						// Simulate backlog by wrapping getReadableLength if available
-						if (typeof (active as any).getReadableLength === "function") {
-							const orig = (active as any).getReadableLength.bind(active);
-							(active as any).getReadableLength = (lane: number) => {
-								return 2 + orig(lane);
-							};
-						}
-					}
-				});
+				for (const peer of streams[0].stream.peers.values()) {
+					const active = peer._getActiveOutboundPushable()!;
+					const orig = active.getReadableLength.bind(active);
+					active.getReadableLength = (lane?: number) => 2 + orig(lane);
+					// Simulate the size notification produced by both lane schedulers.
+					peer.dispatchEvent(new CustomEvent("queue:outbound"));
+				}
+				expect(streams[0].stream.getQueuedBytes()).to.equal(4);
 				await streams[0].stream.maybePruneConnections();
 				await waitForResolved(() =>
 					expect(streams[0].stream.peers.size).equal(1),

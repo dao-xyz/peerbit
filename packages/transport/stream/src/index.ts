@@ -347,7 +347,7 @@ export class BackpressureError extends Error {
 export let measureOutboundQueuedBytes: (
 	ps: PeerStreams, // return queued bytes for active outbound (all lanes) or 0 if none
 ) => number = (ps: PeerStreams) => {
-	const active = ps._getActiveOutboundPushable();
+	const active = ps._getActiveOutboundPushable?.();
 	if (!active) return 0;
 	// Prefer lane-aware helper if present
 	// @ts-ignore - optional test helper
@@ -709,6 +709,9 @@ export class PeerStreams extends TypedEventEmitter<PeerStreamEvents> {
 				this.outboundStreams = this.outboundStreams.filter(
 					(c) => !failed.includes(c),
 				);
+				// The active candidate can change without another buffer event,
+				// including when multiple surviving candidates remain in grace.
+				this.dispatchEvent(new CustomEvent("queue:outbound"));
 				for (const f of failed) {
 					try {
 						f.pushable.end(new AbortError("Failed write" as any));
@@ -735,8 +738,11 @@ export class PeerStreams extends TypedEventEmitter<PeerStreamEvents> {
 		bytes: Uint8Array | Uint8ArrayList,
 		priority = 0,
 		signal?: AbortSignal,
+		recheckAdmission?: () => void,
 	) {
+		let waited = false;
 		while (true) {
+			if (signal?.aborted) throw new AbortError();
 			if (this.closed) {
 				logger.error(`Failed to send to stream ${this.peerId}: closed`);
 				throw new AbortError("Closed");
@@ -788,17 +794,27 @@ export class PeerStreams extends TypedEventEmitter<PeerStreamEvents> {
 				});
 
 				// Re-enter through the lifecycle check before attempting the write.
+				waited = true;
 				continue;
 			}
 
+			// A different peer may have consumed the node's remaining bytes
+			// while we waited. Let the node own its own capacity wait.
+			if (waited) recheckAdmission?.();
 			try {
 				this.write(bytes, priority);
 				return;
 			} catch (error) {
-				if (!(error instanceof BackpressureError)) {
+				// Draining cannot make a payload larger than its lane's entire
+				// allowance fit. Retrying an empty queue would spin indefinitely.
+				if (
+					!(error instanceof BackpressureError) ||
+					error.attemptedBytes > error.limitBytes
+				) {
 					throw error;
 				}
 				await this.waitForQueueCapacity(bytes.byteLength, priority, signal);
+				waited = true;
 			}
 		}
 	}
@@ -1126,6 +1142,61 @@ export class PeerStreams extends TypedEventEmitter<PeerStreamEvents> {
 	}
 }
 
+/**
+ * Public .peers is mutable. Only peers installed by addPeer have queue
+ * listeners, so a direct Map.set (even a same-size replacement) invalidates
+ * that key's accounting until it reports a measured value.
+ */
+class PeerStreamMap extends Map<string, PeerStreams> {
+	private readonly queued = new Map<string, number>();
+	private total = 0;
+
+	constructor(private readonly onRelease: () => void) {
+		super();
+	}
+
+	get queuedBytes(): number | undefined {
+		return this.queued.size === this.size ? this.total : undefined;
+	}
+
+	updateQueuedBytes(key: string, bytes: number) {
+		const previous = this.queued.get(key);
+		if (previous === bytes) return;
+		this.queued.set(key, bytes);
+		this.total += bytes - (previous ?? 0);
+		// When a managed peer is reinserted, the first observed size may
+		// already be a drain from the previously untracked queue.
+		if (previous == null || bytes < previous) this.onRelease();
+	}
+
+	private forget(key: string) {
+		const previous = this.queued.get(key);
+		this.queued.delete(key);
+		this.total -= previous ?? 0;
+		if (previous !== 0) this.onRelease();
+	}
+
+	override set(key: string, peer: PeerStreams) {
+		const old = this.get(key);
+		super.set(key, peer);
+		if (old && old !== peer) this.forget(key);
+		return this;
+	}
+
+	override delete(key: string) {
+		if (!super.delete(key)) return false;
+		this.forget(key);
+		return true;
+	}
+
+	override clear() {
+		super.clear();
+		this.queued.clear();
+		this.total = 0;
+		this.onRelease();
+	}
+}
+
 type DialerOptions = {
 	retryDelay: number;
 };
@@ -1325,6 +1396,7 @@ export abstract class DirectStream<
 	private readonly sharedRouting: boolean;
 	private readonly outboundQueueOptions?: OutboundQueueOptions;
 	private readonly totalOutboundQueueWaiters: Set<{
+		stream: PeerStreams;
 		limitBytes: number;
 		deferred: DeferredPromise<void>;
 	}> = new Set();
@@ -1440,7 +1512,9 @@ export abstract class DirectStream<
 		this.publicKeyHash = signKey.publicKey.hashcode();
 		this.multicodecs = multicodecs;
 		this.started = false;
-			this.peers = new Map<string, PeerStreams>();
+			this.peers = new PeerStreamMap(() =>
+				this.notifyTotalOutboundQueueWaiters(),
+			);
 			this.canRelayMessage = canRelayMessage;
 			this.healthChecks = new Map();
 			this.queue = new Queue({ concurrency: messageProcessingConcurrency });
@@ -2610,6 +2684,9 @@ export abstract class DirectStream<
 			let writableNotified = false;
 			const forwardOutbound = () => {
 				if (!isCurrentPeer()) return;
+				// Pruning can promote a nonempty grace queue after the former
+				// active queue's final notification.
+				forwardQueue();
 				if (
 					!writableNotified &&
 					!peerStreams.isClosed &&
@@ -2633,11 +2710,20 @@ export abstract class DirectStream<
 				if (isCurrentPeer()) this.dispatchEvent(new CustomEvent("stream:inbound"));
 			};
 			const forwardQueue = () => {
-				if (isCurrentPeer()) this.notifyTotalOutboundQueueWaiters();
+				if (!isCurrentPeer()) return;
+				if (this.peers instanceof PeerStreamMap) {
+					this.peers.updateQueuedBytes(
+						publicKeyHash,
+						measureOutboundQueuedBytes(peerStreams),
+					);
+				} else {
+					this.notifyTotalOutboundQueueWaiters();
+				}
 			};
 			peerStreams.addEventListener("stream:outbound", forwardOutbound);
 			peerStreams.addEventListener("stream:inbound", forwardInbound);
 			peerStreams.addEventListener("queue:outbound", forwardQueue);
+			forwardQueue();
 
 			peerStreams.addEventListener(
 				"close",
@@ -4586,7 +4672,12 @@ export abstract class DirectStream<
 		}
 		const queuedBytes = this.getQueuedBytes();
 		for (const waiter of [...this.totalOutboundQueueWaiters]) {
-			if (queuedBytes <= waiter.limitBytes) {
+			// A target can close while unrelated peers still occupy the entire
+			// budget. Its write must not stay parked until another peer drains.
+			if (waiter.stream.isClosed) {
+				this.totalOutboundQueueWaiters.delete(waiter);
+				waiter.deferred.reject(new AbortError("Closed"));
+			} else if (queuedBytes <= waiter.limitBytes) {
 				this.totalOutboundQueueWaiters.delete(waiter);
 				waiter.deferred.resolve();
 			}
@@ -4594,10 +4685,12 @@ export abstract class DirectStream<
 	}
 
 	private async waitForTotalQueueCapacity(
+		stream: PeerStreams,
 		payloadBytes: number,
 		priority: number,
 		signal?: AbortSignal,
 	) {
+		if (stream.isClosed || signal?.aborted) throw new AbortError();
 		const limitBytes = this.getTotalQueueAdmissionLimitBytes(priority);
 		if (limitBytes == null) {
 			return;
@@ -4607,33 +4700,19 @@ export abstract class DirectStream<
 			return;
 		}
 		const waiter = {
+			stream,
 			limitBytes: threshold,
 			deferred: pDefer<void>(),
 		};
 		this.totalOutboundQueueWaiters.add(waiter);
 
-		let cancel: Promise<void> | undefined;
-		let listener: (() => void) | undefined;
-
-		if (signal != null) {
-			cancel = new Promise<void>((_resolve, reject) => {
-				listener = () => {
-					this.totalOutboundQueueWaiters.delete(waiter);
-					reject(new AbortError());
-				};
-				signal.addEventListener("abort", listener!);
-			});
-		}
-
+		const cancel = () => waiter.deferred.reject(new AbortError());
+		signal?.addEventListener("abort", cancel, { once: true });
 		try {
-			await Promise.race(
-				cancel != null ? [waiter.deferred.promise, cancel] : [waiter.deferred.promise],
-			);
+			await waiter.deferred.promise;
 		} finally {
 			this.totalOutboundQueueWaiters.delete(waiter);
-			if (listener != null) {
-				signal?.removeEventListener("abort", listener);
-			}
+			signal?.removeEventListener("abort", cancel);
 		}
 	}
 
@@ -4643,24 +4722,43 @@ export abstract class DirectStream<
 		priority = 0,
 		signal?: AbortSignal,
 	) {
+		const checkAdmission = () => {
+			if (stream.isClosed || signal?.aborted) throw new AbortError();
+			this.assertTotalQueueCapacity(stream.peerId, bytes.byteLength, priority);
+		};
 		while (true) {
 			try {
-				this.assertTotalQueueCapacity(stream.peerId, bytes.byteLength, priority);
-				await stream.waitForWrite(bytes, priority, signal);
+				checkAdmission();
+				await stream.waitForWrite(bytes, priority, signal, checkAdmission);
 				return;
 			} catch (error) {
-				if (!(error instanceof BackpressureError) || error.scope !== "node") {
+				if (
+					!(error instanceof BackpressureError) ||
+					error.scope !== "node" ||
+					error.attemptedBytes > error.limitBytes
+				) {
 					throw error;
 				}
-				await this.waitForTotalQueueCapacity(bytes.byteLength, priority, signal);
+				await this.waitForTotalQueueCapacity(
+					stream,
+					bytes.byteLength,
+					priority,
+					signal,
+				);
 			}
 		}
 	}
 
 	getQueuedBytes(): number {
+		if (this.peers instanceof PeerStreamMap) {
+			const total = this.peers.queuedBytes;
+			if (total != null) return total;
+		}
+		// Plain replacement maps and externally supplied peers may not
+		// signal all queue changes. Keep the original measurement for them.
 		let sum = 0;
 		for (const [_k, ps] of this.peers) {
-			sum += measureOutboundQueuedBytes(ps as any); // cast to access hook
+			sum += measureOutboundQueuedBytes(ps);
 		}
 		return sum;
 	}
