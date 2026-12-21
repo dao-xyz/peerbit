@@ -84,6 +84,64 @@ describe("Node coordinate persistence sync access", () => {
 		expect(directorySyncs).to.equal(1);
 	});
 
+	it("drains buffered WALs and syncs each file and directory once per barrier", async () => {
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const name = "coordinates.wal";
+		const path = join(directory, name);
+		await buffered.append(name, new Uint8Array([1]));
+		await buffered.append(name, new Uint8Array([2]));
+		await buffered.append("documents.wal", new Uint8Array([3]));
+		await buffered.durableBarrier!(name);
+		expect(Array.from(await fs.readFile(path))).to.deep.equal([1, 2]);
+		expect(opened).to.deep.equal([
+			{ path, flags: "a", syncs: 1, closed: false },
+		]);
+		expect(directorySyncs).to.equal(1);
+
+		await buffered.durableBarrier!();
+		const documents = await fs.readFile(join(directory, "documents.wal"));
+		expect(Array.from(documents)).to.deep.equal([3]);
+		expect(opened.map((file) => file.syncs)).to.deep.equal([2, 1]);
+		expect(directorySyncs).to.equal(2);
+	});
+
+	it("keeps buffered WAL barriers strict on missing files and sync errors", async () => {
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const name = "coordinates.wal";
+		const missing = await buffered.durableBarrier!(name).catch(
+			(error) => error,
+		);
+		expect(missing).to.have.property("code", "ENOENT");
+		await buffered.append(name, new Uint8Array([1]));
+		regularFileSyncError = new Error("injected WAL sync failure");
+		expect(
+			await buffered.durableBarrier!(name).catch((error) => error),
+		).to.equal(regularFileSyncError);
+		expect(directorySyncs).to.equal(0);
+	});
+
+	it("retains a custom Node flush before the strict buffered barrier", async () => {
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const name = "coordinates.wal";
+		const failure = new Error("custom flush failed");
+		store.flush = async (file) => {
+			expect(file).to.equal(name);
+			throw failure;
+		};
+		await buffered.append(name, new Uint8Array([1]));
+		expect(
+			await buffered.durableBarrier!(name).catch((error) => error),
+		).to.equal(failure);
+		expect(opened.map((file) => file.syncs)).to.deep.equal([0]);
+		expect(directorySyncs).to.equal(0);
+	});
+
 	it("syncs an atomic coordinate replacement before publishing its bytes", async () => {
 		const path = join(directory, "coordinates.snapshot");
 		await fs.writeFile(path, new Uint8Array([1]));

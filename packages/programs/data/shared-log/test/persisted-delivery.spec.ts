@@ -31,7 +31,9 @@ import { NoPeersError, PersistedDeliveryError } from "../src/errors.js";
 import {
 	EXCHANGE_HEADS_REPAIR_HINT,
 	ExchangeHeadsMessage,
+	RawExchangeHeadsMessage,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
+	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM,
 	SyncCapabilitiesMessage,
@@ -42,6 +44,10 @@ import {
 	RequestReplicationInfoV2AppliedMessage,
 } from "../src/replication.js";
 import { PersistedReceiptBatcher } from "../src/sync/persisted-receipt-batcher.js";
+import {
+	PERSISTED_TRANSFER_FRAME,
+	PersistedTransferReceives,
+} from "../src/sync/persisted-transfer-receives.js";
 import {
 	ConfirmEntriesMessage,
 	RequestPersistedEntriesV1,
@@ -176,6 +182,36 @@ describe("append delivery options — persisted receipts", function () {
 			{ timeout: 15_000 },
 		);
 	};
+
+	it("negotiates a pipelined probe but requires the receiver's strict barrier", async () => {
+		const { writer, receiver } = await openPair(true);
+		await waitForPersistedCapability(writer, receiver);
+		const log = writer.log as any;
+		const remote = receiver.log as any;
+		const peer = receiver.node.identity.publicKey.hashcode();
+		expect(
+			log._peerSyncCapabilities.get(peer) &
+				SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
+		).not.to.equal(0);
+		const { entry } = await writer.add("pipelined-durable", { target: "none" });
+		const wait = sinon.spy(log, "waitForPersistedTransferAdmission");
+		const barrier = sinon.spy(remote._persistedReceiptStorage.block, "barrier");
+		const frame = sinon.spy(PersistedTransferReceives.prototype, "begin");
+		try {
+			await writer.log.deliverPersistedEntries([entry], {
+				target: "replicators",
+				delivery: { reliability: "persisted", minAcks: 1 },
+			});
+			expect(wait.notCalled).to.equal(true);
+			expect(frame.called).to.equal(true);
+			expect(barrier.called).to.equal(true);
+			expect(await receiver.log.log.has(entry.hash)).to.equal(true);
+		} finally {
+			frame.restore();
+			barrier.restore();
+			wait.restore();
+		}
+	});
 
 	it("exposes capability stages and wakes when the current session becomes capable", async () => {
 		const { writer, receiver } = await openPair(true);
@@ -4678,6 +4714,247 @@ describe("append delivery options — persisted receipts", function () {
 		}
 	});
 
+	const openReceiptReceiver = async () => {
+		session = await TestSession.disconnected(1);
+		const receiver = await session.peers[0].open(
+			new EventStore<string, any>(),
+			{
+				args: {
+					replicate: { offset: 0, factor: 1 },
+					timeUntilRoleMaturity: 0,
+					nativeGraph: false,
+					nativeRangePlanner: false,
+					nativeBackbone: false,
+				},
+			},
+		);
+		const log = receiver.log as any;
+		// Independent heads retain their real lower rows and coordinates.
+		const addHead = async (value: string) => {
+			const { entry } = await receiver.add(value, {
+				target: "none",
+				meta: { next: [] },
+			});
+			return entry.hash;
+		};
+		const a = await addHead("a");
+		const b = await addHead("b");
+		const c = await addHead("c");
+		const block = { barrier: sinon.stub().resolves() };
+		const index = { barrier: sinon.stub().resolves() };
+		sinon.stub(log, "resolvePersistedReceiptStorage").returns({
+			block,
+			lower: index,
+			coordinate: index,
+		});
+		const stale = new Set<string>();
+		sinon
+			.stub(log, "isPersistedReceiptRequestSessionCurrent")
+			.callsFake((...args: any[]) => !stale.has(args[2].fromHash));
+		const enqueue = sinon.spy(log, "enqueuePersistedReceipt");
+		const request = (
+			fromHash: string,
+			hashes: string[],
+		): Promise<ConfirmEntriesMessage | undefined> =>
+			log.handleRequestPersistedEntriesV1(
+				new RequestPersistedEntriesV1({ expectedReceiverSession: 1n, hashes }),
+				{ message: { header: { session: 1n } } },
+				{
+					fromHash,
+					ownershipLifecycleController:
+						log.captureReplicationOwnershipLifecycle(),
+				},
+			);
+		const waitQueued = (count: number) =>
+			waitForResolved(() => expect(enqueue.callCount).to.equal(count));
+		// Keep the mutation lane occupied across asynchronous block preflights.
+		const hold = pDefer<void>();
+		const predecessor = log.withReplicationRangeMutationQueue(
+			() => hold.promise,
+		);
+		const release = async () => {
+			hold.resolve();
+			await predecessor;
+		};
+		return { log, a, b, c, block, index, stale, request, waitQueued, release };
+	};
+
+	it("does not certify a coordinate first published during the group's journal cut", async () => {
+		const { log, a, b, request, waitQueued, release } =
+			await openReceiptReceiver();
+		const coordinates = log._coordinates;
+		const read =
+			coordinates.getAuthoritativeCoordinateEntryForReceipt.bind(coordinates);
+		let published = false;
+		sinon
+			.stub(coordinates, "getAuthoritativeCoordinateEntryForReceipt")
+			.callsFake(async (...args: any[]) =>
+				args[0] === b && !published ? undefined : read(args[0]),
+			);
+		sinon
+			.stub(coordinates, "flushNativeBackboneCoordinateJournal")
+			.callsFake(async () => {
+				published = true;
+			});
+		const receipt = request("first", [a, b]);
+		try {
+			await waitQueued(1);
+		} finally {
+			await release();
+		}
+		expect((await receipt)?.hashes).to.deep.equal([a]);
+		expect((await request("second", [b]))?.hashes).to.deep.equal([b]);
+	});
+
+	it("shares one durability turn across adjacent receipts but projects each ordered subset", async () => {
+		const { log, a, b, c, block, index, request, waitQueued, release } =
+			await openReceiptReceiver();
+		const flush = sinon.spy(log.log.entryIndex, "flushPendingWrites");
+		const journal = sinon.spy(
+			log._coordinates,
+			"flushNativeBackboneCoordinateJournal",
+		);
+		const first = request("first", [c, b]);
+		const second = request("second", [b, a, c]);
+		try {
+			await waitQueued(2);
+			expect(block.barrier.called).to.equal(false);
+		} finally {
+			await release();
+		}
+		const replies = await Promise.all([first, second]);
+		expect(replies.map((reply) => reply?.hashes)).to.deep.equal([
+			[c, b],
+			[b, a, c],
+		]);
+		expect(flush.calledOnce).to.equal(true);
+		expect(flush.firstCall.args[0]).to.have.members([a, b, c]);
+		expect(journal.calledOnce).to.equal(true);
+		expect(block.barrier.calledOnce).to.equal(true);
+		expect(index.barrier.calledOnce).to.equal(true);
+	});
+
+	it("does not group receipts across an intervening range mutation", async () => {
+		const { log, a, block, request, waitQueued, release } =
+			await openReceiptReceiver();
+		const first = request("first", [a]);
+		try {
+			await waitQueued(1);
+			const mutation = log.withReplicationRangeMutationQueue(async () => {
+				expect(block.barrier.callCount).to.equal(1);
+				await log.remoteBlocks.localStore.rm(a);
+			});
+			const second = request("second", [a]);
+			await waitQueued(2);
+			await release();
+			const [before, , after] = await Promise.all([first, mutation, second]);
+			expect(before?.hashes).to.deep.equal([a]);
+			expect(after?.hashes).to.deep.equal([]);
+		} finally {
+			await release();
+		}
+	});
+
+	it("drops only the stale sender and fences late requests behind a new barrier", async () => {
+		const { a, block, stale, request, waitQueued, release } =
+			await openReceiptReceiver();
+		const gate = pDefer<void>();
+		block.barrier.onFirstCall().returns(gate.promise);
+		const first = request("first", [a]);
+		const second = request("second", [a]);
+		try {
+			await waitQueued(2);
+			await release();
+			await waitForResolved(() =>
+				expect(block.barrier.calledOnce).to.equal(true),
+			);
+			stale.add("first");
+			const late = request("late", [a]);
+			await waitQueued(3);
+			expect(block.barrier.callCount).to.equal(1);
+			gate.resolve();
+			const replies = await Promise.all([first, second, late]);
+			expect(replies.map((reply) => reply?.hashes)).to.deep.equal([
+				undefined,
+				[a],
+				[a],
+			]);
+			expect(block.barrier.callCount).to.equal(2);
+		} finally {
+			gate.resolve();
+			await release();
+		}
+	});
+
+	it("discards the whole receipt proof when ownership changes during final reads", async () => {
+		const { log, a, b, request, waitQueued, release } =
+			await openReceiptReceiver();
+		const read = log.readPersistedReceiptRows.bind(log);
+		let calls = 0;
+		sinon
+			.stub(log, "readPersistedReceiptRows")
+			.callsFake(async (...args: any[]) => {
+				const rows = await read(...args);
+				if (++calls === 3) log._instanceLifecycle._receiveOwnershipRevision++;
+				return rows;
+			});
+		const first = request("first", [a]);
+		const second = request("second", [b]);
+		try {
+			await waitQueued(2);
+		} finally {
+			await release();
+		}
+		expect((await first)?.hashes).to.deep.equal([]);
+		expect((await second)?.hashes).to.deep.equal([]);
+		expect(calls).to.equal(3);
+	});
+
+	it("rejects every grouped receipt on barrier failure and frees its ingress slots", async () => {
+		const { log, a, b, block, request, waitQueued, release } =
+			await openReceiptReceiver();
+		const failure = new Error("failed block barrier");
+		block.barrier.onFirstCall().rejects(failure);
+		const pending = Promise.allSettled([
+			request("first", [a]),
+			request("second", [b]),
+		]);
+		try {
+			await waitQueued(2);
+		} finally {
+			await release();
+		}
+		for (const result of await pending) {
+			expect(result).to.deep.equal({ status: "rejected", reason: failure });
+		}
+		expect(block.barrier.calledOnce).to.equal(true);
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+		expect(log._persistedReceiptRequestsInFlight.size).to.equal(0);
+		expect((await request("first", [a]))?.hashes).to.deep.equal([a]);
+		expect(block.barrier.callCount).to.equal(2);
+	});
+
+	it("caps a receiver group by submitted present hashes before deduplication", async () => {
+		const { log, a, block, request, waitQueued, release } =
+			await openReceiptReceiver();
+		try {
+			// Blocks alone count towards work but must not earn receipts.
+			const blocks = await log.remoteBlocks.localStore.putMany(
+				Array.from({ length: 512 }, (_, i) => Uint8Array.of(i >> 8, i & 255)),
+			);
+			const hashes = [a, ...blocks];
+			const first = request("first", hashes);
+			const second = request("second", hashes);
+			await waitQueued(2);
+			await release();
+			const replies = await Promise.all([first, second]);
+			expect(replies.map((reply) => reply?.hashes)).to.deep.equal([[a], [a]]);
+			expect(block.barrier.callCount).to.equal(2);
+		} finally {
+			await release();
+		}
+	});
+
 	it("does not force durability barriers for absent receipt candidates", async () => {
 		const { writer, receiver } = await openPair(true);
 		await waitForPersistedCapability(writer, receiver);
@@ -5271,6 +5548,220 @@ describe("append delivery options — persisted receipts", function () {
 		];
 		return { writer, log, entry, second, response, push };
 	};
+
+	const markedTransfer = (hash: string) =>
+		new RawExchangeHeadsMessage({
+			heads: [{ hash, bytes: new Uint8Array(), gidRefrences: [] }],
+			reserved: new Uint8Array([PERSISTED_TRANSFER_FRAME, 0, 0, 0]),
+		});
+
+	it("waits only for matching pipelined frames already active in the exact session", async () => {
+		const receives = new PersistedTransferReceives();
+		const peer = { peerHash: "peer" } as any;
+		const { signal } = new AbortController();
+		const wait = () => receives.wait(peer, 1n, ["a", "b"], signal);
+		const frame = markedTransfer("a");
+		frame.reserved[0] = 0;
+		expect(receives.begin(frame, peer, 1n)).to.equal(undefined);
+		expect(wait()).to.equal(undefined);
+		const first = receives.begin(markedTransfer("a"), peer, 1n)!;
+		const second = receives.begin(markedTransfer("b"), peer, 1n)!;
+		expect(receives.wait({ ...peer }, 1n, ["a"], signal)).to.equal(undefined);
+		expect(receives.wait(peer, 2n, ["a"], signal)).to.equal(undefined);
+		expect(receives.wait(peer, 1n, ["c"], signal)).to.equal(undefined);
+		let settled = false;
+		const pending = wait()!.then(() => {
+			settled = true;
+		});
+		const later = receives.begin(markedTransfer("a"), peer, 1n)!;
+		first();
+		first();
+		await Promise.resolve();
+		expect(settled).to.equal(false);
+		second();
+		await Promise.resolve();
+		expect(settled).to.equal(true);
+		later();
+		await pending;
+		expect(wait()).to.equal(undefined);
+	});
+
+	it("bounds pipelined frame waits and frees slots on abort and expiry", async () => {
+		const clock = sinon.useFakeTimers();
+		const receives = new PersistedTransferReceives();
+		const peer = { peerHash: "peer" } as any;
+		const controller = new AbortController();
+		const frame = markedTransfer("a");
+		const oversized = markedTransfer("a");
+		oversized.heads = Array(257).fill(oversized.heads[0]);
+		expect(receives.begin(oversized, peer, 1n)).to.equal(undefined);
+		for (let i = 0; i < 32; i++)
+			expect(receives.begin(frame, peer, 1n)).to.exist;
+		expect(receives.begin(frame, peer, 1n)).to.equal(undefined);
+		const waits = Array.from({ length: 8 }, () =>
+			receives.wait(peer, 1n, ["a"], controller.signal),
+		);
+		expect(waits.every(Boolean)).to.equal(true);
+		const { signal } = new AbortController();
+		const wait = () => receives.wait(peer, 1n, ["a"], signal);
+		expect(wait()).to.equal(undefined);
+		controller.abort();
+		await Promise.all(waits);
+		let settled = false;
+		const pending = wait()!.then(() => {
+			settled = true;
+		});
+		await clock.tickAsync(249);
+		expect(settled).to.equal(false);
+		await clock.tickAsync(1);
+		expect(settled).to.equal(true);
+		await pending;
+		expect(wait()).to.equal(undefined);
+		receives.begin(frame, peer, 1n)!();
+		expect(clock.countTimers()).to.equal(0);
+	});
+
+	it("never counts a finished transfer as receipt evidence or carries it across a reset", async () => {
+		const { log } = await openScriptedReceiptDelivery();
+		const receives = new PersistedTransferReceives();
+		log._persistedTransferReceives = receives;
+		const current = sinon
+			.stub(log, "isPersistedReceiptRequestSessionCurrent")
+			.returns(true);
+		const blocks = sinon.spy(log.remoteBlocks.localStore, "hasMany");
+		const mutation = sinon.spy(log, "withReplicationRangeMutationQueue");
+		const hash = (await calculateRawCid(randomBytes(32))).cid;
+		const peer = { peerHash: "peer" } as any;
+		const request = () =>
+			log.handleRequestPersistedEntriesV1(
+				new RequestPersistedEntriesV1({
+					expectedReceiverSession: 1n,
+					hashes: [hash],
+				}),
+				{ message: { header: { session: 1n } } },
+				{
+					fromHash: "peer",
+					session: peer,
+					lease: new AbortController(),
+					ownershipLifecycleController: new AbortController(),
+				},
+			);
+		const finish = receives.begin(markedTransfer(hash), peer, 1n)!;
+		const pending = request();
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(1);
+		expect(blocks.notCalled).to.equal(true);
+		finish();
+		expect((await pending).hashes).to.deep.equal([]);
+		expect(blocks.calledOnce).to.equal(true);
+		const reset = receives.begin(markedTransfer(hash), peer, 1n)!;
+		const stale = request();
+		current.returns(false);
+		reset();
+		expect(await stale).to.equal(undefined);
+		expect(blocks.calledOnce).to.equal(true);
+		expect(mutation.notCalled).to.equal(true);
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+	});
+
+	const openPipelinedSender = async (capable = true) => {
+		const fixture = await openScriptedReceiptDelivery(true);
+		const { log, push } = fixture;
+		push.restore(); // Exercise real chunk sends and admission callbacks.
+		log._peerSyncCapabilities.set(
+			"durable-peer",
+			SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
+				SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM |
+				(capable ? SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS : 0),
+		);
+		const events: string[] = [];
+		const flags: number[] = [];
+		const transfers: string[][] = [];
+		log._v2Send.confirmLatestForPeer.callsFake(async () => {
+			events.push("fresh");
+		});
+		sinon.stub(log.rpc, "send").callsFake(async (...args: unknown[]) => {
+			const message = args[0] as ExchangeHeadsMessage<any>;
+			flags.push(message.reserved[0]!);
+			transfers.push(message.heads.map(({ entry }) => entry.hash));
+			events.push("send");
+			await Promise.resolve();
+			events.push("sent");
+		});
+		sinon.stub(log, "waitForPersistedTransferAdmission").callsFake(async () => {
+			events.push("admission");
+			return true;
+		});
+		return { ...fixture, flags, events, transfers };
+	};
+
+	for (const mode of ["negotiated", "older receiver", "explicit timeout"]) {
+		it(`pipelines only a negotiated default-deadline transfer (${mode})`, async () => {
+			const { writer, log, entry, response, flags, events } =
+				await openPipelinedSender(mode !== "older receiver");
+			sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+				events.push("receipt");
+				return response((args[0] as RequestPersistedEntriesV1).hashes);
+			});
+			await writer.log.deliverPersistedEntries([entry], {
+				target: "replicators",
+				delivery: {
+					reliability: "persisted",
+					minAcks: 1,
+					...(mode === "explicit timeout" ? { timeout: 5_000 } : {}),
+				},
+			});
+			const fast = mode === "negotiated";
+			expect(flags).to.deep.equal([fast ? PERSISTED_TRANSFER_FRAME : 0]);
+			expect(events).to.deep.equal([
+				"fresh",
+				"send",
+				"sent",
+				...(fast ? [] : ["admission"]),
+				"receipt",
+			]);
+		});
+	}
+
+	it("rechecks a pipelined partial miss without replay, then repairs only still-missing hashes", async () => {
+		const { writer, log, entry, second, response, flags, events, transfers } =
+			await openPipelinedSender();
+		const probes: string[][] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			events.push("receipt");
+			probes.push([...hashes]);
+			if (probes.length === 1) return response([entry.hash]);
+			if (probes.length === 2) return response([]);
+			return response(hashes);
+		});
+		await writer.log.deliverPersistedEntries([entry, second!], {
+			target: "replicators",
+			delivery: { reliability: "persisted", minAcks: 1 },
+		});
+		expect(probes).to.deep.equal([
+			[entry.hash, second!.hash],
+			[second!.hash],
+			[second!.hash],
+		]);
+		expect(flags).to.deep.equal([
+			PERSISTED_TRANSFER_FRAME,
+			EXCHANGE_HEADS_REPAIR_HINT,
+		]);
+		expect(transfers).to.deep.equal([
+			[entry.hash, second!.hash],
+			[second!.hash],
+		]);
+		expect(events.filter((event) => event !== "fresh")).to.deep.equal([
+			"send",
+			"sent",
+			"receipt",
+			"receipt",
+			"send",
+			"sent",
+			"admission",
+			"receipt",
+		]);
+	});
 
 	const openConcurrentReceipts = async () => {
 		const { writer, log, entry, second, response } =
@@ -6801,6 +7292,49 @@ describe("append delivery options — persisted receipts", function () {
 		});
 		expect(fresh.selfHash).to.equal(writer.node.identity.publicKey.hashcode());
 		expect(fresh.selfHash).to.not.equal(cached.selfHash);
+	});
+
+	it("requires an unfiltered native proof covering only known owners before skipping discovery", async () => {
+		session = await TestSession.disconnected(1);
+		const writer = await session.peers[0].open(new EventStore<string, any>());
+		const log = writer.log as any;
+		const self = writer.node.identity.publicKey.hashcode();
+		const original = log._nativeBackbone;
+		const planner = log._nativeRangePlanner;
+		const owners = log.uniqueReplicators;
+		const known = sinon.stub(log, "knownSelfReplicating").returns(true);
+		const full = new Map([
+			[self, { intersecting: true }],
+			["known", { intersecting: true }],
+		]);
+		const prove = sinon.stub().returns(full);
+		try {
+			log._nativeBackbone = { getRoutingFullReplicaLeaders: prove };
+			log._nativeRangePlanner = undefined;
+			log.uniqueReplicators = new Set([self, "known"]);
+			const controller = log.captureReplicationOwnershipLifecycle();
+			const lookup = () => log.completePersistedReplicaPlan(2, controller);
+			expect(await lookup()).to.equal(full);
+			expect(prove.firstCall.args[1]).to.include({
+				peerFilter: undefined,
+				expandPeerFilter: false,
+			});
+			log.uniqueReplicators.delete("known");
+			expect(await lookup()).to.equal(undefined);
+			log.uniqueReplicators.add("known");
+			known.returns(false);
+			expect(await lookup()).to.equal(undefined);
+			known.returns(undefined);
+			expect(await lookup()).to.equal(undefined);
+			known.returns(true);
+			prove.returns(undefined);
+			expect(await lookup()).to.equal(undefined);
+		} finally {
+			known.restore();
+			log._nativeBackbone = original;
+			log._nativeRangePlanner = planner;
+			log.uniqueReplicators = owners;
+		}
 	});
 
 	it("reuses one routing full-replica map for persisted delivery", async () => {
