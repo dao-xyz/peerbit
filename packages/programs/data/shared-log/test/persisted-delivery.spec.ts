@@ -447,7 +447,7 @@ describe("append delivery options — persisted receipts", function () {
 	});
 
 	const assertReadinessRebind = async (
-		wake: "event" | "recovery tick" | "replicator loss",
+		wake: "event" | "unchanged Full" | "recovery tick" | "replicator loss",
 	) => {
 		const { writer, receiver } = await openPair(true);
 		await waitForPersistedCapability(writer, receiver);
@@ -602,6 +602,9 @@ describe("append delivery options — persisted receipts", function () {
 			if (wake === "event") {
 				log.advanceReplicationInfoRecoveryEpoch(receiverHash);
 				expect(oldConfirmationSignal.aborted).to.equal(true);
+			} else if (wake === "unchanged Full") {
+				log.dispatchPersistedReceiptReadinessChange(receiverHash, true);
+				expect(oldConfirmationSignal.aborted).to.equal(true);
 			} else {
 				// Recovery must inspect the authoritative generation even if its
 				// transition event was coalesced or missed during confirmation.
@@ -647,7 +650,12 @@ describe("append delivery options — persisted receipts", function () {
 			log._peerSyncCapabilitySessions.set(receiverHash, oldTransportSession);
 		}
 	};
-	for (const wake of ["event", "recovery tick", "replicator loss"] as const) {
+	for (const wake of [
+		"event",
+		"unchanged Full",
+		"recovery tick",
+		"replicator loss",
+	] as const) {
 		it(`rebinds a readiness waiter to a same-key replacement generation through ${wake}`, () =>
 			assertReadinessRebind(wake));
 	}
@@ -1010,6 +1018,146 @@ describe("append delivery options — persisted receipts", function () {
 			confirm.restore();
 			latest.restore();
 			hasCurrent.restore();
+		}
+	});
+
+	it("keeps the readiness watchdog and deadline through unchanged Fulls without an Applied reply", async () => {
+		const { writer, receiver } = await openPair(true);
+		await waitForPersistedCapability(writer, receiver);
+		const log = writer.log as any;
+		const key = receiver.node.identity.publicKey;
+		const hash = key.hashcode();
+		log.waitForReplicatorRequestIntervalMs = 50;
+		await log._v2Send.drain();
+		const state = log._v2Send._sendStates.get(hash);
+		const applied = state.appliedRevision;
+		state.appliedRevision = undefined;
+		// Leave the real confirmation waiter pending without any wire progress.
+		const nudge = sinon.stub(log._v2Send, "nudgeConfirmations");
+		const confirm = sinon.spy(log._v2Send, "confirmLatestForPeer");
+		const rearm = sinon
+			.stub(log._v2Receive, "reAdvertiseLocalCapabilityForRemoteFull")
+			.returns(true);
+		const clock = sinon.useFakeTimers({
+			now: Date.now(),
+			shouldClearNativeTimers: true,
+		});
+		try {
+			const wait = log.waitForPersistedReceiptPeerReadiness(key, {
+				timeout: 125,
+			});
+			const rejected = expect(wait).to.be.rejectedWith(TimeoutError);
+			await clock.tickAsync(0);
+			const signal = confirm.firstCall.args[1].signal as AbortSignal;
+			for (let ms = 10; ms <= 120; ms += 10) {
+				await clock.tickAsync(10);
+				log.dispatchPersistedReceiptReadinessChange(hash, true);
+				expect(signal.aborted).to.be.false;
+				expect(rearm.callCount).to.equal(Math.floor(ms / 50));
+			}
+			await clock.tickAsync(5);
+			await rejected;
+			expect(signal.aborted).to.be.true;
+			expect(log._v2Send._confirmations.size).to.equal(0);
+			expect(log._persistedReceiptReadinessWaiters.size).to.equal(0);
+			log.dispatchPersistedReceiptReadinessChange(hash, true);
+			await clock.tickAsync(500);
+			expect(confirm.calledOnce).to.be.true;
+			expect(rearm.callCount).to.equal(2);
+		} finally {
+			clock.restore();
+			rearm.restore();
+			confirm.restore();
+			nudge.restore();
+			state.appliedRevision = applied;
+		}
+	});
+
+	it("keeps simultaneous readiness queries live across repeated unchanged Fulls", async () => {
+		const { writer, receiver } = await openPair(true);
+		await waitForPersistedCapability(writer, receiver);
+		const pairs = [
+			[writer, receiver],
+			[receiver, writer],
+		] as const;
+		// Finish the initial handshake before exercising the steady generation.
+		for (const [from, to] of pairs) {
+			await from.log.waitForPersistedReceiptPeerReadiness(
+				to.node.identity.publicKey,
+				{ timeout: 15_000 },
+			);
+		}
+
+		const directions = pairs.map(([from, to]) => {
+			const log = from.log as any;
+			const remote = to.log as any;
+			const key = to.node.identity.publicKey;
+			const hash = from.node.identity.publicKey.hashcode();
+			const sender = log._v2Send;
+			const state = sender._sendStates.get(key.hashcode());
+			state.appliedRevision = undefined;
+			// A watchdog rearm would replace the stream under test.
+			sinon.stub(log._v2Receive, "reAdvertiseLocalCapabilityForRemoteFull");
+
+			// Delay only the first real Applied reply and discard duplicates.
+			// Return immediately so neither peer's receive lane waits on the test.
+			const send = remote.rpc.send.bind(remote.rpc);
+			let first: ReplicationInfoV2AppliedMessage | undefined;
+			let release: (() => Promise<unknown>) | undefined;
+			sinon.stub(remote.rpc, "send").callsFake(async (...args: any[]) => {
+				if (!(args[0] instanceof ReplicationInfoV2AppliedMessage)) {
+					return send(...args);
+				}
+				if (!first) {
+					first = args[0];
+					release = () => send(...args);
+				}
+				return [];
+			});
+			return {
+				wait: (signal: AbortSignal) =>
+					from.log.waitForPersistedReceiptPeerReadiness(key, {
+						signal,
+						timeout: 15_000,
+					}),
+				hasReply: () => !!first,
+				reassert: async () => {
+					const sequence = state.nextSequence;
+					sender.enqueueState(state, {
+						kind: "snapshot",
+						revision: sender._revision,
+					});
+					await waitForResolved(() => {
+						const received = remote._v2Receive._receiveStates.get(hash);
+						expect(received.lastSequence >= sequence).to.equal(true);
+					});
+					// Commit precedes the readiness wake. Drain the apply lane before
+					// checking whether that wake discarded the opposite query.
+					await remote.withReplicationInfoApplyQueue(hash, async () => {});
+					expect(state.applicationConfirmationRequest?.sequence).to.equal(
+						first!.sequence,
+					);
+				},
+				release: () => release!(),
+			};
+		});
+		const stop = new AbortController();
+		const waits = directions.map((direction) => direction.wait(stop.signal));
+		const done = Promise.allSettled(waits);
+		try {
+			await waitForResolved(() =>
+				expect(directions.every((direction) => direction.hasReply())).to.be.true,
+			);
+			for (let round = 0; round < 2; round++) {
+				await Promise.all(directions.map((direction) => direction.reassert()));
+			}
+			await Promise.all(directions.map((direction) => direction.release()));
+			for (const result of await Promise.all(waits)) {
+				expect(result.status).to.equal("ready");
+			}
+		} finally {
+			stop.abort();
+			await done;
 		}
 	});
 

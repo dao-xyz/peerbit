@@ -2442,6 +2442,8 @@ export type ReplicationStatusEvent = ReplicationStatus;
 /** `peerHash` is the result of `PublicSignKey.hashcode()`. */
 export type PersistedReceiptPeerReadinessEvent = Readonly<{
 	peerHash: string;
+	/** A repeated Full committed without changing this peer's ranges. */
+	unchangedFull?: true;
 }>;
 
 class ReplicationStatusSnapshotChangedError extends Error {
@@ -6111,11 +6113,20 @@ export class SharedLog<
 		);
 	}
 
-	private dispatchPersistedReceiptReadinessChange(peerHash: string): void {
+	private dispatchPersistedReceiptReadinessChange(
+		peerHash: string,
+		unchangedFull = false,
+	): void {
 		this.events.dispatchEvent(
 			new CustomEvent<PersistedReceiptPeerReadinessEvent>(
 				"persisted-receipt:readiness",
-				{ detail: Object.freeze({ peerHash }) },
+				{
+					detail: Object.freeze(
+						unchangedFull
+							? { peerHash, unchangedFull: true as const }
+							: { peerHash },
+					),
+				},
 			),
 		);
 	}
@@ -26084,6 +26095,7 @@ export class SharedLog<
 				let durableCommitted = false;
 				let committedSuccessorFull = false;
 				let repairUnchangedSuccessorFull = false;
+				let unchangedFull = false;
 
 				try {
 					if (
@@ -26133,6 +26145,11 @@ export class SharedLog<
 							msg.segments.length > 0;
 						repairUnchangedSuccessorFull =
 							committedSuccessorFull && result.length === 0;
+						unchangedFull =
+							!isFirstSuccessorFull &&
+							msg instanceof FullReplicationInfoV2Message &&
+							msg.segments.length > 0 &&
+							result.length === 0;
 					} else {
 						if (!exactGate()) {
 							return;
@@ -26240,7 +26257,7 @@ export class SharedLog<
 				// A committed V2 announcement is applied progress: the peer answers,
 				// so recovery re-solicitation may restart from the base interval.
 				this.resetReplicationInfoV2RecoveryEscalation(fromHash);
-				this.dispatchPersistedReceiptReadinessChange(fromHash);
+				this.dispatchPersistedReceiptReadinessChange(fromHash, unchangedFull);
 			});
 		} finally {
 			this._v2Receive.release(admission);
@@ -27180,7 +27197,28 @@ export class SharedLog<
 		const onReadinessChange = (
 			event: CustomEvent<PersistedReceiptPeerReadinessEvent>,
 		) => {
-			if (event.detail.peerHash === peerHash) scheduleCheck(true);
+			if (event.detail.peerHash !== peerHash) return;
+			if (
+				event.detail.unchangedFull &&
+				confirmationController &&
+				confirmationRecoveryTarget
+			) {
+				const current = this.persistedReceiptPeerSession(peerHash);
+				if (
+					current &&
+					current.peerSession === confirmationRecoveryTarget.peerSession &&
+					current.receiveEpoch === confirmationRecoveryTarget.receiveEpoch &&
+					current.capabilitySession ===
+						confirmationRecoveryTarget.capabilitySession
+				) {
+					// The opposite direction made progress, not a change to our
+					// query. Cancelling it would discard the reply and make both
+					// peers send another Full. Keep the watchdog and re-inspect.
+					rerun = true;
+					return;
+				}
+			}
+			scheduleCheck(true);
 		};
 		const onRoleChange = (event: CustomEvent<ReplicationChangeEvent>) => {
 			if (
