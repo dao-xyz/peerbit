@@ -20,6 +20,8 @@ node benchmark/three-peer-append.mjs log 128 1 0 3
 node benchmark/three-peer-append.mjs log 128 3 0 3
 node benchmark/three-peer-append.mjs chain 64 1 50 2
 node benchmark/three-peer-append.mjs chain 128 1 50 2
+node benchmark/three-peer-append.mjs chain 256 1 50 3
+node benchmark/three-peer-append.mjs chain 1024 1 50 3
 ```
 
 Arguments: mode, 1 KiB values per writer per burst, writers, added RTT in ms,
@@ -40,6 +42,16 @@ offline peers (identities, hashes, values, parent links, and heads). The
 traffic window includes 150 ms plus one configured RTT after convergence
 and local completion, including control messages and repair. These are
 loopback measurements, not WAN or crash-durability tests.
+
+Use `2 * count * writers / (max(visibleMs) / 1000)` for useful remote KiB/s.
+`bytes.usefulReplicaBytes` counts two copies of each encoded entry; TCP excess
+includes provider announcements, receipts, and framing, not just duplicates.
+Sum `duplicatePayloadBytes` across receivers for repeated block payloads
+(including overlaps with heads) within a burst. Ignore duplicate estimates
+if `cidTrackingTruncated` is true. Peak RSS and heap are sampled per worker
+every 25 ms and can miss short spikes. `historyPeakInFlightBytes` measures
+serialized history RPCs pending publication, not socket queues or outstanding
+remote credit. A flight has at most three 256 KiB frames per target.
 
 ## sync-peer-state.ts
 
