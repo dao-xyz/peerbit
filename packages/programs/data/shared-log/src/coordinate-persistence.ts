@@ -541,12 +541,12 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			) => {
 				assertOwned();
 				const pending = [...new Set(hashes)].filter(
-					(hash) => plans.has(hash) && !handledHashes.has(hash),
+					(hash) => !handledHashes.has(hash) && (plans.has(hash) || owner),
 				);
 				if (pending.length === 0) return;
 				const lockedHashes = pending.flatMap((hash) => [
 					hash,
-					...plans.get(hash)!.nextHashes,
+					...(plans.get(hash)?.nextHashes ?? []),
 				]);
 				const owned =
 					owner ?? (await index.acquireHashMutationLocks(lockedHashes));
@@ -554,12 +554,29 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 					index.assertHashMutationLocks(owned, lockedHashes);
 					assertOwned();
 					const currentHeads: PreparedCoordinateWrite<R>[] = [];
+					const demoted = new Set<string>();
 					for (const hash of pending) {
 						// getShallow reads pending/physical rows without acquiring another owner.
-						const current = await index.getShallow(hash);
-						if (current?.value.head) {
-							currentHeads.push(plans.get(hash)!);
+						const current = (await index.getShallow(hash))?.value;
+						const plan = plans.get(hash);
+						if (current?.head && plan) {
+							currentHeads.push(plan);
+						} else if (current?.meta.type === EntryType.APPEND) {
+							// Intermediate entries, including recursively fetched parents,
+							// demote the previous tip too. They have no head upsert to
+							// carry its deletion. Use only committed links under the
+							// lower mutation owner, never the incoming wire metadata.
+							for (const parent of current.meta.next) demoted.add(parent);
 						}
+					}
+					if (demoted.size) {
+						index.assertHashMutationLocks(owned, [...demoted]);
+						await this.deleteNonHeadCoordinatesForHashes(
+							demoted,
+							undefined,
+							owned,
+						);
+						assertOwned();
 					}
 					await this.persistPreparedCoordinatesOwned(
 						currentHeads,
@@ -945,6 +962,47 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				batch.rollbackCoordinateEntries,
 			);
 		}
+	}
+
+	// Another receive may have committed some of our entries and already
+	// superseded them. Recheck lower head state under the same locks as both
+	// persistence paths; admission alone isn't authority to restore a row.
+	async persistBorrowedReceiveHeads(
+		items: CoordinatePersistBatchItem<R>[],
+		nativeHashes?: Set<string>,
+	) {
+		const lifecycle = this.deps.captureReplicationOwnershipLifecycle();
+		const index = this.deps.log().entryIndex;
+		return this.withCoordinateMutationOwner(
+			items.flatMap(({ entry }) => [
+				entry.hash,
+				...this.deps.getEntryNext(entry),
+			]),
+			async (owner, assertOwned) => {
+				const heads: CoordinatePersistBatchItem<R>[] = [];
+				for (const item of items) {
+					if (
+						!nativeHashes?.has(item.entry.hash) &&
+						(await index.getShallow(item.entry.hash))?.value.head
+					)
+						heads.push(item);
+				}
+				assertOwned();
+				this.deps.throwIfReplicationOwnershipLifecycleInactive(lifecycle);
+				const native =
+					nativeHashes ??
+					(await this.persistBackboneOnlyReceiveCoordinateBatch(heads, owner));
+				const rest = native
+					? heads.filter(({ entry }) => !native.has(entry.hash))
+					: heads;
+				const written = rest.length
+					? await this.persistCoordinatesBatch(rest, lifecycle, owner, {
+							skipStoredUnchanged: true,
+						})
+					: [];
+				return { native, unchanged: written.filter((w) => !w).length };
+			},
+		);
 	}
 
 	async persistBackboneOnlyReceiveCoordinateBatch(

@@ -1,0 +1,295 @@
+import { deserialize, serialize } from "@dao-xyz/borsh";
+import { SilentDelivery } from "@peerbit/stream-interface";
+import { TestSession } from "@peerbit/test-utils";
+import { waitForResolved } from "@peerbit/time";
+import { expect } from "chai";
+import sinon from "sinon";
+import {
+	EXCHANGE_HEADS_REPAIR_HINT,
+	EntryWithRefs,
+	ExchangeHeadsMessage,
+	RawExchangeHeadsMessage,
+} from "../src/exchange-heads.js";
+import { TransportMessage } from "../src/message.js";
+import { HISTORY_FRAME } from "../src/sync/history-receive.js";
+import { EventStore } from "./utils/stores/index.js";
+
+describe("appendMany history stream", function () {
+	this.timeout(180_000);
+	let session: TestSession;
+
+	afterEach(async () => {
+		sinon.restore();
+		await session?.stop();
+	});
+
+	it("does not restore superseded coordinates when a longer chain overtakes a receive", async () => {
+		session = await TestSession.disconnected(2);
+		const template = new EventStore<string, any>();
+		const [source, target] = await Promise.all(
+			session.peers.map((peer) =>
+				peer.open(template.clone(), {
+					args: {
+						replicate: { factor: 1 },
+						timeUntilRoleMaturity: 0,
+						sync: { rawExchangeHeads: false },
+						nativeBackbone: false,
+					},
+				}),
+			),
+		);
+		const { entries } = await source.addMany(["a", "b", "c"]);
+		const tip = entries[2]!.hash;
+		const deliver = (chain: typeof entries) => {
+			const message = new ExchangeHeadsMessage({
+				heads: chain.map(
+					(entry) => new EntryWithRefs({ entry, gidRefrences: [] }),
+				),
+			});
+			return target.log.onMessage(
+				deserialize(serialize(message), TransportMessage),
+				{
+					from: source.node.identity.publicKey,
+				} as any,
+			);
+		};
+		const expectOnlyTip = async () => {
+			expect(target.log.log.length).to.equal(3);
+			const heads = await target.log.log.getHeads().all();
+			expect(heads.map((entry) => entry.hash)).to.deep.equal([tip]);
+			const rows = await target.log.entryCoordinatesIndex
+				.iterate({}, { shape: { hash: true } })
+				.all();
+			expect(rows.map((row) => row.value.hash)).to.deep.equal([tip]);
+		};
+
+		// The first receive already planned a and b as missing. Let another
+		// receive commit a -> b -> c before that first lower join starts.
+		const join = target.log.log.join.bind(target.log.log);
+		const first = sinon.stub(target.log.log, "join");
+		first.callsFake(async (...args) => {
+			first.restore();
+			await deliver(entries);
+			await expectOnlyTip();
+			return join(...args);
+		});
+		await deliver(entries.slice(0, 2));
+		expect(first.calledOnce).to.equal(true);
+		await expectOnlyTip();
+	});
+
+	it("keeps raw history recoverable when the second frame overtakes the first", async () => {
+		session = await TestSession.connected(3);
+		const template = new EventStore<string, any>();
+		const stores = await Promise.all(
+			session.peers.map((peer) =>
+				peer.open(template.clone(), {
+					args: {
+						replicate: { offset: 0, factor: 1 },
+						replicas: { min: 3 },
+						timeUntilRoleMaturity: 0,
+						sync: { rawExchangeHeads: true },
+						nativeBackbone: { optional: false },
+					},
+				}),
+			),
+		);
+		const writer = stores[0]!;
+		const remotes = session.peers
+			.slice(1)
+			.map((peer) => peer.identity.publicKey.hashcode());
+		await waitForResolved(
+			() => {
+				for (const remote of remotes) {
+					expect((writer.log as any).currentReplicationPeerSession(remote)).to
+						.exist;
+					expect(
+						(writer.log as any).peerSupportsRawExchangeHeads(remote),
+					).to.equal(true);
+				}
+			},
+			{ timeout: 20000 },
+		);
+		const rpc = writer.log.rpc;
+		const send = rpc.send.bind(rpc);
+		let release: (() => Promise<void>) | undefined;
+		let frames = 0;
+		const sent: string[] = [];
+		sinon.stub(rpc, "send").callsFake(async (message, options) => {
+			if (
+				message instanceof RawExchangeHeadsMessage &&
+				options?.isCurrent &&
+				message.reserved[0] & HISTORY_FRAME
+			) {
+				frames++;
+				expect(serialize(message).byteLength).to.be.at.most(256 * 1024);
+				if (frames === 1) {
+					release = async () => {
+						await send(message, options);
+						sent.push("first");
+					};
+					return;
+				}
+				if (frames === 2) {
+					await send(message, options);
+					sent.push("second");
+					await release!();
+					return;
+				}
+			}
+			return send(message, options);
+		});
+		const values = Array.from({ length: 300 }, (_, i) =>
+			String(i).padEnd(1024, "x"),
+		);
+		const { entries } = await writer.addMany(values);
+		expect(sent).to.deep.equal(["second", "first"]);
+		const tip = entries.at(-1)!.hash;
+		await waitForResolved(
+			async () => {
+				for (const { log } of stores) {
+					expect(log.log.length).to.equal(entries.length);
+					expect(
+						(await log.log.getHeads().all()).map((e) => e.hash),
+					).to.deep.equal([tip]);
+					const rows = await log.entryCoordinatesIndex
+						.iterate({}, { shape: { hash: true } })
+						.all();
+					expect(rows.map((r) => r.value.hash)).to.deep.equal([tip]);
+				}
+			},
+			{ timeout: 20000 },
+		);
+		for (const { log } of stores) {
+			for (const [i, entry] of entries.entries()) {
+				const local = await log.log.get(entry.hash, { remote: false });
+				expect((await local!.getPayloadValue()).value).to.equal(values[i]);
+				expect(local!.meta.next).to.deep.equal(i ? [entries[i - 1]!.hash] : []);
+			}
+		}
+	});
+
+	for (const dropMiddle of [false, true]) {
+		it(
+			dropMiddle
+				? "converges through the ordinary head after a middle history chunk is lost"
+				: "offers bounded oldest-first history to both replicas before the ordinary head",
+			async () => {
+				session = await TestSession.connected(3);
+				const template = new EventStore<string, any>();
+				const stores = await Promise.all(
+					session.peers.map((peer) =>
+						peer.open(template.clone(), {
+							args: {
+								replicate: { offset: 0, factor: 1 },
+								replicas: { min: 3 },
+								timeUntilRoleMaturity: 0,
+								sync: { rawExchangeHeads: false },
+								nativeBackbone: false,
+							},
+						}),
+					),
+				);
+				const writer = stores[0]!;
+				const remotes = session.peers
+					.slice(1)
+					.map((peer) => peer.identity.publicKey.hashcode());
+				await waitForResolved(
+					() => {
+						for (const peer of remotes) {
+							expect((writer.log as any).currentReplicationPeerSession(peer)).to
+								.exist;
+						}
+					},
+					{ timeout: 30_000 },
+				);
+
+				// Enough for a second flight. A missing confirmation must stop
+				// the sender after three frames even when publish succeeded.
+				const values = Array.from({ length: 640 }, (_, i) =>
+					`event-${i}`.padEnd(1024, "."),
+				);
+				const offers: ExchangeHeadsMessage<unknown>[] = [];
+				const ordinary: ExchangeHeadsMessage<unknown>[] = [];
+				let offersAtHead = 0;
+				let dropped: ExchangeHeadsMessage<unknown> | undefined;
+				const rpc = writer.log.rpc;
+				const send = rpc.send.bind(rpc);
+				sinon.stub(rpc, "send").callsFake(async (message, options) => {
+					const mode = options && "mode" in options ? options.mode : undefined;
+					// Exclude targeted repair and unicast responses to background sync.
+					if (
+						message instanceof ExchangeHeadsMessage &&
+						mode instanceof SilentDelivery &&
+						!(message.reserved[0] & EXCHANGE_HEADS_REPAIR_HINT) &&
+						remotes.every((peer) => mode.to.includes(peer))
+					) {
+						if (options?.isCurrent) {
+							offers.push(message);
+							if (dropMiddle && offers.length === 2) {
+								dropped = message;
+								return;
+							}
+						} else {
+							offersAtHead = offers.length;
+							ordinary.push(message);
+						}
+					}
+					return send(message, options);
+				});
+
+				const { entries } = await writer.addMany(values);
+				const hashes = entries.map((entry) => entry.hash);
+				const tip = hashes.at(-1)!;
+				expect(
+					ordinary.map((message) =>
+						message.heads.map(({ entry }) => entry.hash),
+					),
+				).to.deep.equal([[tip]]);
+				expect(offers.length).to.be.at.least(dropMiddle ? 2 : 3);
+				expect(offersAtHead).to.equal(offers.length);
+				for (const offer of offers) {
+					expect(offer.heads.length).to.be.within(1, 256);
+					expect(serialize(offer).byteLength).to.be.at.most(256 * 1024);
+				}
+				const attempted = offers.flatMap((message) =>
+					message.heads.map(({ entry }) => entry.hash),
+				);
+				const history = hashes.slice(0, -1);
+				if (dropMiddle) {
+					expect(offers).to.have.length(3);
+					expect(dropped).to.exist;
+					expect(dropped!.heads.at(-1)!.entry.hash).not.to.equal(
+						history.at(-1),
+					);
+					expect(attempted).to.deep.equal(history.slice(0, attempted.length));
+				} else {
+					expect(attempted).to.deep.equal(history);
+				}
+
+				await waitForResolved(
+					async () => {
+						for (const { log } of stores) {
+							expect(log.log.length).to.equal(values.length);
+							const heads = await log.log.getHeads().all();
+							expect(heads.map((entry) => entry.hash)).to.deep.equal([tip]);
+							const rows = await log.entryCoordinatesIndex
+								.iterate({}, { shape: { hash: true } })
+								.all();
+							expect(rows.map((row) => row.value.hash)).to.deep.equal([tip]);
+						}
+					},
+					{ timeout: 30_000 },
+				);
+				for (const { log } of stores) {
+					for (const [i, hash] of hashes.entries()) {
+						const local = await log.log.get(hash, { remote: false });
+						expect(local, hash).to.exist;
+						expect(local!.meta.next).to.deep.equal(i ? [hashes[i - 1]] : []);
+						expect((await local!.getPayloadValue()).value).to.equal(values[i]);
+					}
+				}
+			},
+		);
+	}
+});

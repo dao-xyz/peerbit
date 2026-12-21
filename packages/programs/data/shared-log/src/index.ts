@@ -301,8 +301,14 @@ import {
 } from "./replication.js";
 import { ReplicatorLivenessMonitor } from "./replicator-liveness.js";
 import {
+	type AppendHistory,
+	type HistoryRecipient,
+	HistoryWindowCredit,
+	captureAppendHistory,
+	historyWindow,
+} from "./sync/append-history.js";
+import {
 	type AppendChain,
-	captureAppendChain,
 	prepareAppendPredecessors,
 } from "./sync/append-predecessors.js";
 import { SyncReceiveAbortError } from "./sync/dispatch-lifecycle.js";
@@ -311,6 +317,11 @@ import {
 	EntryInventoryRecovery,
 } from "./sync/entry-inventory-recovery.js";
 import { createSyncronizer } from "./sync/factory.js";
+import {
+	HISTORY_FRAME,
+	HistoryReceives,
+	preparePlainHistory,
+} from "./sync/history-receive.js";
 import type {
 	SharedLogNativeWireSync,
 	SyncEntryCoordinates,
@@ -4136,7 +4147,8 @@ export class SharedLog<
 	private _persistedReceiptRequestsInFlight!: Map<string, number>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
-	private _appendPredecessorsBusy?: boolean;
+	private _appendHistoryCredit?: HistoryWindowCredit;
+	private _historyReceives?: HistoryReceives;
 	// Pending live raw exchange-head gossip, coalesced per recipient set and
 	// flushed at the end of the current event-loop turn (or when a batch cap
 	// is hit). Only used when every recipient advertised raw capability.
@@ -7505,13 +7517,13 @@ export class SharedLog<
 	// Optional acceleration only. A stalled store or publish must not hold up
 	// the ordinary head path or allow more speculative work to accumulate.
 	private async offerAppendPredecessors(
-		chain: AppendChain,
+		history: AppendHistory,
 		recipients: Iterable<string>,
 		replicas: number,
 		lifecycle: AbortController,
 	) {
 		if (
-			this._appendPredecessorsBusy ||
+			this._appendHistoryCredit ||
 			this._logProperties?.domain ||
 			this._isTrustedReplicator ||
 			this.domain.type !== "hash" ||
@@ -7519,105 +7531,181 @@ export class SharedLog<
 		)
 			return;
 		const self = this.node.identity.publicKey.hashcode();
-		const targets: string[] = [];
+		const sessions: HistoryRecipient[] = [];
 		for (const peer of recipients) {
-			if (peer !== self) targets.push(peer);
-			if (targets.length > 8) return;
+			if (peer === self) continue;
+			const session = this.currentReplicationPeerSession(peer);
+			if (session) sessions.push({ peer, ...session });
+			if (sessions.length > 8) return;
 		}
-		if (!targets.length) return;
+		if (!sessions.length) return;
+		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
+		const deadline = performance.now() + 6000;
+		// At most three published frames (768 KiB per replica), one active
+		// store read and one publish. Require credit for the entire flight
+		// before starting the next. The final flight never delays the ordinary
+		// head waiting for remote confirmation.
+		const flightSize = 3;
+		for (
+			let offset = history.start;
+			offset < history.superseded.length;
+			offset += history.window * flightSize
+		) {
+			if (this._appendHistoryCredit || performance.now() >= deadline) return;
+			// Don't close over the append's coordinate vector in a suspended
+			// publish or store call; only this window can outlive the deadline.
+			const windows: AppendChain[] = [];
+			for (
+				let i = offset;
+				windows.length < flightSize && i < history.superseded.length;
+				i += history.window
+			)
+				windows.push(historyWindow(history, i));
+			if (
+				!(await this.offerHistoryWindow(
+					windows,
+					history.headHash,
+					sessions,
+					replicas,
+					lifecycle,
+					revision,
+					deadline,
+				))
+			)
+				return;
+		}
+	}
+
+	private async offerHistoryWindow(
+		windows: AppendChain[],
+		tipHash: string,
+		sessions: HistoryRecipient[],
+		replicas: number,
+		lifecycle: AbortController,
+		revision: number,
+		deadline: number,
+	) {
 		const budget = new AbortController();
 		const signal = AbortSignal.any([
 			lifecycle.signal,
 			this._closeController.signal,
 			budget.signal,
 		]);
-		if (signal.aborted) return;
-		this._appendPredecessorsBusy = true;
-		const timeoutMs = 100;
-		const deadline = performance.now() + timeoutMs;
-		const timer = setTimeout(() => budget.abort(), timeoutMs);
-		const stopped = pDefer<void>();
-		const stop = () => stopped.resolve();
+		if (signal.aborted) return false;
+		const credit = (this._appendHistoryCredit = new HistoryWindowCredit());
+		const stopped = pDefer<boolean>();
+		const stop = () => {
+			credit.cancel();
+			stopped.resolve(false);
+		};
 		signal.addEventListener("abort", stop, { once: true });
-		const send = this.sendAppendPredecessors(
-			chain,
-			targets,
-			replicas,
-			lifecycle,
-			signal,
-			deadline,
-		)
-			.catch(() => budget.abort())
+		const timeout = Math.min(850, deadline - performance.now());
+		const timer = setTimeout(() => budget.abort(), timeout);
+		const send = (async () => {
+			const until = performance.now() + timeout;
+			const admitted = credit.expect(
+				sessions,
+				windows.flatMap((chain) => chain.hashes.slice(0, -1)),
+			);
+			for (const chain of windows) {
+				if (
+					!(await this.sendAppendPredecessors(
+						chain,
+						tipHash,
+						sessions,
+						replicas,
+						lifecycle,
+						signal,
+						revision,
+						until,
+					))
+				)
+					return false;
+			}
+			// Don't hold the ordinary tip or local return for the final ACKs.
+			// Keep the slot charged across appends until credit or deadline.
+			if (windows.at(-1)!.headHash === tipHash) stopped.resolve(true);
+			await admitted;
+			return !signal.aborted;
+		})()
+			.catch(() => {
+				budget.abort();
+				return false;
+			})
 			.finally(() => {
-				this._appendPredecessorsBusy = false;
+				clearTimeout(timer);
+				signal.removeEventListener("abort", stop);
+				this._appendHistoryCredit = undefined;
 			});
-		try {
-			await Promise.race([send, stopped.promise]);
-		} finally {
-			clearTimeout(timer);
-			signal.removeEventListener("abort", stop);
-		}
+		return Promise.race([send, stopped.promise]);
 	}
 
 	private async sendAppendPredecessors(
 		chain: AppendChain,
-		targets: string[],
+		tipHash: string,
+		sessions: HistoryRecipient[],
 		replicas: number,
 		lifecycle: AbortController,
 		signal: AbortSignal,
+		revision: number,
 		deadline: number,
 	) {
 		const lower = this.log.entryIndex;
 		const generation = lower.captureMutationGeneration();
-		if (generation === undefined) return;
-		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
-		// Restrict speculative traffic to confirmed, current V2 sessions. Older
-		// peers still receive the ordinary head.
-		const sessions = targets
-			.map((peer) => ({
-				peer,
-				session: this.currentReplicationPeerSession(peer),
-			}))
-			.filter(({ session }) => !!session);
+		if (generation === undefined) return false;
+		const hashes = [...chain.hashes];
+		if (chain.headHash !== tipHash) hashes.push(tipHash);
 		const current = () =>
 			!signal.aborted &&
 			performance.now() < deadline &&
 			lower === this.log.entryIndex &&
 			lower.isMutationGenerationCurrent(generation) &&
 			this.isReceiveOwnershipSnapshotStable(revision) &&
-			!chain.hashes.some((hash) => this._checkedPrune.hasActiveWork(hash)) &&
-			sessions.every(({ peer, session }) => {
-				const active = this.currentReplicationPeerSession(peer);
-				return (
-					active &&
-					active.peerSession === session!.peerSession &&
-					active.receiveEpoch === session!.receiveEpoch &&
-					active.capabilitySession === session!.capabilitySession
-				);
-			});
+			!hashes.some((hash) => this._checkedPrune.hasActiveWork(hash)) &&
+			sessions.every(
+				({ peer, peerSession, receiveEpoch, capabilitySession }) => {
+					const active = this.currentReplicationPeerSession(peer);
+					return (
+						active &&
+						active.peerSession === peerSession &&
+						active.receiveEpoch === receiveEpoch &&
+						active.capabilitySession === capabilitySession
+					);
+				},
+			);
 		if (
-			!sessions.length ||
 			!current() ||
-			!(await lower.getShallow(chain.headHash))?.value.head ||
+			!(await lower.getShallow(tipHash))?.value.head ||
 			!current()
 		)
-			return;
-		const hashes = [...chain.hashes];
+			return false;
 		const present = await lower.hasMany(hashes);
-		if (!current() || present.size !== hashes.length) return;
+		if (!current() || present.size !== hashes.length) return false;
 		const blocks = await this.remoteBlocks.localStore.getMany(hashes, {
 			remote: false,
 		});
-		const prepared = await prepareAppendPredecessors<T>(chain, blocks, current);
-		if (!prepared || !current()) return;
-		const { head, message } = prepared;
+		const self = this.node.identity.publicKey.hashcode();
+		const raw = !!this.canUseLiveRawGossip(
+			sessions.map((s) => s.peer),
+			self,
+		);
+		const prepared = await prepareAppendPredecessors<T>(
+			chain,
+			blocks,
+			current,
+			raw,
+			tipHash,
+		);
+		if (!prepared || !current()) return false;
+		const { head, message, rawMessage, boundary } = prepared;
 		if (
 			decodeReplicas(head).getValue(this) !== replicas ||
+			decodeReplicas(boundary).getValue(this) !== replicas ||
 			message.heads.some(
 				({ entry }) => decodeReplicas(entry).getValue(this) !== replicas,
 			)
 		)
-			return;
+			return false;
 
 		// Native plans can include full-replica fallback targets; the head can
 		// also pick up other GIDs' leaders. Never expand their access to history.
@@ -7627,17 +7715,17 @@ export class SharedLog<
 			{ freshLeaderPlan: true },
 			lifecycle,
 		);
-		if (!current() || !leaders.has(this.node.identity.publicKey.hashcode()))
-			return;
-		const to = sessions
-			.map(({ peer }) => peer)
-			.filter((peer) => leaders.has(peer));
-		if (!to.length) return;
-		await this.rpc.send(message, {
+		if (!current() || !leaders.has(self)) return false;
+		const targets = sessions.filter(({ peer }) => leaders.has(peer));
+		if (!targets.length || targets.length !== sessions.length) return false;
+		const to = targets.map(({ peer }) => peer);
+		(rawMessage ?? message).reserved[0] |= HISTORY_FRAME;
+		await this.rpc.send(rawMessage ?? message, {
 			mode: new SilentDelivery({ redundancy: 1, to }),
 			signal,
 			isCurrent: current,
 		});
+		return !signal.aborted;
 	}
 
 	private async _appendDeliverToReplicators(
@@ -7650,7 +7738,7 @@ export class SharedLog<
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		nativeDeliveryPlan?: AppendDeliveryPlan,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
-		chain?: AppendChain,
+		chain?: AppendHistory,
 	) {
 		const throwIfInactive = () =>
 			this.throwIfReplicationOwnershipLifecycleInactive(
@@ -17281,7 +17369,7 @@ export class SharedLog<
 			options,
 			ownershipLifecycleController,
 		);
-		let chain: AppendChain | undefined;
+		let chain: AppendHistory | undefined;
 		if (
 			data.length > 1 &&
 			!appendOptions.encryption &&
@@ -17293,7 +17381,7 @@ export class SharedLog<
 		) {
 			const onChange = appendOptions.onChange!;
 			appendOptions.onChange = (change) => {
-				if (!change.removed.length) chain = captureAppendChain(change.added);
+				if (!change.removed.length) chain = captureAppendHistory(change.added);
 				return onChange(change);
 			};
 		}
@@ -17527,7 +17615,7 @@ export class SharedLog<
 		},
 		options: SharedAppendOptions<T> | undefined,
 		properties: {
-			chain?: AppendChain;
+			chain?: AppendHistory;
 			minReplicasValue: number;
 			ownershipLifecycleController: AbortController;
 		},
@@ -17538,11 +17626,29 @@ export class SharedLog<
 			ownershipLifecycleController,
 		);
 		const head = result.entries[result.entries.length - 1]!;
+		const snapshot = properties.chain;
+		const chain =
+			snapshot &&
+			!result.removed.length &&
+			snapshot.headHash === head.hash &&
+			snapshot.gid === head.meta.gid &&
+			snapshot.start === result.entries[0]!.meta.next.length &&
+			snapshot.superseded.length ===
+				snapshot.start + result.entries.length - 1 &&
+			snapshot.superseded.every(
+				(hash, i) =>
+					hash ===
+					(i < snapshot.start
+						? result.entries[0]!.meta.next[i]
+						: result.entries[i - snapshot.start]!.hash),
+			)
+				? snapshot
+				: undefined;
 		await this.processLocalAppend(head, result.removed, options, {
 			minReplicasValue: properties.minReplicasValue,
-			chain: properties.chain,
+			chain,
 			deferHeadCoordinatePersistence: false,
-			extraCoordinateDeleteHashes: [
+			extraCoordinateDeleteHashes: chain?.superseded ?? [
 				...result.entries[0]!.meta.next,
 				...result.entries.slice(0, -1).map((entry) => entry.hash),
 				...result.removed.map((entry) => entry.hash),
@@ -18310,7 +18416,7 @@ export class SharedLog<
 			nativeAppendPlan?: NativeAppendEntryPlan<R>;
 			coordinatesAlreadyPersisted?: boolean;
 			extraCoordinateDeleteHashes?: string[];
-			chain?: AppendChain;
+			chain?: AppendHistory;
 			ownershipLifecycleController?: AbortController;
 		},
 	): Promise<NativeAppendEntryPlan<R> | undefined> {
@@ -23138,6 +23244,7 @@ export class SharedLog<
 			? msg
 			: undefined;
 		let peerReceiveLease: PeerReceiveLease | undefined;
+		let finishHistoryFrame: (() => void) | undefined;
 		try {
 			this.throwIfNativeDurableCommitFailed();
 			if (!context.from) {
@@ -23217,6 +23324,17 @@ export class SharedLog<
 			}
 
 			const syncProfile = this._logProperties?.sync?.profile;
+			const transport = context.message?.header?.session;
+			if (
+				receiveSession &&
+				transport != null &&
+				(msg instanceof ExchangeHeadsMessage ||
+					msg instanceof RawExchangeHeadsMessage) &&
+				msg.reserved[0] & HISTORY_FRAME
+			) {
+				finishHistoryFrame = (this._historyReceives ??=
+					new HistoryReceives()).begin(msg, receiveSession, transport);
+			}
 			let rawMaterializedKnownMissing = false;
 			let rawPreparedReceiveSelectionValue:
 				| NativeBackboneRawReceiveSelectionPlan
@@ -23257,6 +23375,41 @@ export class SharedLog<
 				}
 
 				const { heads } = msg;
+				if (
+					finishHistoryFrame &&
+					!rawMaterializedKnownMissing &&
+					!this._logProperties?.canAppend
+				) {
+					await preparePlainHistory(heads);
+				}
+				if (
+					receiveSession &&
+					transport != null &&
+					heads.length &&
+					this._historyReceives
+				) {
+					const wait = this._historyReceives.waitForParent(
+						receiveSession,
+						transport,
+						() => {
+							const first = heads[0]!;
+							const parents = this.getEntryNext(
+								getPreparedRawExchangeHeadShallowEntry(first) ?? first.entry,
+							);
+							return parents.length === 1 ? parents[0] : undefined;
+						},
+						releasePeerReceiveLease.signal,
+					);
+					if (wait) await wait;
+					if (releasePeerReceiveLease.signal.aborted) {
+						if (rawMaterializedKnownMissing) {
+							this._nativeBackbone?.clearPreparedRawReceiveEntries(
+								heads.map(getExchangeHeadHash),
+							);
+						}
+						return;
+					}
+				}
 				const headHashes =
 					msg.preparedHashes && msg.preparedHashes.length === heads.length
 						? msg.preparedHashes
@@ -24695,45 +24848,16 @@ export class SharedLog<
 								await finishNativePreparedCoordinates({
 									nativePreparedCommitted: true,
 								});
-							} else {
-								nativeBackboneOnlyPersistedHashes =
-									await this._coordinates.persistBackboneOnlyReceiveCoordinateBatch(
-										reusableCoordinatePersistItems,
-									);
-							}
-							if (
-								nativeBackboneOnlyPersistedHashes &&
-								nativeBackboneOnlyPersistedHashes.size > 0
-							) {
-								for (
-									let i = reusableCoordinatePersistItems.length - 1;
-									i >= 0;
-									i--
-								) {
-									if (
-										nativeBackboneOnlyPersistedHashes.has(
-											reusableCoordinatePersistItems[i]!.entry.hash,
-										)
-									) {
-										reusableCoordinatePersistItems.splice(i, 1);
-									}
-								}
 							}
 							let unchangedCoordinateRows = 0;
 							if (reusableCoordinatePersistItems.length > 0) {
-								// These heads were admitted but not committed by this
-								// receive's own join: another receive committed them, or
-								// they were present before. Identical stored rows are left
-								// in place.
-								const written = await this._coordinates.persistCoordinatesBatch(
-									reusableCoordinatePersistItems,
-									undefined,
-									undefined,
-									{ skipStoredUnchanged: true },
-								);
-								for (const wrote of written) {
-									if (!wrote) unchangedCoordinateRows++;
-								}
+								const { native, unchanged } =
+									await this._coordinates.persistBorrowedReceiveHeads(
+										reusableCoordinatePersistItems,
+										nativeBackboneOnlyPersistedHashes,
+									);
+								nativeBackboneOnlyPersistedHashes = native;
+								unchangedCoordinateRows = unchanged;
 							}
 							if (coordinatePersistFallbackEntries.length > 0) {
 								await this.planEntryLeaderBatch(
@@ -24767,6 +24891,7 @@ export class SharedLog<
 							for (const hash of admittedHashes) {
 								confirmedHashes.add(hash);
 							}
+							finishHistoryFrame?.();
 							const checkedPruneStartedAt = syncProfileStart(syncProfile);
 							const ownershipChangedDuringReceive =
 								!this.isReceiveOwnershipSnapshotStable(
@@ -24965,6 +25090,12 @@ export class SharedLog<
 					// background auditing preserves convergence without weakening this gate.
 					return;
 				} else if (msg instanceof ConfirmEntriesMessage) {
+					if (transport != null)
+						this._appendHistoryCredit?.confirm(
+							receiveFromHash,
+							transport,
+							msg.hashes,
+						);
 					this.markEntriesKnownByPeer(msg.hashes, context.from.hashcode());
 					this.clearRepairFrontierHashes(context.from.hashcode(), msg.hashes);
 					return;
@@ -25186,6 +25317,7 @@ export class SharedLog<
 			logger.error(e);
 		} finally {
 			try {
+				finishHistoryFrame?.();
 				if (stashBackedRawMessage && stashBackedRawMessage.release()) {
 					const syncProfile = this._logProperties?.sync?.profile;
 					if (syncProfile) {
