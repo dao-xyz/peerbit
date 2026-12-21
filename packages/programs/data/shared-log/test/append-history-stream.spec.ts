@@ -172,6 +172,92 @@ describe("appendMany history stream", function () {
 		);
 	}
 
+	for (const loseConfirmation of [false, true]) {
+		it(
+			loseConfirmation
+				? "falls back after the prior append's confirmation expires"
+				: "streams the next append when the prior confirmation arrives during handoff",
+			async () => {
+				session = await TestSession.connected(2);
+				const template = new EventStore<string, any>();
+				const [writer, reader] = await Promise.all(
+					session.peers.map((peer) =>
+						peer.open(template.clone(), {
+							args: {
+								replicate: { offset: 0, factor: 1 },
+								replicas: { min: 2 },
+								timeUntilRoleMaturity: 0,
+								sync: { rawExchangeHeads: false },
+								nativeBackbone: false,
+							},
+						}),
+					),
+				);
+				const host = writer.log as any;
+				const remote = reader.node.identity.publicKey.hashcode();
+				await waitForResolved(
+					() => expect(host.currentReplicationPeerSession(remote)).to.exist,
+				);
+
+				// Don't block a receive lease or the publish itself. Hold the
+				// credit notification until the next append has claimed its slot.
+				let claimed = false;
+				const held: (() => void)[] = [];
+				const offers: string[][] = [];
+				const send = writer.log.rpc.send.bind(writer.log.rpc);
+				sinon.stub(writer.log.rpc, "send").callsFake(async (m, opts) => {
+					if (
+						m instanceof ExchangeHeadsMessage &&
+						m.reserved[0] & HISTORY_FRAME
+					) {
+						offers.push(m.heads.map(({ entry }) => entry.hash));
+						if (offers.length === 1) {
+							const credit: HistoryWindowCredit = host._appendHistoryCredit;
+							const confirm = credit.confirm.bind(credit);
+							sinon.stub(credit, "confirm").callsFake((...args) => {
+								if (loseConfirmation) return;
+								if (claimed) return confirm(...args);
+								held.push(() => confirm(...args));
+							});
+							const take = credit.takeSuccessor.bind(credit);
+							sinon.stub(credit, "takeSuccessor").callsFake((...args) => {
+								const slot = take(...args);
+								claimed = !!slot;
+								for (const deliver of held) deliver();
+								return slot;
+							});
+						}
+					}
+					return send(m, opts);
+				});
+				const first = await writer.addMany(["a", "b", "c"]);
+				const second = await writer.addMany(["d", "e", "f"]);
+				expect(claimed).to.equal(true);
+				const hashes = [...first.entries, ...second.entries].map((e) => e.hash);
+				expect(offers).to.deep.equal(
+					loseConfirmation
+						? [hashes.slice(0, 2)]
+						: [hashes.slice(0, 2), hashes.slice(3, 5)],
+				);
+				await waitForResolved(
+					async () => {
+						expect(host._appendHistoryCredit).to.be.undefined;
+						expect(reader.log.log.length).to.equal(hashes.length);
+						const heads = await reader.log.log.getHeads().all();
+						expect(heads.map((e) => e.hash)).to.deep.equal([hashes.at(-1)]);
+						const rows = await reader.log.entryCoordinatesIndex
+							.iterate({}, { shape: { hash: true } })
+							.all();
+						expect(rows.map((row) => row.value.hash)).to.deep.equal([
+							hashes.at(-1),
+						]);
+					},
+					{ timeout: 20_000 },
+				);
+			},
+		);
+	}
+
 	it("keeps a streaming tip on the repair frontier without delaying unrelated heads", async () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0]!.open(new EventStore<string, any>(), {

@@ -85,6 +85,7 @@ export class HistoryWindowCredit {
 		{ recipient: HistoryRecipient; hashes: Set<string> }
 	>();
 	private readonly ready = pDefer<void>();
+	private successor?: Promise<boolean>;
 
 	constructor(
 		readonly tipHash: string,
@@ -110,6 +111,31 @@ export class HistoryWindowCredit {
 			active.peerSession === target.peerSession &&
 			active.receiveEpoch === target.receiveEpoch
 		);
+	}
+
+	// Only the fully published final flight can hand off its slot. Its existing
+	// deadline bounds this wait, including when a peer never confirms.
+	allowSuccessor(settled: Promise<boolean>) {
+		this.successor = settled;
+	}
+
+	takeSuccessor(
+		history: AppendHistory,
+		revision: number,
+		sessions: HistoryRecipient[],
+	) {
+		if (
+			!this.successor ||
+			revision !== this.revision ||
+			history.start !== 1 ||
+			history.superseded[0] !== this.tipHash ||
+			sessions.length !== this.pending.size ||
+			!sessions.every((target) => this.covers(target.peer, target))
+		)
+			return;
+		const settled = this.successor;
+		this.successor = undefined;
+		return settled;
 	}
 
 	confirm(peer: string, session: bigint, hashes: readonly string[]) {

@@ -7568,7 +7568,6 @@ export class SharedLog<
 		lifecycle: AbortController,
 	) {
 		if (
-			this._appendHistoryCredit ||
 			this._logProperties?.domain ||
 			this._isTrustedReplicator ||
 			this.domain.type !== "hash" ||
@@ -7586,6 +7585,11 @@ export class SharedLog<
 		if (!sessions.length) return;
 		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
 		const deadline = performance.now() + 6000;
+		const previous = this._appendHistoryCredit;
+		if (previous) {
+			const slot = previous.takeSuccessor(history, revision, sessions);
+			if (!slot || !(await slot)) return;
+		}
 		// At most three published frames (768 KiB per replica), one active
 		// store read and one publish. Require credit for the entire flight
 		// before starting the next. The final flight never delays the ordinary
@@ -7683,9 +7687,15 @@ export class SharedLog<
 			.finally(() => {
 				clearTimeout(timer);
 				signal.removeEventListener("abort", stop);
-				this._appendHistoryCredit = undefined;
+				if (this._appendHistoryCredit === credit)
+					this._appendHistoryCredit = undefined;
 			});
-		return Promise.race([send, stopped.promise]);
+		const sent = await Promise.race([send, stopped.promise]);
+		// Only the final window returns early, after all publishes but before
+		// confirmation. One direct successor may await the original cleanup.
+		if (sent && this._appendHistoryCredit === credit)
+			credit.allowSuccessor(send);
+		return sent;
 	}
 
 	private async sendAppendPredecessors(

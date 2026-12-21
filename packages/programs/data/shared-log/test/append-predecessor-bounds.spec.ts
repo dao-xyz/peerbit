@@ -156,6 +156,36 @@ describe("append predecessor bounds", function () {
 		expect(credit.covers("alice", alice)).to.be.false;
 	});
 
+	it("reserves a published window for at most one matching direct successor", async () => {
+		const history = captureAppendHistory(await append())!;
+		const credit = new HistoryWindowCredit("tip", 7);
+		const target = {
+			peer: "alice",
+			peerSession: {} as PeerSession,
+			capabilitySession: 1n,
+			receiveEpoch: null,
+		};
+		const next = {
+			...history,
+			start: 1,
+			superseded: ["tip", ...history.superseded],
+		};
+		void credit.expect([target], ["a"]);
+		expect(credit.takeSuccessor(next, 7, [target])).to.be.undefined;
+		const settled = Promise.resolve(true);
+		credit.allowSuccessor(settled);
+		expect(credit.takeSuccessor(history, 7, [target])).to.be.undefined;
+		expect(credit.takeSuccessor({ ...next, start: 2 }, 7, [target])).to.be
+			.undefined;
+		expect(credit.takeSuccessor(next, 8, [target])).to.be.undefined;
+		expect(credit.takeSuccessor(next, 7, [])).to.be.undefined;
+		expect(credit.takeSuccessor(next, 7, [{ ...target, receiveEpoch: {} }])).to
+			.be.undefined;
+		expect(credit.takeSuccessor(next, 7, [target])).to.equal(settled);
+		expect(credit.takeSuccessor(next, 7, [target])).to.be.undefined;
+		credit.cancel();
+	});
+
 	it("waits only for matching in-flight parents and releases waiters on abort or completion", async () => {
 		const chain = captureAppendChain(await append());
 		const blocks = await store.getMany([...chain.hashes]);
