@@ -1,4 +1,5 @@
 import { Entry, calculateRawCidV1Batch } from "@peerbit/log";
+import { equals as bytesEqual } from "uint8arrays";
 import {
 	ExchangeHeadsMessage,
 	RawExchangeHeadsMessage,
@@ -23,6 +24,7 @@ const WAIT_MS = 850;
 // checks are still performed by that path.
 export async function preparePlainHistory<T>(
 	heads: ExchangeHeadsMessage<T>["heads"],
+	canGroup?: (blocks: readonly Uint8Array[]) => Promise<boolean>,
 ) {
 	if (heads.length < 2 || heads.length > MAX_APPEND_PREDECESSORS) return;
 	const blocks: Uint8Array[] = [];
@@ -46,6 +48,24 @@ export async function preparePlainHistory<T>(
 		if (cids[i] !== hash || heads[i]!.entry.hash !== hash)
 			throw new Error("History entry hash did not match bytes");
 	}
+	// Eligibility is not admission. Leave scalar candidates completely
+	// unprepared, and never expose the actual commit buffers to a hook.
+	if (canGroup) {
+		if (!(await canGroup(blocks.map((block) => block.slice())))) return;
+		for (const [i, { entry }] of heads.entries()) {
+			const hash = entry.hash;
+			try {
+				entry.hash = undefined!;
+				if (
+					hash !== hashes[i] ||
+					!bytesEqual(entry.getStorageBytes(), blocks[i]!)
+				)
+					throw new Error("Independent root changed during preparation");
+			} finally {
+				entry.hash = hash;
+			}
+		}
+	}
 	for (const [i, { entry }] of heads.entries()) {
 		const hash = hashes[i]!;
 		try {
@@ -55,6 +75,7 @@ export async function preparePlainHistory<T>(
 			entry.hash = hash;
 		}
 	}
+	return true;
 }
 
 type Frame = {

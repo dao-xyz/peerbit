@@ -47,6 +47,7 @@ describe("batched exchange of repeated file writes", () => {
 		target: FsStore,
 		hashes: string[],
 		raw: boolean,
+		retry = false,
 	) => {
 		const sender = source.docs.log;
 		const from = source.node.identity.publicKey;
@@ -67,6 +68,7 @@ describe("batched exchange of repeated file writes", () => {
 					),
 				);
 				await target.docs.log.onMessage(decoded, { from } as any);
+				if (retry) await target.docs.log.onMessage(decoded, { from } as any);
 			});
 			await sender["pushEntryHashChunk"](
 				target.node.identity.publicKey.hashcode(),
@@ -80,89 +82,224 @@ describe("batched exchange of repeated file writes", () => {
 		}
 	};
 
+	const withPair = async (
+		receiver: "JS" | "native",
+		raw: boolean,
+		options: NonNullable<Parameters<FsStore["open"]>[0]>,
+		run: (
+			source: FsStore,
+			target: FsStore,
+			reopen: () => Promise<FsStore>,
+		) => Promise<void>,
+	) => {
+		const sync = { rawExchangeHeads: raw };
+		const replica = {
+			args: {
+				...args,
+				sync,
+				nativeBackbone:
+					receiver === "native" ? { optional: false } : (false as const),
+				...options,
+			},
+		};
+		const directory = await mkdtemp(join(tmpdir(), "peerbit-fs-overwrite-"));
+		const createReader = () =>
+			Peerbit.create({
+				directory,
+				...(receiver === "native" ? createRustPeerbitOptions() : {}),
+			});
+		let writer: Peerbit | undefined;
+		let reader: Peerbit | undefined;
+		try {
+			writer = await Peerbit.create();
+			reader = await createReader();
+			const source = await writer.open(new FsStore(), {
+				args: { ...args, sync },
+			});
+			const target = await reader.open(source.clone(), replica);
+			expect(!!target.docs.log["_nativeBackbone"]).equal(receiver === "native");
+			const clone = source.clone();
+			await run(source, target, async () => {
+				await writer!.stop();
+				writer = undefined;
+				await reader!.stop();
+				reader = await createReader();
+				return reader.open(clone, replica);
+			});
+		} finally {
+			await Promise.allSettled([writer?.stop(), reader?.stop()]);
+			await rm(directory, { recursive: true, force: true });
+		}
+	};
+
 	for (const receiver of ["JS", "native"] as const) {
 		for (const order of ["raw oldest first", "raw newest first", "plain"]) {
 			it(`keeps the file tip and projection offline (${receiver}, ${order})`, async () => {
 				const raw = order !== "plain";
-				const sync = { rawExchangeHeads: raw };
-				const replica = {
-					args: {
-						...args,
-						sync,
-						nativeBackbone:
-							receiver === "native" ? { optional: false } : (false as const),
-						strictHistory: order === "raw newest first",
-					},
-				};
-				const directory = await mkdtemp(
-					join(tmpdir(), "peerbit-fs-overwrite-"),
-				);
-				const createReader = () =>
-					Peerbit.create({
-						directory,
-						...(receiver === "native" ? createRustPeerbitOptions() : {}),
-					});
-				let writer: Peerbit | undefined;
-				let reader: Peerbit | undefined;
-				try {
-					writer = await Peerbit.create();
-					reader = await createReader();
-					const source = await writer.open(new FsStore(), {
-						args: { ...args, sync },
-					});
-					const target = await reader.open(source.clone(), replica);
-					expect(!!target.docs.log["_nativeBackbone"]).equal(
-						receiver === "native",
-					);
-					const clone = source.clone();
-					const changes: string[] = [];
-					target.docs.events.addEventListener("change", ({ detail }) => {
-						for (const added of detail.added)
-							changes.push(added.__context.head);
-					});
-					const { entries } = await source.docs.putMany(
-						["v1", "v2", "v3"].map(
-							(version) =>
-								new FsDocument({ id, kind: "name", chunkRefs: [version] }),
-						),
-						{ target: "none", replicate: false },
-					);
-					const tip = entries[2]!.hash;
-					expect(entries[1]!.meta.next).deep.equal([entries[0]!.hash]);
-					expect(entries[2]!.meta.next).deep.equal([entries[1]!.hash]);
+				const strictHistory = order === "raw newest first";
+				await withPair(
+					receiver,
+					raw,
+					{ strictHistory },
+					async (source, target, reopen) => {
+						const changes: string[] = [];
+						target.docs.events.addEventListener("change", ({ detail }) => {
+							for (const added of detail.added)
+								changes.push(added.__context.head);
+						});
+						const { entries } = await source.docs.putMany(
+							["v1", "v2", "v3"].map(
+								(version) =>
+									new FsDocument({ id, kind: "name", chunkRefs: [version] }),
+							),
+							{ target: "none", replicate: false },
+						);
+						const tip = entries[2]!.hash;
+						expect(entries[1]!.meta.next).deep.equal([entries[0]!.hash]);
+						expect(entries[2]!.meta.next).deep.equal([entries[1]!.hash]);
 
-					const hashes = entries.map(({ hash }) => hash);
-					await transfer(
-						source,
-						target,
-						order === "raw newest first" ? [...hashes].reverse() : hashes,
-						raw,
-					);
-					const received = await snapshot(target);
-					await writer.stop();
-					writer = undefined;
-					await reader.stop();
-					reader = await createReader();
-					const reopened = await snapshot(await reader.open(clone, replica));
-					const expected = {
-						entries: 3,
-						heads: [tip],
-						indexedHead: tip,
-						created: entries[0]!.meta.clock.timestamp.wallTime,
-						modified: entries[2]!.meta.clock.timestamp.wallTime,
-						projection: ["v3"],
-						resolved: ["v3"],
-					};
-					expect({ received, reopened }).deep.equal({
-						received: expected,
-						reopened: expected,
-					});
-					expect(changes).deep.equal(hashes);
-				} finally {
-					await Promise.allSettled([writer?.stop(), reader?.stop()]);
-					await rm(directory, { recursive: true, force: true });
-				}
+						const hashes = entries.map(({ hash }) => hash);
+						await transfer(
+							source,
+							target,
+							order === "raw newest first" ? [...hashes].reverse() : hashes,
+							raw,
+						);
+						const received = await snapshot(target);
+						const reopened = await snapshot(await reopen());
+						const expected = {
+							entries: 3,
+							heads: [tip],
+							indexedHead: tip,
+							created: entries[0]!.meta.clock.timestamp.wallTime,
+							modified: entries[2]!.meta.clock.timestamp.wallTime,
+							projection: ["v3"],
+							resolved: ["v3"],
+						};
+						expect({ received, reopened }).deep.equal({
+							received: expected,
+							reopened: expected,
+						});
+						expect(changes).deep.equal(hashes);
+					},
+				);
 			});
 		}
+	}
+
+	for (const scenario of [
+		"fresh",
+		"deny",
+		"throw",
+		"retry",
+		"opt-out",
+		"duplicate",
+	]) {
+		it(`handles independent plain PUTs on a native receiver (${scenario})`, async () => {
+			const scalar = scenario === "opt-out" || scenario === "duplicate";
+			const calls: string[] = [];
+			const prefixes: number[] = [];
+			const projections: string[] = [];
+			const changes: string[][] = [];
+			let observing: FsStore;
+			await withPair(
+				"native",
+				false,
+				{
+					batchIndependentPuts: scenario !== "opt-out",
+					canPerform: async ({ type, entry, value }) => {
+						if (type !== "put") return false;
+						calls.push(entry.hash);
+						prefixes.push(await observing.docs.index.getSize());
+						if (value.bytes[0] === 2) {
+							if (
+								scenario === "throw" ||
+								(scenario === "retry" && calls.length === 2)
+							)
+								throw new Error("middle PUT failed");
+							if (scenario === "deny" || scenario === "retry") return false;
+						}
+						return true;
+					},
+					index: {
+						type: FsProjection,
+						transform: async (document) => {
+							projections.push(document.id);
+							return projectFsDocument(document);
+						},
+					},
+				},
+				async (source, target, reopen) => {
+					observing = target;
+					target.docs.events.addEventListener("change", ({ detail }) => {
+						changes.push(detail.added.map((doc) => doc.__context.head));
+					});
+					const chunks = [1, 2, 3].map(
+						(n) =>
+							new FsDocument({
+								id: "chunk:" + (scenario === "duplicate" && n === 3 ? 1 : n),
+								kind: "chunk",
+								bytes: new Uint8Array([n]),
+							}),
+					);
+					// Force three distinct signed roots even when document IDs repeat.
+					const { entries } = await source.docs.putMany(chunks, {
+						meta: { next: [] },
+						target: "none",
+						replicate: false,
+					});
+					expect(entries.map((entry) => entry.meta.next)).deep.equal([
+						[],
+						[],
+						[],
+					]);
+					const hashes = entries.map(({ hash }) => hash);
+					await transfer(source, target, hashes, false, scenario === "retry");
+					const admitted =
+						scenario === "throw"
+							? [0]
+							: scenario === "deny" || scenario === "retry"
+								? [0, 2]
+								: [0, 1, 2];
+					const accepted = admitted.map((i) => hashes[i]!);
+					expect(calls).deep.equal(
+						scenario === "throw"
+							? hashes.slice(0, 2)
+							: scenario === "retry"
+								? [...hashes.slice(0, 2), ...hashes.slice(1)]
+								: hashes,
+					);
+					expect(projections).deep.equal(admitted.map((i) => chunks[i]!.id));
+					expect(changes.flat()).deep.equal(accepted);
+					if (scalar || scenario === "fresh") {
+						expect(prefixes).deep.equal(scalar ? [0, 1, 2] : [0, 0, 0]);
+						expect(changes).deep.equal(
+							scalar ? hashes.map((hash) => [hash]) : [hashes],
+						);
+					}
+					const verify = async ({ docs }: FsStore) => {
+						expect(docs.log.log.length).equal(accepted.length);
+						expect(
+							(await docs.log.log.getHeads().all()).map(({ hash }) => hash),
+						).to.have.members(accepted);
+						const indexes = scenario === "duplicate" ? [1, 2] : admitted;
+						expect(await docs.index.getSize()).equal(indexes.length);
+						for (const i of indexes) {
+							const chunk = chunks[i]!;
+							const row = await docs.index.get(chunk.id, {
+								...local,
+								resolve: false,
+							});
+							expect(row?.__context.head).equal(hashes[i]);
+							expect((await docs.get(chunk.id, local))?.bytes).deep.equal(
+								chunk.bytes,
+							);
+						}
+					};
+					await verify(target);
+					await verify(await reopen());
+				},
+			);
+		});
 	}
 });

@@ -358,6 +358,43 @@ describe("join caller cancellation", () => {
 		expect(await target.has(root.hash)).to.equal(true);
 	});
 
+	for (const changed of [false, true]) {
+		it(`keeps decisions local to exact roots on late fallback (changed=${changed})`, async () => {
+			const entries = await prepareBatch();
+			const first = entries[0]!;
+			const expected = entries.map((entry) => entry.hash);
+			// A stale plan discovered under the hash lease forces scalar
+			// fallback after both callbacks. A retry is a new admission.
+			const lock = sinon
+				.stub(target as any, "lockJoinBatch")
+				.resolves(undefined);
+			const calls: string[] = [];
+			sinon.stub(target as any, "_canAppend").callsFake(async (...args) => {
+				const entry = args[0] as Entry<Uint8Array>;
+				calls.push(entry.hash);
+				if (changed && calls.length === 2) first.hash = root.hash;
+				return true;
+			});
+			const options = {
+				signal: new AbortController().signal,
+				__peerbitBatchIndependent: "roots" as const,
+			};
+			const { error } = await outcome(target.join(entries, options));
+			expect(lock.calledOnce).to.equal(true);
+			expect(calls).deep.equal(expected);
+			if (changed) {
+				expect(String(error)).to.contain("changed during admission");
+				expect(target.length).equal(0);
+				first.hash = expected[0]!;
+				await target.join(entries, options);
+				expect(calls).deep.equal([...expected, ...expected]);
+			} else {
+				expect(error).to.equal(undefined);
+			}
+			expect(target.length).equal(2);
+		});
+	}
+
 	it("leaves prepared bytes intact if cancelled while waiting for ownership", async () => {
 		const entries = await prepareBatch();
 		const index = target.entryIndex;

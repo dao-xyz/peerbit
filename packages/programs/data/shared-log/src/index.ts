@@ -1864,7 +1864,11 @@ export type Args<
 	R extends "u32" | "u64" = D extends ReplicationDomain<any, T, infer I>
 		? I
 		: "u32",
-> = LogProperties<T> & LogEvents<T> & SharedLogOptions<T, D, R>;
+> = LogProperties<T> & LogEvents<T> & SharedLogOptions<T, D, R> & {
+	/** Receiver-only independence check for bounded, unlinked native PUTs.
+	 * Never replaces canAppend; it only permits grouping changes. */
+	canGroupIndependentRoots?: (blocks: readonly Uint8Array[]) => Promise<boolean>;
+};
 
 /**
  * `persisted` waits, after the local commit, for `minAcks` distinct remote
@@ -2196,7 +2200,7 @@ type TrustedLowerLogAppendHashesSink = (
 
 type TrustedLowerLogJoinOptions<T> = Parameters<Log<T>["join"]>[1] & {
 	__peerbitParentSource?: (child: Entry<T>) => string | undefined;
-	__peerbitBatchIndependent?: boolean;
+	__peerbitBatchIndependent?: boolean | "roots";
 	__peerbitEntriesAlreadyMissing?: boolean;
 	__peerbitCanAppendAlreadyValidated?: boolean;
 	__peerbitOnAppendHashes?: TrustedLowerLogAppendHashesSink;
@@ -2705,9 +2709,7 @@ export class SharedLog<
 		publicKey: PublicSignKey,
 	) => Promise<boolean> | boolean;
 
-	private _logProperties?: LogProperties<T> &
-		LogEvents<T> &
-		SharedLogOptions<T, D, R>;
+	private _logProperties?: Args<T, D, R>;
 	private _appendProfiles?: WeakMap<object, SyncProfileFn>;
 	// A successful native signature batch is only an authorization input for the
 	// receive operation that requested it. Facts retain the exact verified bytes
@@ -21843,11 +21845,12 @@ export class SharedLog<
 	private async preverifyReceiveSignaturesBatch(
 		entries: Entry<T>[],
 		profile?: SyncProfileFn,
+		minEntries = NATIVE_ED25519_VERIFY_BATCH_MIN_ENTRIES,
 	): Promise<ReceiveSignatureVerificationFact<T>[] | undefined> {
 		const candidates = entries.filter(
 			(entry) => !entry.createdLocally && !hasPreverifiedSignature(entry),
 		);
-		if (candidates.length < NATIVE_ED25519_VERIFY_BATCH_MIN_ENTRIES) {
+		if (candidates.length < minEntries) {
 			return undefined;
 		}
 
@@ -24571,10 +24574,19 @@ export class SharedLog<
 						// entry views.
 						const programCanAppend = !!this._logProperties?.canAppend;
 						const programOnChange = !!this._logProperties?.onChange;
+						const groupRoots =
+							!rawMaterializedKnownMissing &&
+							this._nativeBackbone &&
+							!this._logProperties?.trim &&
+							this._logProperties?.canGroupIndependentRoots &&
+							this._coordinates.canUseBackboneOnlyCoordinatePersistence()
+								? this._logProperties.canGroupIndependentRoots
+								: undefined;
 						const receiveSignatureVerificationFacts = programCanAppend
 							? await this.preverifyReceiveSignaturesBatch(
 									materializeAllToMergeEntries(),
 									syncProfile,
+									groupRoots ? 2 : undefined,
 								)
 							: undefined;
 						const nativeBackboneCommitValidation = programCanAppend
@@ -24871,7 +24883,20 @@ export class SharedLog<
 										},
 									));
 								if (!joinedPreparedFacts) {
-									await trustedLowerLog.join(materializeAllToMergeEntries(), {
+									// Plain frames otherwise pay one durable journal sync per
+									// entry. Group only receiver-approved, signed, unlinked roots.
+									const independentRootAdmission =
+										!!groupRoots &&
+										receiveSignatureVerificationFacts?.length ===
+											allToMerge.length &&
+										receiveSignatureVerificationFacts.every(
+											({ entry }) =>
+												this.receiveSignatureVerificationResult(entry) === true &&
+												entry.meta.type === EntryType.APPEND &&
+												!entry.meta.next.length,
+										) &&
+										(await preparePlainHistory(allToMerge, groupRoots));
+									const joinOptions: TrustedLowerLogJoinOptions<T> = {
 										signal: releasePeerReceiveLease.signal,
 										__peerbitParentSource:
 											heads.length === 1 &&
@@ -24896,14 +24921,26 @@ export class SharedLog<
 												committed.hashes,
 												committed.hashMutationLockOwner,
 											),
-										__peerbitBatchIndependent: true,
+										__peerbitBatchIndependent: independentRootAdmission
+											? "roots"
+											: !groupRoots,
 										__peerbitEntriesAlreadyMissing: true,
 										__peerbitCanAppendAlreadyValidated:
 											fallbackCanAppendAlreadyValidated,
 										__peerbitDeferIndexWrite: true,
 										__peerbitOnAppendHashes: joinOnAppendHashes,
 										__peerbitProfile: syncProfile,
-									});
+									};
+									const entries = materializeAllToMergeEntries();
+									try {
+										await trustedLowerLog.join(entries, joinOptions);
+									} finally {
+										// A denied or interrupted join may leave blocks unused.
+										// They belong to this receive, never a later retry.
+										if (independentRootAdmission) {
+											for (const entry of entries) Entry.takePreparedBlock(entry);
+										}
+									}
 								}
 							};
 							await this.withReceiveSignatureVerificationFacts(
