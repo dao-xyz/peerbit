@@ -41,6 +41,7 @@ import {
 	ReplicationInfoV2AppliedMessage,
 	RequestReplicationInfoV2AppliedMessage,
 } from "../src/replication.js";
+import { PersistedReceiptBatcher } from "../src/sync/persisted-receipt-batcher.js";
 import {
 	ConfirmEntriesMessage,
 	RequestPersistedEntriesV1,
@@ -2653,6 +2654,20 @@ describe("append delivery options — persisted receipts", function () {
 				log.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
 			).to.equal(0);
 		}
+		for (const [offset, delay] of [
+			[-1, 125],
+			[50, 75],
+			[125, 0],
+		] as const) {
+			expect(
+				firstLog.persistedReceiptRequestDelay("durable-peer", 1n, now + offset),
+			).to.equal(delay);
+		}
+		expect(
+			firstLog.persistedReceiptRequestDelay("durable-peer", 2n, now),
+		).to.equal(0);
+		expect(firstLog.persistedReceiptRequestDelay("other", 1n, now)).to.equal(0);
+		// Looking ahead must not refill the other program's budget.
 		expect(
 			secondLog.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
 		).to.equal(125);
@@ -5238,13 +5253,15 @@ describe("append delivery options — persisted receipts", function () {
 		sinon.stub(log._v2Send, "hasCurrentStateForPeer").returns(true);
 		sinon.stub(log._v2Send, "isLatestConfirmedForPeer").returns(true);
 		allowPersistedReceiptFreshness(log);
-		sinon.stub(log, "pushEntryHashes").callsFake(async (...args: unknown[]) => {
-			const hashes = args[1] as string[];
-			const options = args[2] as {
-				onChunkAttempted?: (hashes: string[]) => void;
-			};
-			options.onChunkAttempted?.(hashes);
-		});
+		const push = sinon
+			.stub(log, "pushEntryHashes")
+			.callsFake(async (...args: unknown[]) => {
+				const hashes = args[1] as string[];
+				const options = args[2] as {
+					onChunkAttempted?: (hashes: string[]) => void;
+				};
+				options.onChunkAttempted?.(hashes);
+			});
 		const response = (hashes: string[], from = peer) => [
 			{
 				response: new ConfirmEntriesMessage({ hashes }),
@@ -5252,7 +5269,7 @@ describe("append delivery options — persisted receipts", function () {
 				message: { header: { session: receiptSession.capabilitySession } },
 			},
 		];
-		return { writer, log, entry, second, response };
+		return { writer, log, entry, second, response, push };
 	};
 
 	const openConcurrentReceipts = async () => {
@@ -5308,6 +5325,149 @@ describe("append delivery options — persisted receipts", function () {
 			);
 		});
 	}
+
+	it("reserves the shared receipt budget for bounded individual CIDs", async () => {
+		const { log, entry } = await openScriptedReceiptDelivery();
+		expect(log.canSharePersistedReceipt(entry.hash)).to.equal(true);
+		for (const invalid of ["", "not a CID", "a".repeat(257), "é" + entry.hash])
+			expect(log.canSharePersistedReceipt(invalid)).to.equal(false);
+	});
+
+	it("shares a receipt across batches and a singleton but repairs only the missing hash", async () => {
+		const { writer, log, entry, response, push } =
+			await openScriptedReceiptDelivery();
+		const { entries } = await writer.addMany(["a", "b", "c", "d"], {
+			target: "none",
+		});
+		const missing = entries[3]!.hash;
+		const requests: string[][] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			requests.push([...hashes]);
+			return response(
+				requests.length === 1
+					? hashes.filter((hash) => hash !== missing)
+					: hashes,
+			);
+		});
+		await Promise.all(
+			[entries.slice(0, 2), [entry], entries.slice(2)].map((group) =>
+				writer.log.deliverPersistedEntries(group, {
+					target: "replicators",
+					delivery: { reliability: "persisted", minAcks: 1 },
+				}),
+			),
+		);
+		expect(requests[0]).to.have.members(
+			[...entries, entry].map(({ hash }) => hash),
+		);
+		expect(requests.slice(1)).to.deep.equal([[missing]]);
+		expect(
+			push
+				.getCalls()
+				.filter(({ args }) => args[2].repairHint)
+				.map(({ args }) => args[1]),
+		).to.deep.equal([[missing]]);
+	});
+
+	it("bounds shared receipt requests by hashes without splitting a caller's batch", async () => {
+		const { writer, log, response } = await openScriptedReceiptDelivery();
+		const { entries } = await writer.addMany(
+			Array.from({ length: 513 }, (_, i) => `cohort-${i}`),
+			{ target: "none" },
+		);
+		const groups = [0, 171, 342].map((start) =>
+			entries.slice(start, start + 171),
+		);
+		const requests: string[][] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			requests.push([...hashes]);
+			return response(hashes);
+		});
+		await Promise.all(
+			groups.map((group) =>
+				writer.log.deliverPersistedEntries(group, {
+					target: "replicators",
+					delivery: { reliability: "persisted", minAcks: 1 },
+				}),
+			),
+		);
+		expect(requests.map(({ length }) => length)).to.have.members([342, 171]);
+		for (const group of groups) {
+			expect(
+				requests.some((hashes) =>
+					group.every(({ hash }) => hashes.includes(hash)),
+				),
+			).to.equal(true);
+		}
+	});
+
+	it("bounds pending work by submitted hashes and frees cancelled and stale groups", async () => {
+		const clock = sinon.useFakeTimers();
+		const hold = pDefer<void>();
+		const sent: string[][] = [];
+		const charged: number[] = [];
+		const batcher = new PersistedReceiptBatcher(
+			4,
+			1,
+			50,
+			2_000,
+			async (_, count) => {
+				charged.push(count);
+			},
+			async (_, hashes) => {
+				sent.push(hashes);
+				await hold.promise;
+				return new Set(hashes);
+			},
+		);
+		const peerSession = {} as Parameters<
+			typeof batcher.query
+		>[0]["peerSession"];
+		const query = (
+			hashes: string[],
+			signal = new AbortController().signal,
+			isCurrent = () => true,
+		) =>
+			batcher.query({
+				peer: "one",
+				peerSession,
+				capabilitySession: 1n,
+				receiveEpoch: null,
+				ownershipRevision: 1,
+				attemptLimit: 2_000,
+				hashes,
+				signal,
+				isCurrent,
+				timeout: () => 1_000,
+				onRequest: () => {},
+			});
+		const first = query(["a", "b"]);
+		await clock.tickAsync(1);
+		const stop = new AbortController();
+		const cancelled = query(["c", "d"], stop.signal).catch((e) => e);
+		const stale = query(["c", "e"], undefined, () => false);
+		const full = query(["f"]);
+		await clock.tickAsync(1);
+		expect(await full).to.equal(undefined);
+		stop.abort();
+		expect(await cancelled).to.equal(stop.signal.reason);
+		const hashes = ["f", "g"];
+		const live = query(hashes);
+		hashes.push("late");
+		await clock.tickAsync(50);
+		expect(await stale).to.equal(undefined);
+		const overlap = query(["g", "h"]);
+		hold.resolve();
+		await clock.tickAsync(5);
+		await Promise.all([first, live, overlap]);
+		expect(sent).deep.equal([
+			["a", "b"],
+			["f", "g", "h"],
+		]);
+		expect(charged).deep.equal([2, 3]);
+	});
 
 	const openMultiLeaderReceipts = async (count = 2) => {
 		const fixture = await openConcurrentReceipts();
@@ -5461,6 +5621,54 @@ describe("append delivery options — persisted receipts", function () {
 		expect(requests.get(1)).to.have.members([entry.hash, second.hash]);
 		expect(requests.get(2)).to.deep.equal([second.hash]);
 		expect(admission.getCalls().map((call) => call.args[2])).to.have.members([
+			2, 1,
+		]);
+	});
+
+	it("keeps staggered receipts joinable for one refill without reserving or starving them", async () => {
+		const { writer, log, response, deliver, entry, second } =
+			await openConcurrentReceipts();
+		const other = (await session!.peers[0].open(new EventStore<string, any>()))
+			.log as any;
+		const { entry: cancelled } = await writer.add("cancel-before-refill", {
+			target: "none",
+		});
+		const admission = sinon.spy(log, "waitForPersistedReceiptEgressAdmission");
+		const requests: string[][] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			requests.push([...hashes]);
+			return response(hashes);
+		});
+		const clock = sinon.useFakeTimers({ now: Date.now() });
+		const spend = () =>
+			other.reservePersistedReceiptEgress("durable-peer", 1n, 1);
+		for (let i = 0; i < 15; i++) expect(spend()).to.equal(0);
+		// A different program wins the refill while the first caller waits.
+		const race = setTimeout(spend, 125);
+		const first = deliver(entry, undefined, 1);
+		await clock.tickAsync(24);
+		const stop = new AbortController();
+		const aborted = deliver(cancelled, stop.signal, 1).catch((e) => e);
+		await clock.tickAsync(66);
+		const next = deliver(second, undefined, 1);
+		const separate = deliver(entry, undefined, 2);
+		await clock.tickAsync(34);
+		stop.abort();
+		await clock.tickAsync(0);
+		expect(await aborted).to.be.instanceOf(PersistedDeliveryError);
+		expect(admission.callCount).to.equal(0);
+		await clock.tickAsync(1);
+		clearTimeout(race);
+		expect(admission.callCount).to.equal(1);
+		expect(requests).to.be.empty;
+		await clock.tickAsync(125);
+		expect(requests).to.have.length(1);
+		expect(requests[0]).to.have.members([entry.hash, second.hash]);
+		await clock.tickAsync(125);
+		await Promise.all([first, next, separate]);
+		expect(requests.slice(1)).to.deep.equal([[entry.hash]]);
+		expect(admission.getCalls().map((call) => call.args[2])).to.deep.equal([
 			2, 1,
 		]);
 	});

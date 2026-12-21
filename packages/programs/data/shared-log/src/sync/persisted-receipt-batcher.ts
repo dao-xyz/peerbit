@@ -11,7 +11,7 @@ type ReceiptLane = {
 };
 
 type ReceiptProbe = ReceiptLane & {
-	hash: string;
+	hashes: readonly string[];
 	signal: AbortSignal;
 	isCurrent: () => boolean;
 	timeout: () => number;
@@ -23,6 +23,7 @@ type Waiter = ReceiptProbe & {
 	reject: (error: unknown) => void;
 	abort: () => void;
 	replanAt: number;
+	joinUntil?: number;
 	batch?: Batch;
 };
 
@@ -35,6 +36,7 @@ type SessionQueue = {
 	capabilitySession: bigint;
 	receiveEpoch: object | null;
 	pending: Set<Waiter>;
+	pendingHashes: number;
 	active: number;
 	timer?: ReturnType<typeof setTimeout>;
 };
@@ -62,6 +64,7 @@ export class PersistedReceiptBatcher {
 			isCurrent: () => boolean,
 			onPhysicalSettlement: (settled: Promise<void>) => void,
 		) => Promise<ReadonlySet<string> | undefined>,
+		private readonly requestDelay?: (lane: ReceiptLane) => number,
 	) {}
 
 	query(probe: ReceiptProbe) {
@@ -70,10 +73,17 @@ export class PersistedReceiptBatcher {
 			const queue = this.getQueue(probe);
 			// At most one additional wave waits here. Overflow replans with
 			// the caller's existing retry delay and deadline, without a send.
-			if (queue.pending.size >= this.limit * this.concurrency)
+			if (
+				!probe.hashes.length ||
+				probe.hashes.length > this.limit ||
+				queue.pendingHashes + probe.hashes.length >
+					this.limit * this.concurrency
+			)
 				return resolve(undefined);
 			const waiter: Waiter = {
 				...probe,
+				// Own the hash list used for both accounting and admission.
+				hashes: probe.hashes.slice(),
 				replanAt: Date.now() + this.maxQueueMs,
 				resolve,
 				reject,
@@ -84,7 +94,7 @@ export class PersistedReceiptBatcher {
 						batch.waiters.delete(waiter);
 						if (!batch.waiters.size) batch.controller.abort();
 					} else {
-						queue.pending.delete(waiter);
+						this.dequeue(queue, waiter);
 						if (!queue.pending.size) {
 							clearTimeout(queue.timer);
 							queue.timer = undefined;
@@ -93,9 +103,15 @@ export class PersistedReceiptBatcher {
 				},
 			};
 			queue.pending.add(waiter);
+			queue.pendingHashes += waiter.hashes.length;
 			probe.signal.addEventListener("abort", waiter.abort, { once: true });
 			this.schedule(queue);
 		});
+	}
+
+	private dequeue(queue: SessionQueue, waiter: Waiter) {
+		if (queue.pending.delete(waiter))
+			queue.pendingHashes -= waiter.hashes.length;
 	}
 
 	private getQueue({
@@ -114,6 +130,7 @@ export class PersistedReceiptBatcher {
 			capabilitySession,
 			receiveEpoch,
 			pending: new Set(),
+			pendingHashes: 0,
 			active: 0,
 		};
 		this.sessions.set(peerSession, next);
@@ -122,7 +139,7 @@ export class PersistedReceiptBatcher {
 
 	// The receiver's slots are shared across priorities. Keep the backlog
 	// open to joins across IO turns until a slot is actually available.
-	private schedule(queue: SessionQueue) {
+	private schedule(queue: SessionQueue, delayMs = 0) {
 		if (queue.timer !== undefined || !queue.pending.size) return;
 		const saturated = queue.active >= this.concurrency;
 		queue.timer = setTimeout(
@@ -131,21 +148,33 @@ export class PersistedReceiptBatcher {
 				// A stalled publish can outlive a session or ownership change.
 				// Replan stale callers and periodically look for newly ready peers
 				// without releasing either physical slot or extending any deadline.
-				if (saturated) {
-					const now = Date.now();
-					for (const w of queue.pending) {
-						if (now < w.replanAt && w.isCurrent()) continue;
-						queue.pending.delete(w);
-						w.signal.removeEventListener("abort", w.abort);
-						w.resolve(undefined);
-					}
+				const now = Date.now();
+				for (const w of queue.pending) {
+					if (now < w.replanAt && w.isCurrent()) continue;
+					this.dequeue(queue, w);
+					w.signal.removeEventListener("abort", w.abort);
+					w.resolve(undefined);
 				}
 				while (queue.active < this.concurrency && queue.pending.size) {
 					const first = queue.pending.values().next().value!;
+					// Keep the cohort open while a request cannot be sent anyway.
+					// Recheck after each flush: the first may spend the last token.
+					const wait = this.requestDelay?.(first) ?? 0;
+					if (wait > 0) {
+						// Another program may win the refill. Never defer the
+						// oldest group a second time before normal admission.
+						first.joinUntil ??= now + wait;
+						const remainingMs = first.joinUntil - now;
+						if (remainingMs > 0) {
+							this.schedule(queue, Math.min(wait, this.recheckMs, remainingMs));
+							return;
+						}
+					}
 					const batch: Batch = {
 						waiters: new Set(),
 						controller: new AbortController(),
 					};
+					let remaining = this.limit;
 					for (const w of queue.pending) {
 						if (
 							w.peer !== first.peer ||
@@ -154,10 +183,14 @@ export class PersistedReceiptBatcher {
 							w.attemptLimit !== first.attemptLimit
 						)
 							continue;
-						queue.pending.delete(w);
+						// Never split a caller's receipt across requests. Bound by
+						// submitted hashes before deduplication, not waiter count.
+						if (w.hashes.length > remaining) break;
+						remaining -= w.hashes.length;
+						this.dequeue(queue, w);
 						w.batch = batch;
 						batch.waiters.add(w);
-						if (batch.waiters.size === this.limit) break;
+						if (!remaining) break;
 					}
 					queue.active++;
 					void this.flush(first, batch).finally(() => {
@@ -169,7 +202,7 @@ export class PersistedReceiptBatcher {
 				}
 				this.schedule(queue);
 			},
-			saturated ? this.recheckMs : 0,
+			saturated ? this.recheckMs : delayMs,
 		);
 	}
 
@@ -184,14 +217,14 @@ export class PersistedReceiptBatcher {
 			// departures can shrink the request but no new hash can join it.
 			const queued = [...waiters].filter((w) => w.isCurrent());
 			if (queued.length) {
-				const count = new Set(queued.map((w) => w.hash)).size;
+				const count = new Set(queued.flatMap((w) => w.hashes)).size;
 				await this.admit(lane, count, signal);
 			}
 			const current = queued.filter((w) => waiters.has(w) && w.isCurrent());
 			const sent = new Set(current);
 			let confirmed: ReadonlySet<string> | undefined;
 			if (current.length) {
-				const hashes = [...new Set(current.map((w) => w.hash))];
+				const hashes = [...new Set(current.flatMap((w) => w.hashes))];
 				const timeout = Math.max(...current.map((w) => w.timeout()));
 				const isCurrent = () =>
 					!signal.aborted &&
