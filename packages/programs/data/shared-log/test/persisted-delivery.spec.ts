@@ -195,7 +195,30 @@ describe("append delivery options — persisted receipts", function () {
 		).not.to.equal(0);
 		const { entry } = await writer.add("pipelined-durable", { target: "none" });
 		const wait = sinon.spy(log, "waitForPersistedTransferAdmission");
-		const barrier = sinon.spy(remote._persistedReceiptStorage.block, "barrier");
+		// Native write-through stores return a new barrier wrapper on each
+		// resolution. Observe the actual receipt barrier, not the earlier
+		// capability snapshot, and require successful completion.
+		const resolve = remote.resolvePersistedReceiptStorage.bind(remote);
+		let committed = false;
+		const storage = sinon
+			.stub(remote, "resolvePersistedReceiptStorage")
+			.callsFake(() => {
+				const current = resolve();
+				if (!current) return current;
+				const block = {
+					...current.block,
+					barrier: async () => {
+						await current.block.barrier();
+						committed = true;
+					},
+				};
+				return {
+					block,
+					lower: current.lower === current.block ? block : current.lower,
+					coordinate:
+						current.coordinate === current.block ? block : current.coordinate,
+				};
+			});
 		const frame = sinon.spy(PersistedTransferReceives.prototype, "begin");
 		try {
 			await writer.log.deliverPersistedEntries([entry], {
@@ -204,11 +227,11 @@ describe("append delivery options — persisted receipts", function () {
 			});
 			expect(wait.notCalled).to.equal(true);
 			expect(frame.called).to.equal(true);
-			expect(barrier.called).to.equal(true);
+			expect(committed).to.equal(true);
 			expect(await receiver.log.log.has(entry.hash)).to.equal(true);
 		} finally {
 			frame.restore();
-			barrier.restore();
+			storage.restore();
 			wait.restore();
 		}
 	});
