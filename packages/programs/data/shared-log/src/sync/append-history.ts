@@ -82,28 +82,43 @@ export type HistoryRecipient = {
 export class HistoryWindowCredit {
 	private readonly pending = new Map<
 		string,
-		{ session: bigint; hashes: Set<string> }
+		{ recipient: HistoryRecipient; hashes: Set<string> }
 	>();
 	private readonly ready = pDefer<void>();
 
+	constructor(
+		readonly tipHash: string,
+		readonly revision: number,
+	) {}
+
 	expect(recipients: HistoryRecipient[], hashes: readonly string[]) {
-		for (const { peer, capabilitySession } of recipients) {
-			this.pending.set(peer, {
-				session: capabilitySession,
+		for (const recipient of recipients) {
+			this.pending.set(recipient.peer, {
+				recipient,
 				hashes: new Set(hashes),
 			});
 		}
 		return this.ready.promise;
 	}
 
+	covers(peer: string, active: Omit<HistoryRecipient, "peer"> | undefined) {
+		const target = this.pending.get(peer)?.recipient;
+		return !!(
+			target &&
+			active &&
+			active.capabilitySession === target.capabilitySession &&
+			active.peerSession === target.peerSession &&
+			active.receiveEpoch === target.receiveEpoch
+		);
+	}
+
 	confirm(peer: string, session: bigint, hashes: readonly string[]) {
 		const target = this.pending.get(peer);
-		if (!target || target.session !== session) return;
+		if (!target || target.recipient.capabilitySession !== session) return;
 		for (const hash of hashes) target.hashes.delete(hash);
-		if (!target.hashes.size) {
-			this.pending.delete(peer);
-			if (!this.pending.size) this.ready.resolve();
-		}
+		// A faster peer is still waiting for the next flight until all agree.
+		for (const other of this.pending.values()) if (other.hashes.size) return;
+		this.cancel();
 	}
 
 	cancel() {

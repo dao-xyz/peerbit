@@ -7592,7 +7592,10 @@ export class SharedLog<
 			budget.signal,
 		]);
 		if (signal.aborted) return false;
-		const credit = (this._appendHistoryCredit = new HistoryWindowCredit());
+		const credit = (this._appendHistoryCredit = new HistoryWindowCredit(
+			tipHash,
+			revision,
+		));
 		const stopped = pDefer<boolean>();
 		const stop = () => {
 			credit.cancel();
@@ -12035,8 +12038,21 @@ export class SharedLog<
 			options.bypassRecentDedupe === true
 				? new Map(entries)
 				: new Map<string, RepairDispatchEntry<any>>();
+		// Only the retrying frontier calls this method. Announcing the tip
+		// mid-stream would cause a backwards pull through the unsent suffix.
+		// Skip this dispatch only, without clearing the frontier or recording
+		// a send. Cancellation, timeout or a session change restores repair.
+		const flight = this._appendHistoryCredit;
+		const deferredTip =
+			flight &&
+			entries.has(flight.tipHash) &&
+			this.isReceiveOwnershipSnapshotStable(flight.revision) &&
+			flight.covers(target, this.currentReplicationPeerSession(target))
+				? flight.tipHash
+				: undefined;
 		if (options.bypassRecentDedupe !== true) {
 			for (const [hash, entry] of entries) {
+				if (hash === deferredTip) continue;
 				const prev = recentlyDispatchedByHash.get(hash);
 				if (prev != null && now - prev <= RECENT_REPAIR_DISPATCH_TTL_MS) {
 					continue;
@@ -12045,7 +12061,8 @@ export class SharedLog<
 				filteredEntries.set(hash, entry);
 			}
 		} else {
-			for (const hash of entries.keys()) {
+			if (deferredTip) filteredEntries.delete(deferredTip);
+			for (const hash of filteredEntries.keys()) {
 				recentlyDispatchedByHash.set(hash, now);
 			}
 		}

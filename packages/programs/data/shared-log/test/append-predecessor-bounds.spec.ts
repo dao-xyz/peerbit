@@ -127,7 +127,7 @@ describe("append predecessor bounds", function () {
 	});
 
 	it("requires every hash from each captured sender and transport before advancing", async () => {
-		const credit = new HistoryWindowCredit();
+		const credit = new HistoryWindowCredit("tip", 7);
 		const recipients = ["alice", "bob"].map((peer) => ({
 			peer,
 			peerSession: {} as PeerSession,
@@ -139,6 +139,13 @@ describe("append predecessor bounds", function () {
 			ready = true;
 		});
 		credit.confirm("alice", 11n, ["a", "b"]);
+		const alice = recipients[0]!;
+		expect(credit.covers("alice", alice)).to.be.true;
+		expect(credit.covers("alice", undefined)).to.be.false;
+		expect(credit.covers("alice", recipients[1])).to.be.false;
+		expect(credit.covers("alice", { ...alice, receiveEpoch: {} })).to.be.false;
+		expect(credit.covers("alice", { ...alice, capabilitySession: 12n })).to.be
+			.false;
 		credit.confirm("bob", 11n, ["b", "b"]);
 		credit.confirm("bob", 10n, ["a"]);
 		credit.confirm("alice", 11n, ["a"]);
@@ -146,6 +153,7 @@ describe("append predecessor bounds", function () {
 		expect(ready).to.be.false;
 		credit.confirm("bob", 11n, ["a"]);
 		await pending;
+		expect(credit.covers("alice", alice)).to.be.false;
 	});
 
 	it("waits only for matching in-flight parents and releases waiters on abort or completion", async () => {
