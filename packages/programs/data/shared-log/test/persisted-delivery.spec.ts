@@ -2654,6 +2654,20 @@ describe("append delivery options — persisted receipts", function () {
 				log.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
 			).to.equal(0);
 		}
+		for (const [offset, delay] of [
+			[-1, 125],
+			[50, 75],
+			[125, 0],
+		] as const) {
+			expect(
+				firstLog.persistedReceiptRequestDelay("durable-peer", 1n, now + offset),
+			).to.equal(delay);
+		}
+		expect(
+			firstLog.persistedReceiptRequestDelay("durable-peer", 2n, now),
+		).to.equal(0);
+		expect(firstLog.persistedReceiptRequestDelay("other", 1n, now)).to.equal(0);
+		// Looking ahead must not refill the other program's budget.
 		expect(
 			secondLog.reservePersistedReceiptEgress("durable-peer", 1n, 512, now),
 		).to.equal(125);
@@ -5607,6 +5621,54 @@ describe("append delivery options — persisted receipts", function () {
 		expect(requests.get(1)).to.have.members([entry.hash, second.hash]);
 		expect(requests.get(2)).to.deep.equal([second.hash]);
 		expect(admission.getCalls().map((call) => call.args[2])).to.have.members([
+			2, 1,
+		]);
+	});
+
+	it("keeps staggered receipts joinable for one refill without reserving or starving them", async () => {
+		const { writer, log, response, deliver, entry, second } =
+			await openConcurrentReceipts();
+		const other = (await session!.peers[0].open(new EventStore<string, any>()))
+			.log as any;
+		const { entry: cancelled } = await writer.add("cancel-before-refill", {
+			target: "none",
+		});
+		const admission = sinon.spy(log, "waitForPersistedReceiptEgressAdmission");
+		const requests: string[][] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			requests.push([...hashes]);
+			return response(hashes);
+		});
+		const clock = sinon.useFakeTimers({ now: Date.now() });
+		const spend = () =>
+			other.reservePersistedReceiptEgress("durable-peer", 1n, 1);
+		for (let i = 0; i < 15; i++) expect(spend()).to.equal(0);
+		// A different program wins the refill while the first caller waits.
+		const race = setTimeout(spend, 125);
+		const first = deliver(entry, undefined, 1);
+		await clock.tickAsync(24);
+		const stop = new AbortController();
+		const aborted = deliver(cancelled, stop.signal, 1).catch((e) => e);
+		await clock.tickAsync(66);
+		const next = deliver(second, undefined, 1);
+		const separate = deliver(entry, undefined, 2);
+		await clock.tickAsync(34);
+		stop.abort();
+		await clock.tickAsync(0);
+		expect(await aborted).to.be.instanceOf(PersistedDeliveryError);
+		expect(admission.callCount).to.equal(0);
+		await clock.tickAsync(1);
+		clearTimeout(race);
+		expect(admission.callCount).to.equal(1);
+		expect(requests).to.be.empty;
+		await clock.tickAsync(125);
+		expect(requests).to.have.length(1);
+		expect(requests[0]).to.have.members([entry.hash, second.hash]);
+		await clock.tickAsync(125);
+		await Promise.all([first, next, separate]);
+		expect(requests.slice(1)).to.deep.equal([[entry.hash]]);
+		expect(admission.getCalls().map((call) => call.args[2])).to.deep.equal([
 			2, 1,
 		]);
 	});

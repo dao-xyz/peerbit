@@ -23,6 +23,7 @@ type Waiter = ReceiptProbe & {
 	reject: (error: unknown) => void;
 	abort: () => void;
 	replanAt: number;
+	joinUntil?: number;
 	batch?: Batch;
 };
 
@@ -63,6 +64,7 @@ export class PersistedReceiptBatcher {
 			isCurrent: () => boolean,
 			onPhysicalSettlement: (settled: Promise<void>) => void,
 		) => Promise<ReadonlySet<string> | undefined>,
+		private readonly requestDelay?: (lane: ReceiptLane) => number,
 	) {}
 
 	query(probe: ReceiptProbe) {
@@ -137,7 +139,7 @@ export class PersistedReceiptBatcher {
 
 	// The receiver's slots are shared across priorities. Keep the backlog
 	// open to joins across IO turns until a slot is actually available.
-	private schedule(queue: SessionQueue) {
+	private schedule(queue: SessionQueue, delayMs = 0) {
 		if (queue.timer !== undefined || !queue.pending.size) return;
 		const saturated = queue.active >= this.concurrency;
 		queue.timer = setTimeout(
@@ -146,17 +148,28 @@ export class PersistedReceiptBatcher {
 				// A stalled publish can outlive a session or ownership change.
 				// Replan stale callers and periodically look for newly ready peers
 				// without releasing either physical slot or extending any deadline.
-				if (saturated) {
-					const now = Date.now();
-					for (const w of queue.pending) {
-						if (now < w.replanAt && w.isCurrent()) continue;
-						this.dequeue(queue, w);
-						w.signal.removeEventListener("abort", w.abort);
-						w.resolve(undefined);
-					}
+				const now = Date.now();
+				for (const w of queue.pending) {
+					if (now < w.replanAt && w.isCurrent()) continue;
+					this.dequeue(queue, w);
+					w.signal.removeEventListener("abort", w.abort);
+					w.resolve(undefined);
 				}
 				while (queue.active < this.concurrency && queue.pending.size) {
 					const first = queue.pending.values().next().value!;
+					// Keep the cohort open while a request cannot be sent anyway.
+					// Recheck after each flush: the first may spend the last token.
+					const wait = this.requestDelay?.(first) ?? 0;
+					if (wait > 0) {
+						// Another program may win the refill. Never defer the
+						// oldest group a second time before normal admission.
+						first.joinUntil ??= now + wait;
+						const remainingMs = first.joinUntil - now;
+						if (remainingMs > 0) {
+							this.schedule(queue, Math.min(wait, this.recheckMs, remainingMs));
+							return;
+						}
+					}
 					const batch: Batch = {
 						waiters: new Set(),
 						controller: new AbortController(),
@@ -189,7 +202,7 @@ export class PersistedReceiptBatcher {
 				}
 				this.schedule(queue);
 			},
-			saturated ? this.recheckMs : 0,
+			saturated ? this.recheckMs : delayMs,
 		);
 	}
 

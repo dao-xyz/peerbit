@@ -6324,6 +6324,25 @@ export class SharedLog<
 		}
 	}
 
+	// A scheduling hint only: don't refill, charge or touch the shared LRU.
+	// An actual reservation must still check both budgets at dispatch.
+	private persistedReceiptRequestDelay(
+		peer: string,
+		capabilitySession: bigint,
+		now = Date.now(),
+	): number {
+		const bucket = persistedReceiptEgressBudgets
+			.get(this.node)
+			?.peerSessions.get(`${peer}\0${capabilitySession}`);
+		if (!bucket || bucket.requestTokens >= 1) return 0;
+		const elapsed = Math.max(0, now - bucket.refilledAt);
+		const needed =
+			((1 - bucket.requestTokens) /
+				PERSISTED_RECEIPT_INGRESS_PEER_REQUESTS_PER_SECOND) *
+			1_000;
+		return Math.max(0, Math.ceil(needed - elapsed));
+	}
+
 	private reservePersistedReceiptEgress(
 		peer: string,
 		capabilitySession: bigint,
@@ -6461,6 +6480,8 @@ export class SharedLog<
 					replies,
 				);
 			},
+			(probe) =>
+				this.persistedReceiptRequestDelay(probe.peer, probe.capabilitySession),
 		));
 	}
 
