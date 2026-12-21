@@ -395,6 +395,9 @@ export const SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM = 1 << 6;
 /** Session-bound, RPC-correlated entry presence; no durability guarantee. */
 export const SYNC_CAPABILITY_ENTRY_INVENTORY = 1 << 7;
 
+/** Can defer a V1 durability probe behind a matching in-flight transfer. */
+export const SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS = 1 << 8;
+
 /**
  * One-shot capability advertisement, sent to a peer when it (or we) subscribe
  * to the program topic. Peers that do not know this message drop it as an

@@ -167,6 +167,7 @@ import {
 	ResponseIPruneV2,
 	SYNC_CAPABILITY_ENTRY_INVENTORY,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
+	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
@@ -336,6 +337,10 @@ import {
 } from "./sync/persisted-delivery-profile.js";
 import { PersistedReceiptBatcher } from "./sync/persisted-receipt-batcher.js";
 import { PersistedTransferHints } from "./sync/persisted-transfer-hints.js";
+import {
+	PERSISTED_TRANSFER_FRAME,
+	PersistedTransferReceives,
+} from "./sync/persisted-transfer-receives.js";
 import {
 	emitSyncProfileDuration,
 	emitSyncProfileEvent,
@@ -2027,6 +2032,19 @@ type PersistedAppendInvocation<T> = {
 type CrashSafeStorageBarrier = {
 	readonly crashSafe: true;
 	barrier(): MaybePromise<void>;
+};
+
+type PendingPersistedReceipt = {
+	hashes: string[];
+	current: () => boolean;
+};
+
+type PersistedReceiptGroup = {
+	requests: PendingPersistedReceipt[];
+	size: number;
+	controller: AbortController;
+	tail: Promise<void>;
+	result: Promise<(ConfirmEntriesMessage | undefined)[]>;
 };
 
 type PersistedReceiptStorage = {
@@ -4151,10 +4169,12 @@ export class SharedLog<
 	private _persistedReceiptReadinessGenerationCounter!: number;
 	private _persistedReceiptReadinessWaiters!: Set<object>;
 	private _persistedReceiptStorage?: PersistedReceiptStorage;
+	private _pendingReceiptGroup?: PersistedReceiptGroup;
 	private _persistedReceiptRequestsInFlight!: Map<string, number>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
 	private _persistedTransferHints?: PersistedTransferHints;
+	private _persistedTransferReceives?: PersistedTransferReceives;
 	private _appendHistoryCredit?: HistoryWindowCredit;
 	private _historyReceives?: HistoryReceives;
 	// Pending live raw exchange-head gossip, coalesced per recipient set and
@@ -4292,7 +4312,8 @@ export class SharedLog<
 			SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM |
 			SYNC_CAPABILITY_ENTRY_INVENTORY |
 			(this._persistedReceiptStorage
-				? SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS
+				? SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
+					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS
 				: 0) |
 			(this._logProperties?.sync?.rawExchangeHeads === true
 				? SYNC_CAPABILITY_RAW_EXCHANGE_HEADS
@@ -6633,6 +6654,41 @@ export class SharedLog<
 		};
 	}
 
+	// With no peer filter the native shortcut only returns a complete,
+	// gid-independent plan across *all* range owners. If each is already
+	// a known replicator, supplementing the filter with subscribers cannot
+	// change the result. Never infer completeness from a filtered lookup.
+	private async completePersistedReplicaPlan(
+		replicas: number,
+		controller: AbortController,
+	) {
+		const planner = this._nativeBackbone;
+		if (!planner?.getRoutingFullReplicaLeaders || this._nativeRangePlanner)
+			return;
+		const roleAge = await this.getDefaultMinRoleAge();
+		this.throwIfReplicationOwnershipLifecycleInactive(controller);
+		const selfHash = this.node.identity.publicKey.hashcode();
+		const selfReplicating = this.knownSelfReplicating(selfHash);
+		if (selfReplicating === undefined || !this.uniqueReplicators.size) return;
+		const leaders = planner.getRoutingFullReplicaLeaders(replicas, {
+			...this.createNativeLeaderOptions({
+				roleAge,
+				selfHash,
+				selfReplicating,
+				peerFilter: undefined,
+			}),
+			expandPeerFilter: false,
+		});
+		if (!leaders?.size) return;
+		for (const hash of leaders.keys()) {
+			if (
+				hash === selfHash ? !selfReplicating : !this.uniqueReplicators.has(hash)
+			)
+				return;
+		}
+		return leaders;
+	}
+
 	private async planPersistedDeliveryLeaders(
 		records: PersistedDeliveryPlanningRecord<T, R>[],
 		replicas: number,
@@ -6668,6 +6724,14 @@ export class SharedLog<
 		const nativeRoutingPlanner =
 			this._nativeRangePlanner ?? this._nativeBackbone;
 		if (this.canPlanNativeEntryLeaderBatch(items) && nativeRoutingPlanner) {
+			const complete = await this.completePersistedReplicaPlan(
+				replicas,
+				ownershipLifecycleController,
+			);
+			this.throwIfReplicationOwnershipLifecycleInactive(
+				ownershipLifecycleController,
+			);
+			if (complete) return new Array<LeaderMap>(items.length).fill(complete);
 			const options = items[0]!.options!;
 			const context = await this.createLeaderSelectionContext(
 				options,
@@ -7151,9 +7215,23 @@ export class SharedLog<
 									? hashes.filter((hash) => repairs.has(hash))
 									: [];
 							let attemptedHashCount = 0;
+							// The receipt remains the only evidence. On a negotiated
+							// single-chunk initial send, overlap admission with the
+							// independent, budgeted receipt probe.
+							const pipelineReceipt =
+								transferAllOnRound &&
+								candidateWaves === 1 &&
+								delivery.timeout == null &&
+								records.size <= PERSISTED_TRANSFER_CHUNK_SIZE &&
+								!!(
+									(this._peerSyncCapabilities.get(peer) ?? 0) &
+									SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS
+								);
+							let pipelined = false;
 							if (transferHashes.length > 0) {
 								try {
 									await this.pushEntryHashes(peer, transferHashes, {
+										pipelineReceipt,
 										acknowledge: false,
 										chunkTimeout: getAttemptTimeout,
 										chunkSize: PERSISTED_TRANSFER_CHUNK_SIZE,
@@ -7166,6 +7244,10 @@ export class SharedLog<
 											}
 										},
 										onChunkSent: async (chunk) => {
+											if (pipelineReceipt) {
+												pipelined = true;
+												return true;
+											}
 											const startedAt = profile?.now();
 											const pending = this.waitForPersistedTransferAdmission(
 												peer,
@@ -7361,7 +7443,9 @@ export class SharedLog<
 								if (receivedValidConfirmation) {
 									const state = ensureRepairState();
 									for (const hash of requestedHashes) {
-										if (confirmed.has(hash)) {
+										// A probe can overtake its frame. Give an early miss
+										// one receipt-only retry before retransmitting bytes.
+										if (confirmed.has(hash) || pipelined) {
 											state.hashes.delete(hash);
 										} else {
 											state.hashes.add(hash);
@@ -11845,6 +11929,7 @@ export class SharedLog<
 			acknowledge?: boolean;
 			priority?: number;
 			repairHint?: boolean;
+			pipelineReceipt?: boolean;
 			signal?: AbortSignal;
 		},
 		isStillCurrent: () => boolean,
@@ -11853,9 +11938,11 @@ export class SharedLog<
 		const useRaw =
 			this._logProperties?.sync?.rawExchangeHeads === true &&
 			this.peerSupportsRawExchangeHeads(target);
+		const flags =
+			(options.repairHint ? EXCHANGE_HEADS_REPAIR_HINT : 0) |
+			(options.pipelineReceipt ? PERSISTED_TRANSFER_FRAME : 0);
 		if (useRaw) {
-			const reserved = options.repairHint ? new Uint8Array(4) : undefined;
-			if (reserved) reserved[0] |= EXCHANGE_HEADS_REPAIR_HINT;
+			const reserved = flags ? new Uint8Array([flags, 0, 0, 0]) : undefined;
 			const sentMessages = await this.trySendFusedRawExchangeHeads(
 				chunk,
 				[target],
@@ -11874,9 +11961,7 @@ export class SharedLog<
 					this._logProperties?.sync?.profile,
 				)) {
 					if (!isStillCurrent()) return false;
-					if (options.repairHint) {
-						message.reserved[0] |= EXCHANGE_HEADS_REPAIR_HINT;
-					}
+					message.reserved[0] |= flags;
 					await this.rpc.send(message, {
 						priority: options.priority,
 						mode: options.acknowledge
@@ -11892,9 +11977,7 @@ export class SharedLog<
 				chunk,
 			)) {
 				if (!isStillCurrent()) return false;
-				if (options.repairHint) {
-					message.reserved[0] |= EXCHANGE_HEADS_REPAIR_HINT;
-				}
+				message.reserved[0] |= flags;
 				await this.rpc.send(message, {
 					priority: options.priority,
 					mode: options.acknowledge
@@ -11904,7 +11987,9 @@ export class SharedLog<
 				});
 			}
 		}
-		return isStillCurrent();
+		return (
+			isStillCurrent() && (!options.pipelineReceipt || !options.signal?.aborted)
+		);
 	}
 
 	private async pushEntryHashes(
@@ -11920,6 +12005,7 @@ export class SharedLog<
 			operationQueue?: PQueue;
 			priority?: number;
 			repairHint?: boolean;
+			pipelineReceipt?: boolean;
 			signal?: AbortSignal;
 		},
 	) {
@@ -23391,6 +23477,7 @@ export class SharedLog<
 			: undefined;
 		let peerReceiveLease: PeerReceiveLease | undefined;
 		let finishHistoryFrame: (() => void) | undefined;
+		let finishPersistedTransfer: (() => void) | undefined;
 		try {
 			this.throwIfNativeDurableCommitFailed();
 			if (!context.from) {
@@ -23475,11 +23562,23 @@ export class SharedLog<
 				receiveSession &&
 				transport != null &&
 				(msg instanceof ExchangeHeadsMessage ||
-					msg instanceof RawExchangeHeadsMessage) &&
-				msg.reserved[0] & HISTORY_FRAME
+					msg instanceof RawExchangeHeadsMessage)
 			) {
-				finishHistoryFrame = (this._historyReceives ??=
-					new HistoryReceives()).begin(msg, receiveSession, transport);
+				if (msg.reserved[0] & HISTORY_FRAME) {
+					finishHistoryFrame = (this._historyReceives ??=
+						new HistoryReceives()).begin(msg, receiveSession, transport);
+				}
+				if (
+					this._persistedReceiptStorage &&
+					msg.reserved[0] & PERSISTED_TRANSFER_FRAME
+				) {
+					finishPersistedTransfer = (this._persistedTransferReceives ??=
+						new PersistedTransferReceives()).begin(
+						msg,
+						receiveSession,
+						transport,
+					);
+				}
 			}
 			let rawMaterializedKnownMissing = false;
 			let rawPreparedReceiveSelectionValue:
@@ -23616,6 +23715,7 @@ export class SharedLog<
 					}
 
 					if (filteredHeads.length === 0) {
+						finishPersistedTransfer?.();
 						if (confirmedHashes.size > 0 && !fromIsSelf) {
 							await this.sendRepairConfirmation(context.from!, confirmedHashes);
 						}
@@ -25233,6 +25333,9 @@ export class SharedLog<
 						confirmedHashes.size > 0 &&
 						!context.from.equals(this.node.identity.publicKey)
 					) {
+						// Admission has finished. The standalone confirmation can
+						// drain independently of a waiting durability probe.
+						finishPersistedTransfer?.();
 						const confirmStartedAt = syncProfileStart(syncProfile);
 						await this.sendRepairConfirmation(context.from!, confirmedHashes);
 						if (syncProfile) {
@@ -25517,6 +25620,7 @@ export class SharedLog<
 		} finally {
 			try {
 				finishHistoryFrame?.();
+				finishPersistedTransfer?.();
 				if (stashBackedRawMessage && stashBackedRawMessage.release()) {
 					const syncProfile = this._logProperties?.sync?.profile;
 					if (syncProfile) {
@@ -25753,6 +25857,173 @@ export class SharedLog<
 		}
 	}
 
+	private async enqueuePersistedReceipt(
+		request: PendingPersistedReceipt,
+		controller: AbortController,
+	) {
+		const pending = this._pendingReceiptGroup;
+		// Only coalesce adjacent, not-yet-started turns. Any intervening
+		// mutation changes the tail, even if ownership hasn't changed yet.
+		if (
+			pending &&
+			pending.tail === this._replicationRangeMutationTail &&
+			pending.controller === controller &&
+			!this._replicationRangeMutationsClosing &&
+			!controller.signal.aborted &&
+			pending.size + request.hashes.length <= MAX_PERSISTED_RECEIPT_HASHES
+		) {
+			pending.size += request.hashes.length;
+			const index = pending.requests.push(request) - 1;
+			return (await pending.result)[index];
+		}
+
+		const requests = [request];
+		const seal = () => {
+			if (this._pendingReceiptGroup?.requests === requests)
+				this._pendingReceiptGroup = undefined;
+		};
+		const result = this.withReplicationRangeMutationQueue(async () => {
+			seal();
+			return this.commitPersistedReceipts(requests, controller);
+		}, controller);
+		this._pendingReceiptGroup = {
+			controller,
+			requests,
+			size: request.hashes.length,
+			tail: this._replicationRangeMutationTail,
+			result,
+		};
+		try {
+			return (await result)[0];
+		} finally {
+			seal(); // Queue rejected before entry (close, poison or reopen).
+		}
+	}
+
+	// Read the actual storage rows on each side of the barriers and again
+	// after leader selection. Pending index writes are not durable evidence.
+	private async readPersistedReceiptRows(hashes: string[]) {
+		if (!hashes.length) return [];
+		const [blocks, rows] = await Promise.all([
+			this.remoteBlocks.localStore.hasMany(hashes),
+			Promise.all(
+				hashes.map(async (hash) => {
+					const [lower, coordinate] = await Promise.all([
+						this.log.entryIndex.properties.index.get(toId(hash), {
+							shape: { hash: true },
+						}),
+						this._coordinates.getAuthoritativeCoordinateEntryForReceipt(hash),
+					]);
+					return lower && coordinate && coordinate.gid === coordinate.meta.gid
+						? { hash, coordinate }
+						: undefined;
+				}),
+			),
+		]);
+		return rows.filter(
+			(row, i): row is NonNullable<typeof row> =>
+				row != null && blocks[i] === true,
+		);
+	}
+
+	private async commitPersistedReceipts(
+		requests: PendingPersistedReceipt[],
+		controller: AbortController,
+	) {
+		const active = requests.filter((request) => request.current());
+		const hashes = [...new Set(active.flatMap((request) => request.hashes))];
+		if (!hashes.length) return requests.map(() => undefined);
+		this.throwIfNativeDurableCommitFailed();
+		const storage = this.resolvePersistedReceiptStorage();
+		if (!storage) return requests.map(() => undefined);
+
+		const reply = (confirmed = new Set<string>()) =>
+			requests.map((request) =>
+				active.includes(request) && request.current()
+					? new ConfirmEntriesMessage({
+							hashes: request.hashes.filter((hash) => confirmed.has(hash)),
+						})
+					: undefined,
+			);
+		await this.log.entryIndex.flushPendingWrites(hashes);
+		const candidates = await this.readPersistedReceiptRows(hashes);
+		if (!candidates.length) return reply();
+
+		// Cut the native journal *after* observing its resident rows. A row
+		// arriving during this flush must not be added to this cohort.
+		await this._coordinates.flushNativeBackboneCoordinateJournal();
+		const stores = new Set([storage.block, storage.lower, storage.coordinate]);
+		const barriers = await Promise.allSettled(
+			[...stores].map(async (store) => store.barrier()),
+		);
+		for (const result of barriers) {
+			if (result.status === "rejected") throw result.reason;
+		}
+		this.throwIfNativeDurableCommitFailed();
+		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
+		const stable = () =>
+			this.isReceiveOwnershipSnapshotStable(revision) &&
+			active.some((request) => request.current());
+		if (!stable()) return reply();
+
+		const rows = await this.readPersistedReceiptRows(
+			candidates
+				.map(({ hash }) => hash)
+				.filter((hash) => !this._checkedPrune.hasActiveWork(hash)),
+		);
+		if (!rows.length || !stable()) return reply();
+		const items: EntryLeaderBatchItem<R>[] = rows.map(({ coordinate }) => ({
+			entry: coordinate,
+			replicas: decodeReplicas(coordinate).getValue(this),
+			options: { freshLeaderPlan: true, persist: false },
+		}));
+		const confirmed: string[] = [];
+		if (
+			this.findLeadersFromEntry === SharedLog.prototype.findLeadersFromEntry &&
+			(this._nativeBackbone || !this._nativeSharedLogState) &&
+			this.canPlanNativeEntryLeaderBatch(items)
+		) {
+			const replicas = items[0]!.replicas;
+			const complete = items.every((item) => item.replicas === replicas)
+				? await this.completePersistedReplicaPlan(replicas, controller)
+				: undefined;
+			this.throwIfReplicationOwnershipLifecycleInactive(controller);
+			if (complete) {
+				if (complete.has(this.node.identity.publicKey.hashcode()))
+					confirmed.push(...rows.map((row) => row.hash));
+			} else {
+				const plans = await this.planEntryLeaderBatch(items, controller);
+				for (const [i, plan] of plans.entries()) {
+					if (plan.isLeader) confirmed.push(rows[i]!.hash);
+				}
+			}
+		} else {
+			const self = this.node.identity.publicKey.hashcode();
+			for (const [i, item] of items.entries()) {
+				if (!stable()) return reply();
+				const leaders = await this.findLeadersFromEntry(
+					item.entry,
+					item.replicas,
+					{ freshLeaderPlan: true },
+					controller,
+				);
+				if (leaders.has(self)) confirmed.push(rows[i]!.hash);
+			}
+		}
+
+		if (!confirmed.length || !stable()) return reply();
+		const finalRows = await this.readPersistedReceiptRows(confirmed);
+		this.throwIfNativeDurableCommitFailed();
+		if (!stable()) return reply();
+		return reply(
+			new Set(
+				finalRows
+					.map(({ hash }) => hash)
+					.filter((hash) => !this._checkedPrune.hasActiveWork(hash)),
+			),
+		);
+	}
+
 	private async handleRequestPersistedEntriesV1(
 		request: RequestPersistedEntriesV1,
 		context: ReceiveRequestContext,
@@ -25794,6 +26065,25 @@ export class SharedLog<
 		this._persistedReceiptRequestsInFlightTotal++;
 
 		try {
+			const pending =
+				lane.session &&
+				this._persistedTransferReceives?.wait(
+					lane.session,
+					context.message.header.session,
+					request.hashes,
+					AbortSignal.any([
+						lane.lease.signal,
+						lane.ownershipLifecycleController.signal,
+					]),
+				);
+			if (pending) {
+				await pending;
+				if (
+					lane.lease.signal.aborted ||
+					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
+				)
+					return undefined;
+			}
 			// A positive receipt requires the block itself. Reject entirely absent
 			// batches before the serialized mutation lane and, critically, before a
 			// request can force unrelated pending index/coordinate journals durable.
@@ -25813,145 +26103,18 @@ export class SharedLog<
 				return new ConfirmEntriesMessage({ hashes: [] });
 			}
 			this._liveness.markReplicatorActivity(lane.fromHash);
-			return await this.withReplicationRangeMutationQueue(async () => {
-				if (
-					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
-				) {
-					return undefined;
-				}
-				this.throwIfNativeDurableCommitFailed();
-				const storage = this.resolvePersistedReceiptStorage();
-				if (!storage) {
-					return undefined;
-				}
-
-				await this.log.entryIndex.flushPendingWrites(presentBlockHashes);
-				await this._coordinates.flushNativeBackboneCoordinateJournal();
-				const candidates = new Map(
-					await Promise.all(
-						presentBlockHashes.map(async (hash) => {
-							const [blockPresent, lowerRow, coordinate] = await Promise.all([
-								this.remoteBlocks.localStore.has(hash),
-								this.log.entryIndex.properties.index.get(toId(hash)),
-								this._coordinates.getAuthoritativeCoordinateEntryForReceipt(
-									hash,
-								),
-							]);
-							return [hash, { blockPresent, lowerRow, coordinate }] as const;
-						}),
-					),
-				);
-				const presentHashes = presentBlockHashes.filter((hash) => {
-					const candidate = candidates.get(hash)!;
-					return (
-						candidate.blockPresent &&
-						candidate.lowerRow != null &&
-						candidate.coordinate != null
-					);
-				});
-				if (presentHashes.length === 0) {
-					return new ConfirmEntriesMessage({ hashes: [] });
-				}
-				await Promise.all(
-					[...new Set([storage.block, storage.lower, storage.coordinate])].map(
-						(store) => store.barrier(),
-					),
-				);
-				this.throwIfNativeDurableCommitFailed();
-				if (
-					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
-				) {
-					return undefined;
-				}
-
-				const ownershipRevision =
-					this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
-				if (!this.isReceiveOwnershipSnapshotStable(ownershipRevision)) {
-					return new ConfirmEntriesMessage({ hashes: [] });
-				}
-
-				const selfHash = this.node.identity.publicKey.hashcode();
-				const confirmed: string[] = [];
-				for (const hash of presentHashes) {
-					const candidate = candidates.get(hash)!;
-					if (
-						!candidate.blockPresent ||
-						!candidate.lowerRow ||
-						!candidate.coordinate ||
-						this._checkedPrune.hasActiveWork(hash) ||
-						!this.isPersistedReceiptRequestSessionCurrent(
+			return await this.enqueuePersistedReceipt(
+				{
+					hashes: presentBlockHashes,
+					current: () =>
+						this.isPersistedReceiptRequestSessionCurrent(
 							request,
 							context,
 							lane,
-						) ||
-						!this.isReceiveOwnershipSnapshotStable(ownershipRevision)
-					) {
-						continue;
-					}
-
-					const [blockPresent, lowerRow, coordinate] = await Promise.all([
-						this.remoteBlocks.localStore.has(hash),
-						this.log.entryIndex.properties.index.get(toId(hash)),
-						this._coordinates.getAuthoritativeCoordinateEntryForReceipt(hash),
-					]);
-					if (!blockPresent || !lowerRow || !coordinate) {
-						continue;
-					}
-
-					const replicas = decodeReplicas(coordinate).getValue(this);
-					const leaders = await this.findLeadersFromEntry(
-						coordinate,
-						replicas,
-						{ freshLeaderPlan: true },
-						lane.ownershipLifecycleController,
-					);
-					if (!leaders.has(selfHash)) {
-						continue;
-					}
-					if (
-						!this._checkedPrune.hasActiveWork(hash) &&
-						this.isReceiveOwnershipSnapshotStable(ownershipRevision) &&
-						this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
-					) {
-						confirmed.push(hash);
-					}
-				}
-
-				if (
-					confirmed.length === 0 ||
-					!this.isReceiveOwnershipSnapshotStable(ownershipRevision) ||
-					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
-				) {
-					return new ConfirmEntriesMessage({ hashes: [] });
-				}
-				const finalRows = await Promise.all(
-					confirmed.map(async (hash) => {
-						const [block, lower, coordinate] = await Promise.all([
-							this.remoteBlocks.localStore.has(hash),
-							this.log.entryIndex.properties.index.get(toId(hash)),
-							this._coordinates.getAuthoritativeCoordinateEntryForReceipt(hash),
-						]);
-						return { hash, block, lower, coordinate };
-					}),
-				);
-				if (
-					!this.isReceiveOwnershipSnapshotStable(ownershipRevision) ||
-					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
-				) {
-					return new ConfirmEntriesMessage({ hashes: [] });
-				}
-				return new ConfirmEntriesMessage({
-					hashes: finalRows
-						.filter(
-							(row) =>
-								row.block &&
-								row.lower &&
-								row.coordinate &&
-								!this._checkedPrune.hasActiveWork(row.hash),
-						)
-						.map((row) => row.hash),
-				});
-			}, lane.ownershipLifecycleController);
+						),
+				},
+				lane.ownershipLifecycleController,
+			);
 		} finally {
 			const remaining =
 				(this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 1) - 1;

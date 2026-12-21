@@ -9878,6 +9878,9 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 	}
 }
 
+const nodeCoordinateStoreFlush =
+	NativeBackboneNodeCoordinatePersistenceStore.prototype.flush;
+
 export class NativeBackboneBufferedCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
@@ -9904,7 +9907,18 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 		}
 		if (typeof inner.durableBarrier === "function") {
 			this.durableBarrier = async (name) => {
-				await this.flush(name);
+				// The stock Node flush is already a (missing-file-tolerant) sync.
+				// Drain our buffers and run just the strict barrier. Other stores or
+				// overrides may need a distinct flush before they can sync.
+				if (
+					inner instanceof NativeBackboneNodeCoordinatePersistenceStore &&
+					inner.flush === nodeCoordinateStoreFlush &&
+					this.flush === bufferedCoordinateStoreFlush
+				) {
+					await this.drainBuffers(name);
+				} else {
+					await this.flush(name);
+				}
 				await inner.durableBarrier!(name);
 			};
 		}
@@ -10025,7 +10039,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 		await this.inner.remove(name);
 	}
 
-	async flush(name?: string): Promise<void> {
+	private async drainBuffers(name?: string): Promise<void> {
 		const names = name
 			? [validateCoordinatePersistenceName(name)]
 			: [...this.buffers.keys()];
@@ -10039,6 +10053,10 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 			this.bufferedBytes -= bytes.byteLength;
 			await this.inner.append(fileName, bytes);
 		}
+	}
+
+	async flush(name?: string): Promise<void> {
+		await this.drainBuffers(name);
 		await this.inner.flush?.(name);
 	}
 
@@ -10052,6 +10070,9 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 		await this.inner.close?.(options);
 	}
 }
+
+const bufferedCoordinateStoreFlush =
+	NativeBackboneBufferedCoordinatePersistenceStore.prototype.flush;
 
 export class NativeBackboneCoordinatePersistence {
 	readonly flushOnAppend: boolean;
