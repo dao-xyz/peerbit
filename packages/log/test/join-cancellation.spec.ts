@@ -237,6 +237,43 @@ describe("join caller cancellation", () => {
 	});
 
 	for (const route of ["entries", "facts"] as const) {
+		it(`keeps only the tip when joining newest-first linked ${route}`, async () => {
+			const identity = target.identity;
+			await target.close();
+			await target.open(store, identity, { nativeGraph: true });
+			const entries = [head, middle, root];
+			const options = {
+				signal: new AbortController().signal,
+				__peerbitBatchIndependent: true,
+				__peerbitCanAppendAlreadyValidated: true,
+			};
+			if (route === "facts") {
+				const facts = await Promise.all(
+					entries.map(async (entry) => ({
+						hash: entry.hash,
+						meta: entry.meta,
+						bytes: (await sourceStore.get(entry.hash))!,
+						byteLength: entry.size,
+						getShallowEntry: (head = true) => entry.toShallow(head),
+						materializeEntry: () => entry,
+					})),
+				);
+				expect(await target["joinPreparedAppendFactsBatch"](facts, options)).to
+					.be.true;
+			} else {
+				const prepared = await Promise.all(
+					entries.map((entry) =>
+						Entry.fromMultihash<Uint8Array>(sourceStore, entry.hash),
+					),
+				);
+				await target.join(prepared, options);
+			}
+			expect(target.length).to.equal(3);
+			expect(
+				(await target.getHeads().all()).map((entry) => entry.hash),
+			).to.deep.equal([head.hash]);
+		});
+
 		for (const duplicate of ["during planning", "within input"] as const) {
 			it(`counts and publishes each hash once for overlapping ${route} ${duplicate}`, async () => {
 				const changed: string[] = [];

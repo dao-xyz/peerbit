@@ -1,0 +1,168 @@
+import { deserialize, serialize } from "@dao-xyz/borsh";
+import {
+	ExchangeHeadsMessage,
+	RawExchangeHeadsMessage,
+} from "@peerbit/shared-log";
+import { expect } from "chai";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Peerbit } from "peerbit";
+import { createRustPeerbitOptions } from "peerbit/rust";
+import sinon from "sinon";
+import {
+	FsDocument,
+	FsProjection,
+	FsStore,
+	projectFsDocument,
+} from "../benchmark/shared-fs-fixture.js";
+
+describe("batched exchange of repeated file writes", () => {
+	const id = "name:/a";
+	const args = {
+		replicate: { offset: 0, factor: 1 },
+		timeUntilRoleMaturity: 0,
+		nativeGraph: true,
+		canPerform: async () => true,
+		index: { type: FsProjection, transform: projectFsDocument },
+	};
+	const local = { local: true, remote: false } as const;
+	const snapshot = async ({ docs }: FsStore) => {
+		const projected = await docs.index.get(id, { ...local, resolve: false });
+		return {
+			entries: docs.log.log.length,
+			heads: (await docs.log.log.getHeads().all()).map((head) => head.hash),
+			indexedHead: projected?.__context.head,
+			created: projected?.__context.created,
+			modified: projected?.__context.modified,
+			projection: projected?.chunkRefs,
+			resolved: (await docs.get(id, local))?.chunkRefs,
+		};
+	};
+
+	// Serialize one real multi-hash transfer without a network: no
+	// coalescing timer or competing repair can split or mask the frame.
+	const transfer = async (
+		source: FsStore,
+		target: FsStore,
+		hashes: string[],
+		raw: boolean,
+	) => {
+		const sender = source.docs.log;
+		const from = source.node.identity.publicKey;
+		const frames: string[][] = [];
+		const sandbox = sinon.createSandbox();
+		try {
+			sandbox.stub(sender as any, "peerSupportsRawExchangeHeads").returns(raw);
+			sandbox.stub(sender.rpc, "send").callsFake(async (message) => {
+				expect(message).instanceOf(
+					raw ? RawExchangeHeadsMessage : ExchangeHeadsMessage,
+				);
+				const decoded = raw
+					? deserialize(serialize(message), RawExchangeHeadsMessage)
+					: deserialize(serialize(message), ExchangeHeadsMessage);
+				frames.push(
+					decoded.heads.map((head) =>
+						"hash" in head ? head.hash : head.entry.hash,
+					),
+				);
+				await target.docs.log.onMessage(decoded, { from } as any);
+			});
+			await sender["pushEntryHashChunk"](
+				target.node.identity.publicKey.hashcode(),
+				hashes,
+				{},
+				() => true,
+			);
+			expect(frames).deep.equal([hashes]);
+		} finally {
+			sandbox.restore();
+		}
+	};
+
+	for (const receiver of ["JS", "native"] as const) {
+		for (const order of ["raw oldest first", "raw newest first", "plain"]) {
+			it(`keeps the file tip and projection offline (${receiver}, ${order})`, async () => {
+				const raw = order !== "plain";
+				const sync = { rawExchangeHeads: raw };
+				const replica = {
+					args: {
+						...args,
+						sync,
+						nativeBackbone:
+							receiver === "native" ? { optional: false } : (false as const),
+						strictHistory: order === "raw newest first",
+					},
+				};
+				const directory = await mkdtemp(
+					join(tmpdir(), "peerbit-fs-overwrite-"),
+				);
+				const createReader = () =>
+					Peerbit.create({
+						directory,
+						...(receiver === "native" ? createRustPeerbitOptions() : {}),
+					});
+				let writer: Peerbit | undefined;
+				let reader: Peerbit | undefined;
+				try {
+					writer = await Peerbit.create();
+					reader = await createReader();
+					const source = await writer.open(new FsStore(), {
+						args: { ...args, sync },
+					});
+					const target = await reader.open(source.clone(), replica);
+					expect(!!target.docs.log["_nativeBackbone"]).equal(
+						receiver === "native",
+					);
+					const clone = source.clone();
+					const changes: string[] = [];
+					target.docs.events.addEventListener("change", ({ detail }) => {
+						for (const added of detail.added)
+							changes.push(added.__context.head);
+					});
+					const { entries } = await source.docs.putMany(
+						["v1", "v2", "v3"].map(
+							(version) =>
+								new FsDocument({ id, kind: "name", chunkRefs: [version] }),
+						),
+						{ target: "none", replicate: false },
+					);
+					const tip = entries[2]!.hash;
+					expect(entries[1]!.meta.next).deep.equal([entries[0]!.hash]);
+					expect(entries[2]!.meta.next).deep.equal([entries[1]!.hash]);
+
+					const hashes = entries.map(({ hash }) => hash);
+					await transfer(
+						source,
+						target,
+						order === "raw newest first" ? [...hashes].reverse() : hashes,
+						raw,
+					);
+					const received = await snapshot(target);
+					await writer.stop();
+					writer = undefined;
+					await reader.stop();
+					reader = await createReader();
+					const reopened = await snapshot(await reader.open(clone, replica));
+					const expected = {
+						entries: 3,
+						heads: [tip],
+						indexedHead: tip,
+						created: entries[0]!.meta.clock.timestamp.wallTime,
+						modified: entries[2]!.meta.clock.timestamp.wallTime,
+						projection: ["v3"],
+						resolved: ["v3"],
+					};
+					expect({ received, reopened }).deep.equal({
+						received: expected,
+						reopened: expected,
+					});
+					expect(changes).deep.equal(hashes);
+				} finally {
+					await Promise.allSettled([writer?.stop(), reader?.stop()]);
+					await rm(directory, { recursive: true, force: true });
+				}
+			});
+		}
+	}
+});

@@ -4994,8 +4994,9 @@ export class Log<T> {
 		const headsStartedAt = internalProfileStart(profile);
 		const heads: Map<string, boolean> = new Map();
 		for (const entry of entries) {
-			if (heads.has(entry.hash)) continue;
-			heads.set(entry.hash, true);
+			// A child may already have marked this entry as a non-head. Its
+			// own parents still need demoting, regardless of arrival order.
+			if (!heads.has(entry.hash)) heads.set(entry.hash, true);
 			const nexts =
 				options?.__peerbitBatchIndependent === true
 					? entry.meta.next
@@ -5159,10 +5160,7 @@ export class Log<T> {
 		if (hasAnyNext) {
 			heads = new Map();
 			for (const entry of entries) {
-				if (heads.has(entry.hash)) {
-					continue;
-				}
-				heads.set(entry.hash, true);
+				if (!heads.has(entry.hash)) heads.set(entry.hash, true);
 				for (const next of entry.meta.next) {
 					heads.set(next, false);
 				}
@@ -5486,6 +5484,8 @@ export class Log<T> {
 		const prepareStartedAt = internalProfileStart(profile);
 		const batchHashes = new Set(entries.map((entry) => entry.hash));
 		if (batchHashes.size !== entries.length) return false;
+		const needsAdmission =
+			!canAppendAlreadyValidated(options) && !!this._canAppend;
 		const headFlags: boolean[] = [];
 		for (const entry of entries) {
 			if (!entry.hash || !Entry.hasPreparedBlock(entry)) {
@@ -5493,6 +5493,15 @@ export class Log<T> {
 			}
 			entry.init(this);
 			if (entry.meta.type !== EntryType.APPEND) {
+				return false;
+			}
+			// Program admission and projection can depend on the committed
+			// parent. Use the recursive join before invoking any callback if
+			// this supposedly independent batch contains a dependency.
+			if (
+				needsAdmission &&
+				entry.meta.next.some((hash) => batchHashes.has(hash))
+			) {
 				return false;
 			}
 		}
