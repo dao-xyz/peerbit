@@ -30,6 +30,8 @@ export const MSG_PROVIDER_UNSUBSCRIBE = 38;
 export const MSG_PROVIDER_NOTIFY = 39;
 export const MSG_PARENT_PROBE_REQ = 40;
 export const MSG_PARENT_PROBE_REPLY = 41;
+export const MSG_PROVIDER_ANNOUNCE_BATCH = 42;
+export const MAX_PROVIDER_BATCH_KEYS = 64;
 
 export const JOIN_REJECT_NOT_ATTACHED = 1;
 export const JOIN_REJECT_NO_CAPACITY = 2;
@@ -924,6 +926,59 @@ export const encodeProviderAnnounce = (
 	return buf;
 };
 
+// A negotiated host envelope around the selected JS/native provider codec:
+// kind, first key, u8 total key count, remaining keys, then the unchanged
+// singleton TTL and address list. Keep the first key at the control offset.
+const MAX_PROVIDER_BATCH_BYTES = 8 * 1024;
+const MAX_PROVIDER_BATCH_ADDRS = 16;
+const MAX_PROVIDER_BATCH_TTL_MS = 120_000;
+
+const distinctProviderKeys = (keys: Uint8Array[]) => {
+	const seen = new Set<string>();
+	for (const key of keys) {
+		if (key?.length !== CONTROL_FRAME_CHANNEL_KEY_BYTES) return false;
+		// The provider directory identifies a namespace by its first 24 bytes.
+		const id = String.fromCharCode(...key.subarray(0, 24));
+		if (seen.has(id)) return false;
+		seen.add(id);
+	}
+	return true;
+};
+
+/** Return undefined when the caller must use individual announcements. */
+export const encodeProviderAnnounceBatch = (
+	codec: Pick<FanoutWireCodec, "encodeProviderAnnounce">,
+	keys: Uint8Array[],
+	ttlMs: number,
+	addrs: Multiaddr[],
+): Uint8Array | undefined => {
+	if (
+		keys.length < 2 ||
+		keys.length > MAX_PROVIDER_BATCH_KEYS ||
+		!distinctProviderKeys(keys) ||
+		!Number.isInteger(ttlMs) ||
+		ttlMs < 0 ||
+		ttlMs > MAX_PROVIDER_BATCH_TTL_MS ||
+		addrs.length > MAX_PROVIDER_BATCH_ADDRS
+	)
+		return;
+	let size = 2 + keys.length * CONTROL_FRAME_CHANNEL_KEY_BYTES + 5;
+	for (const addr of addrs) {
+		const length = addr.bytes.length;
+		size += 2 + length;
+		if (!length || size > MAX_PROVIDER_BATCH_BYTES) return;
+	}
+	const first = keys[0]!;
+	const single = codec.encodeProviderAnnounce(first, ttlMs, addrs);
+	const frame = new FrameWriter(
+		MSG_PROVIDER_ANNOUNCE_BATCH,
+		first,
+		size - CONTROL_FRAME_HEADER_BYTES,
+	).u8(keys.length);
+	for (let i = 1; i < keys.length; i++) frame.bytes(keys[i]!);
+	return frame.bytes(single.subarray(CONTROL_FRAME_HEADER_BYTES)).done();
+};
+
 export const encodeProviderQuery = (
 	namespaceKey: Uint8Array,
 	reqId: number,
@@ -1352,6 +1407,57 @@ export const decodeProviderAnnounce = (
 		ttlMs: readU32BE(data, 33),
 		addrs: decodeAddrList(data, 38, data[37]!),
 	};
+};
+
+export const decodeProviderAnnounceBatch = (
+	codec: Pick<FanoutWireCodec, "decodeProviderAnnounce">,
+	data: Uint8Array,
+): { keys: Uint8Array[]; ttlMs: number; addrs: Uint8Array[] } | undefined => {
+	if (
+		data[0] !== MSG_PROVIDER_ANNOUNCE_BATCH ||
+		data.length > MAX_PROVIDER_BATCH_BYTES ||
+		data.length <= CONTROL_FRAME_HEADER_BYTES
+	)
+		return;
+	const count = data[CONTROL_FRAME_HEADER_BYTES]!;
+	if (count < 2 || count > MAX_PROVIDER_BATCH_KEYS) return;
+	const tail = 2 + count * CONTROL_FRAME_CHANNEL_KEY_BYTES;
+	if (data.length < tail + 5) return;
+	const addrCount = data[tail + 4]!;
+	if (
+		addrCount > MAX_PROVIDER_BATCH_ADDRS ||
+		readU32BE(data, tail) > MAX_PROVIDER_BATCH_TTL_MS
+	)
+		return;
+	// Legacy decoders tolerate partial lists. Reject the entire envelope
+	// before passing anything to the directory, even if only its tail is bad.
+	let end = tail + 5;
+	for (let i = 0; i < addrCount; i++) {
+		if (end + 2 > data.length) return;
+		const length = readU16BE(data, end);
+		end += 2 + length;
+		if (!length || end > data.length) return;
+	}
+	if (end !== data.length) return;
+	const keys = [data.subarray(1, CONTROL_FRAME_HEADER_BYTES)];
+	for (
+		let offset = CONTROL_FRAME_HEADER_BYTES + 1;
+		offset < tail;
+		offset += CONTROL_FRAME_CHANNEL_KEY_BYTES
+	)
+		keys.push(data.subarray(offset, offset + CONTROL_FRAME_CHANNEL_KEY_BYTES));
+	if (!distinctProviderKeys(keys)) return;
+	// The directory can retain the address views. Don't pin the key vector.
+	const single = new FrameWriter(
+		MSG_PROVIDER_ANNOUNCE,
+		keys[0]!,
+		data.length - tail,
+	)
+		.bytes(data.subarray(tail))
+		.done();
+	const decoded = codec.decodeProviderAnnounce(single);
+	if (!decoded || decoded.addrs.length !== addrCount) return;
+	return { keys, ...decoded };
 };
 
 export const decodeProviderQuery = (

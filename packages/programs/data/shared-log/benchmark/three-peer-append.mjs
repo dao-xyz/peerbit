@@ -1,6 +1,9 @@
 // From a built @peerbit/shared-log, run a fresh three-peer TCP mesh:
 //   node benchmark/three-peer-append.mjs log 128 3 0 3
 //   node benchmark/three-peer-append.mjs chain 128 1 40 3
+//   PEERBIT_SETUP_OFFSET_MS=35 node benchmark/three-peer-append.mjs chain 128 1 50 1
+// Use PEERBIT_SETUP_OFFSET_MS=serial to compare throughput on older builds
+// susceptible to repeated confirmation cancellation during concurrent setup.
 // Arguments: mode, entries per writer per burst, writers, added RTT (ms), bursts.
 // "log" = concurrent independent durable writes. "chain" = one ordinary
 // appendMany per burst; its local return is NOT a persisted acknowledgment.
@@ -31,7 +34,15 @@ assert(
 );
 assert([count, bursts, total].every((v) => Number.isSafeInteger(v) && v > 0));
 assert(Number.isFinite(rttMs) && rttMs >= 0);
-const config = { mode, count, writers, rttMs, bursts };
+const offset = process.env.PEERBIT_SETUP_OFFSET_MS ?? "0";
+const setupOffsetMs = offset === "serial" ? offset : Number(offset);
+assert(
+	setupOffsetMs === "serial" ||
+		(Number.isInteger(setupOffsetMs) &&
+			setupOffsetMs >= 0 &&
+			setupOffsetMs <= 2000),
+);
+const config = { mode, count, writers, rttMs, bursts, setupOffsetMs };
 const host = "127.0.0.1";
 const setupWaitMs = 30_000;
 const value = (i) => String(i).padEnd(1024, "x");
@@ -174,6 +185,16 @@ async function worker() {
 			.getConnections()
 			.map((c) => Ed25519PublicKey.fromPeerId(c.remotePeer));
 	let counters, expectedPeers;
+	const fanout = node.services.fanout;
+	let initialProviders;
+	const sampleQueue = () => {
+		if (!counters) return;
+		const stats = counters.stats;
+		stats.peakFanoutQueuedBytes = Math.max(
+			stats.peakFanoutQueuedBytes ?? 0,
+			fanout.getQueuedBytes(),
+		);
+	};
 	// Gauges survive a burst boundary if a previous publish is still pending.
 	const historyInFlight = { frames: 0, bytes: 0 };
 	const checkTopology = () => {
@@ -186,6 +207,7 @@ async function worker() {
 		return peers;
 	};
 	const setup = async (ids) => {
+		const start = performance.now();
 		expectedPeers = new Set(ids.filter((id) => id !== identity));
 		for (const key of checkTopology()) {
 			await log.waitForReplicator(key, { roleAge: 0, timeout: setupWaitMs });
@@ -194,6 +216,9 @@ async function worker() {
 			});
 		}
 		assert.deepEqual(await log.getReplicators(), new Set(ids));
+		const readyMs = elapsed(start);
+		for (const peer of fanout.peers.values())
+			peer.addEventListener("queue:outbound", sampleQueue);
 		// Count actual request invocations, not logical per-append profile events.
 		const request = log.rpc.request.bind(log.rpc);
 		log.rpc.request = (message, options) => {
@@ -274,6 +299,7 @@ async function worker() {
 			}
 			return receive(message, context);
 		};
+		return readyMs;
 	};
 
 	const write = async (offset) => {
@@ -338,6 +364,8 @@ async function worker() {
 		setup,
 		reset: () => {
 			counters = measureBurst(historyInFlight);
+			initialProviders = { ...fanout.getProviderControlMetrics() };
+			sampleQueue();
 		},
 		run: async ({ index, burst }) => {
 			const target = (burst + 1) * count * writers;
@@ -355,6 +383,11 @@ async function worker() {
 		stats: () => {
 			checkTopology();
 			const stats = counters.finish();
+			const providers = fanout.getProviderControlMetrics();
+			stats.providerControlFrames =
+				providers.controlSends - initialProviders.controlSends;
+			stats.providerControlBytes =
+				providers.controlBytesSent - initialProviders.controlBytesSent;
 			counters = undefined;
 			return stats;
 		},
@@ -514,6 +547,7 @@ async function main() {
 	const results = [];
 	const hashes = [];
 	let ids;
+	const readyMs = [];
 	const phase = async (run) => {
 		const nodes = [];
 		const all = (method, arg) =>
@@ -542,7 +576,16 @@ async function main() {
 					await nodes[a].call("dial", address);
 				}
 				await all("open");
-				await all("setup", ids);
+				if (setupOffsetMs === "serial") {
+					for (const node of nodes) readyMs.push(await node.call("setup", ids));
+				} else {
+					await Promise.all(
+						nodes.map(async (node, i) => {
+							if (i && setupOffsetMs) await delay(i * setupOffsetMs);
+							readyMs[i] = await node.call("setup", ids);
+						}),
+					);
+				}
 				await delay(400 + rttMs);
 				for (let burst = 0; burst < bursts; burst++) {
 					await all("reset");
@@ -596,7 +639,7 @@ async function main() {
 		const timeouts = results
 			.flatMap((r) => r.runs)
 			.reduce((sum, r) => sum + (r.timeouts ?? 0), 0);
-		console.log(JSON.stringify({ config, results, verify, timeouts }));
+		console.log(JSON.stringify({ config, readyMs, results, verify, timeouts }));
 		if (timeouts) process.exitCode = 1;
 	} catch (error) {
 		console.error(JSON.stringify({ config, results, error: String(error) }));

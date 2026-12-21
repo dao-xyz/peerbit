@@ -30,6 +30,7 @@ import {
 	JOIN_REJECT_NOT_ATTACHED,
 	JOIN_REJECT_REDIRECT_ADDR_MAX,
 	JOIN_REJECT_REDIRECT_MAX,
+	MAX_PROVIDER_BATCH_KEYS,
 	MSG_DATA,
 	MSG_END,
 	MSG_FETCH_REQ,
@@ -42,6 +43,7 @@ import {
 	MSG_PARENT_PROBE_REPLY,
 	MSG_PARENT_PROBE_REQ,
 	MSG_PROVIDER_ANNOUNCE,
+	MSG_PROVIDER_ANNOUNCE_BATCH,
 	MSG_PROVIDER_NOTIFY,
 	MSG_PROVIDER_QUERY,
 	MSG_PROVIDER_REPLY,
@@ -73,6 +75,8 @@ import {
 	type ProviderEntry,
 	type TrackerEntry,
 	clampU16,
+	decodeProviderAnnounceBatch,
+	encodeProviderAnnounceBatch,
 	readU32BE,
 	tsFanoutWireCodec,
 	writeU32BE,
@@ -905,7 +909,19 @@ const PROVIDER_NAMESPACE_NAME_MAX_ENTRIES = 16_384;
 const INGRESS_BUCKETS_MIN_ENTRIES = 64;
 const INGRESS_BUCKETS_PER_CHILD = 4;
 
-const FANOUT_PROTOCOLS = ["/peerbit/fanout-tree/0.5.0"];
+const PROVIDER_BATCH_PROTOCOL = "/peerbit/fanout-tree/0.6.0";
+const FANOUT_PROTOCOLS = [PROVIDER_BATCH_PROTOCOL, "/peerbit/fanout-tree/0.5.0"];
+
+// During reconnect a PeerStreams can write to several streams at once.
+// Its original protocol need not match any current outbound stream.
+const supportsProviderBatch = (peer?: PeerStreams) => {
+	if (!peer?.isWritable || peer.isClosed) return false;
+	const streams = peer.rawOutboundStreams;
+	return (
+		!!streams?.length &&
+		streams.every((stream) => stream.protocol === PROVIDER_BATCH_PROTOCOL)
+	);
+};
 
 const ID_PREFIX = Uint8Array.from([0x46, 0x4f, 0x55, 0x54]); // "FOUT"
 
@@ -1417,6 +1433,7 @@ const isDataId = (id: Uint8Array) =>
 
 const isProviderControlKind = (kind: number) =>
 	kind === MSG_PROVIDER_ANNOUNCE ||
+	kind === MSG_PROVIDER_ANNOUNCE_BATCH ||
 	kind === MSG_PROVIDER_QUERY ||
 	kind === MSG_PROVIDER_REPLY ||
 	kind === MSG_PROVIDER_SUBSCRIBE ||
@@ -1434,8 +1451,11 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 	>();
 	// Provider control frames are keyed per provider namespace (often per block),
 	// which no channel metrics lookup can address, so they share one aggregate.
-	private readonly providerControlMetrics: InternalFanoutTreeChannelMetrics =
-		createEmptyMetrics();
+	private readonly providerControlMetrics = {
+		...createEmptyMetrics(),
+		// Count accepted keys independently of physical control frames.
+		providerAnnouncementsReceived: 0,
+	};
 	// Per peer, since it last answered a join request in time: consecutive
 	// join-request windows that timed out, how many of the latest ones were
 	// silent, and when the latest one was counted (see noteJoinTimeout).
@@ -1910,10 +1930,8 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 	}
 
 	/**
-	 * Announce multiple provider namespaces using the existing single-namespace
-	 * wire frame. Bootstrap discovery is shared across the batch and sends are
-	 * bounded, so released trackers and readers remain compatible without one
-	 * bootstrap lookup or unbounded promise per namespace.
+	 * Share one bootstrap lookup and consume at most one frame of keys at a
+	 * time. Older or unconfirmed trackers get bounded singleton sends.
 	 */
 	public async announceProviders(
 		namespaces: Iterable<string>,
@@ -1967,49 +1985,67 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 						);
 			if (peers.length === 0 || signal.aborted) return;
 
-			const iterator = namespaces[Symbol.iterator]();
-			const firstNamespaces: string[] = [];
-			for (
-				let index = 0;
-				index < PROVIDER_BATCH_ANNOUNCE_CONCURRENCY;
-				index++
-			) {
-				const next = iterator.next();
-				if (next.done) break;
-				firstNamespaces.push(next.value);
-			}
-			if (firstNamespaces.length === 0) return;
-
 			const addrs = this.getSelfAnnounceAddrs();
 			let firstError: unknown;
 			let failureCount = 0;
-			const announce = async (firstNamespace: string) => {
-				let namespace = firstNamespace;
-				for (;;) {
-					if (signal.aborted) return;
-					try {
-						const id = this.getProviderNamespaceId(namespace);
-						const bytes = this.codec.encodeProviderAnnounce(
-							id.key,
-							ttlMs,
-							addrs,
-						);
-						// The signal also ends a send that waits for queue capacity, so
-						// a caller that stops (such as a closing block store) never
-						// waits for a congested tracker.
-						await this._sendControlMany(peers, bytes, signal);
-					} catch (error) {
-						failureCount++;
-						firstError ??= error;
-					}
-					const next = iterator.next();
-					if (next.done) return;
-					namespace = next.value;
-				}
+			const failed = (error: unknown, count = 1) => {
+				failureCount += count;
+				firstError ??= error;
 			};
-			await Promise.all(
-				firstNamespaces.map((namespace) => announce(namespace)),
-			);
+			const announce = async (keys: Uint8Array[]) => {
+				const fallback = new Set<string>();
+				const capable = peers.filter((hash) => {
+					if (keys.length > 1 && supportsProviderBatch(this.peers.get(hash)))
+						return true;
+					fallback.add(hash);
+					return false;
+				});
+				const batch = capable.length
+					? encodeProviderAnnounceBatch(this.codec, keys, ttlMs, addrs)
+					: undefined;
+				if (batch) {
+					try {
+						await this._sendControlMany(capable, batch, signal, fallback);
+					} catch (error) {
+						failed(error, keys.length);
+					}
+				}
+				const singles = batch ? [...fallback] : peers;
+				if (!singles.length || signal.aborted) return;
+				let next = 0;
+				const worker = async () => {
+					while (!signal.aborted && next < keys.length) {
+						const key = keys[next++]!;
+						try {
+							const bytes = this.codec.encodeProviderAnnounce(key, ttlMs, addrs);
+							await this._sendControlMany(singles, bytes, signal);
+						} catch (error) {
+							failed(error);
+						}
+					}
+				};
+				await Promise.all(
+					Array.from(
+						{ length: Math.min(keys.length, PROVIDER_BATCH_ANNOUNCE_CONCURRENCY) },
+						worker,
+					),
+				);
+			};
+			let keys: Uint8Array[] = [];
+			for (const namespace of namespaces) {
+				if (signal.aborted) break;
+				try {
+					keys.push(this.getProviderNamespaceId(namespace).key);
+				} catch (error) {
+					failed(error);
+				}
+				if (keys.length === MAX_PROVIDER_BATCH_KEYS) {
+					await announce(keys);
+					keys = [];
+					if (signal.aborted) break;
+				}
+			}
+			if (keys.length && !signal.aborted) await announce(keys);
 			if (failureCount === 1) throw firstError;
 			if (failureCount > 1) {
 				throw new AggregateError(
@@ -4224,7 +4260,9 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 	 *
 	 * @internal
 	 */
-	public getProviderControlMetrics(): FanoutTreeChannelMetrics {
+	public getProviderControlMetrics(): FanoutTreeChannelMetrics & {
+		providerAnnouncementsReceived: number;
+	} {
 		return this.providerControlMetrics;
 	}
 
@@ -4302,6 +4340,7 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 				m.controlBytesSentJoin += sentBytes;
 				break;
 			case MSG_PROVIDER_ANNOUNCE:
+			case MSG_PROVIDER_ANNOUNCE_BATCH:
 			case MSG_PROVIDER_QUERY:
 			case MSG_PROVIDER_REPLY:
 			case MSG_PROVIDER_SUBSCRIBE:
@@ -4380,6 +4419,7 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 				m.controlBytesReceivedJoin += bytesReceived;
 				break;
 			case MSG_PROVIDER_ANNOUNCE:
+			case MSG_PROVIDER_ANNOUNCE_BATCH:
 			case MSG_PROVIDER_QUERY:
 			case MSG_PROVIDER_REPLY:
 			case MSG_PROVIDER_SUBSCRIBE:
@@ -4513,6 +4553,7 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 		to: string[],
 		bytes: Uint8Array,
 		signal?: AbortSignal,
+		fallback?: Set<string>,
 	) {
 		if (to.length === 0) return true;
 		const streams = to
@@ -4524,7 +4565,7 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 			throw new AbortError("fanout control service stopped");
 		}
 		if (signal?.aborted) return false;
-		this.recordControlSend(bytes, streams.length);
+		if (!fallback) this.recordControlSend(bytes, streams.length);
 		const message = await this.createMessage(bytes, {
 			mode: new AnyWhere(),
 			priority: CONTROL_PRIORITY,
@@ -4533,13 +4574,60 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 			throw new AbortError("fanout control service stopped");
 		}
 		if (signal?.aborted) return false;
+		// Keep DirectStream's signing, target filtering and node queue limits.
+		// Only the final peer admission differs for a negotiated batch.
+		const targets = fallback
+			? streams.map((stream) => this.batchTarget(stream, bytes, fallback))
+			: streams;
 		return this.publishMessageMaybe(
 			this.publicKey,
 			message,
-			streams,
+			targets,
 			undefined,
 			signal,
 		);
+	}
+
+	protected override async waitForPeerWrite(
+		stream: PeerStreams,
+		bytes: Uint8Array | Uint8ArrayList,
+		priority = 0,
+		signal?: AbortSignal,
+	) {
+		// The seen-cache check can yield before node queue admission. Do not
+		// register a capacity waiter after its cancellation already fired.
+		if (signal?.aborted) throw new AbortError("Cancelled fanout write");
+		return super.waitForPeerWrite(stream, bytes, priority, signal);
+	}
+
+	private batchTarget(
+		stream: PeerStreams,
+		frame: Uint8Array,
+		fallback: Set<string>,
+	): PeerStreams {
+		const hash = stream.publicKey.hashcode();
+		// A send-local view, never patch a shared PeerStreams. A reconnect
+		// may change protocol during signing or a node capacity wait. Check
+		// and enqueue synchronously; if congested let the legacy path wait
+		// for peer capacity instead of retrying a batch on a new stream.
+		const target: PeerStreams = Object.create(stream);
+		target.waitForWrite = async (bytes, priority = 0, signal) => {
+			if (signal?.aborted || this.stopping || !this.started) return;
+			if (this.peers.get(hash) === stream && supportsProviderBatch(stream)) {
+				try {
+					stream.write(bytes, priority);
+				} catch {
+					// No outbound accepted the frame. Let the usual singleton
+					// sends handle failure without racing the other targets.
+					fallback.add(hash);
+					return;
+				}
+				this.recordControlSend(frame, 1);
+				return;
+			}
+			fallback.add(hash);
+		};
+		return target;
 	}
 
 	private refillUploadTokens(ch: ChannelState, now = Date.now()) {
@@ -8510,12 +8598,7 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 			kind === MSG_TRACKER_FEEDBACK ||
 			kind === MSG_PARENT_PROBE_REQ ||
 			kind === MSG_PARENT_PROBE_REPLY ||
-			kind === MSG_PROVIDER_ANNOUNCE ||
-			kind === MSG_PROVIDER_QUERY ||
-			kind === MSG_PROVIDER_REPLY ||
-			kind === MSG_PROVIDER_SUBSCRIBE ||
-			kind === MSG_PROVIDER_UNSUBSCRIBE ||
-			kind === MSG_PROVIDER_NOTIFY
+			isProviderControlKind(kind)
 		) {
 			if (data.length < 1 + 32) return false;
 			const channelKey = data.subarray(1, 33);
@@ -8699,14 +8782,21 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 				return true;
 			}
 
-			if (kind === MSG_PROVIDER_ANNOUNCE) {
-				const decoded = this.codec.decodeProviderAnnounce(data);
+			if (
+				kind === MSG_PROVIDER_ANNOUNCE ||
+				kind === MSG_PROVIDER_ANNOUNCE_BATCH
+			) {
+				const batch =
+					kind === MSG_PROVIDER_ANNOUNCE_BATCH
+						? decodeProviderAnnounceBatch(this.codec, data)
+						: undefined;
+				const decoded =
+					kind === MSG_PROVIDER_ANNOUNCE
+						? this.codec.decodeProviderAnnounce(data)
+						: batch;
 				if (!decoded) return false;
-				const providerId = this.getProviderNamespaceIdFromKey(
-					channelKey,
-					suffixKey,
-				);
 				const { ttlMs, addrs } = decoded;
+				const lifetime = this.closeController.signal;
 
 				if (addrs.length === 0) {
 					try {
@@ -8727,44 +8817,40 @@ export class FanoutTree extends DirectStream<FanoutTreeEvents> {
 					}
 				}
 
-				let byPeer = this.providerBySuffixKey.get(suffixKey);
-				if (!byPeer) {
-					byPeer = new Map<string, ProviderEntry>();
-					this.providerBySuffixKey.set(suffixKey, byPeer);
-				}
-
+				const keys = batch?.keys ?? [channelKey];
 				const now = Date.now();
-				this.touchProviderNamespace(suffixKey, now);
 				const ttl = Math.min(ttlMs, 120_000);
-				if (ttl === 0) {
-					byPeer.delete(fromHash);
-					this.pruneProviderNamespaceIfEmpty(suffixKey);
+				for (const key of keys) {
+					if (lifetime.aborted) return false;
+					const providerId = this.getProviderNamespaceIdFromKey(key);
+					const id = providerId.suffixKey;
+					this.providerControlMetrics.providerAnnouncementsReceived++;
+					let byPeer = this.providerBySuffixKey.get(id);
+					if (ttl === 0) {
+						byPeer?.delete(fromHash);
+					} else {
+						if (!byPeer) {
+							byPeer = new Map<string, ProviderEntry>();
+							this.providerBySuffixKey.set(id, byPeer);
+						}
+						this.touchProviderNamespace(id, now);
+						// LRU by announce freshness, with a hard per-namespace cap.
+						byPeer.delete(fromHash);
+						byPeer.set(fromHash, { hash: fromHash, addrs, expiresAt: now + ttl });
+						while (byPeer.size > PROVIDER_DIRECTORY_MAX_ENTRIES) {
+							const oldest = byPeer.keys().next().value;
+							if (!oldest) break;
+							byPeer.delete(oldest);
+						}
+					}
+					this.pruneProviderNamespaceIfEmpty(id);
 					this.emitProviderUpdate(
 						providerId,
 						this.getProviderCandidatesFromCache(providerId, { now }),
 					);
-					await this.publishProviderWatchUpdate(providerId);
-					return true;
+					if (this.providerWatchersBySuffixKey.has(id))
+						await this.publishProviderWatchUpdate(providerId);
 				}
-
-				// LRU by announce freshness, with a hard per-namespace cap.
-				byPeer.delete(fromHash);
-				byPeer.set(fromHash, {
-					hash: fromHash,
-					addrs,
-					expiresAt: now + ttl,
-				});
-				while (byPeer.size > PROVIDER_DIRECTORY_MAX_ENTRIES) {
-					const oldest = byPeer.keys().next().value as string | undefined;
-					if (!oldest) break;
-					byPeer.delete(oldest);
-				}
-				this.pruneProviderNamespaceIfEmpty(suffixKey);
-				this.emitProviderUpdate(
-					providerId,
-					this.getProviderCandidatesFromCache(providerId, { now }),
-				);
-				await this.publishProviderWatchUpdate(providerId);
 				return true;
 			}
 

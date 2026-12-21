@@ -5,11 +5,29 @@ import { expect } from "chai";
 import pDefer from "p-defer";
 import sinon from "sinon";
 import {
+	MAX_PROVIDER_BATCH_KEYS,
 	MSG_PROVIDER_ANNOUNCE,
+	MSG_PROVIDER_ANNOUNCE_BATCH,
 	MSG_PROVIDER_SUBSCRIBE,
 	MSG_PROVIDER_UNSUBSCRIBE,
 } from "../src/fanout-tree-codec.js";
 import { FanoutTree } from "../src/fanout-tree.js";
+
+const receivedAnnouncements = (
+	sandbox: sinon.SinonSandbox,
+	tracker: FanoutTree,
+) => {
+	const receive = sandbox.spy(tracker, "onDataMessage");
+	return () =>
+		receive
+			.getCalls()
+			.map(({ args }) => args[2].data?.[0])
+			.filter(
+				(kind) =>
+					kind === MSG_PROVIDER_ANNOUNCE ||
+					kind === MSG_PROVIDER_ANNOUNCE_BATCH,
+			);
+};
 
 describe("fanout provider discovery", () => {
 	it("does not materialize a provider batch without bootstrap trackers", async () => {
@@ -134,28 +152,49 @@ describe("fanout provider discovery", () => {
 		}
 	});
 
-	it("announces a wire-compatible batch of provider namespaces", async function () {
+	it("discovers every namespace in a full negotiated batch and a singleton remainder", async function () {
 		this.timeout(20_000);
 
-		const session = await InMemorySession.disconnected<{ fanout: FanoutTree }>(3, {
-			basePort: 47_200,
-			services: {
-				fanout: (c) => new FanoutTree(c, { connectionManager: false }),
+		const session = await InMemorySession.disconnected<{ fanout: FanoutTree }>(
+			3,
+			{
+				basePort: 47_200,
+				services: {
+					fanout: (c) => new FanoutTree(c, { connectionManager: false }),
+				},
 			},
-		});
+		);
 
+		const sandbox = sinon.createSandbox();
 		try {
 			const trackerAddr = session.peers[0]!.getMultiaddrs();
+			const tracker = session.peers[0]!.services.fanout;
+			const received = receivedAnnouncements(sandbox, tracker);
 			const provider = session.peers[1]!.services.fanout;
 			const consumer = session.peers[2]!.services.fanout;
 			provider.setBootstraps(trackerAddr);
 			consumer.setBootstraps(trackerAddr);
 
-			const namespaces = ["provider-batch-a", "provider-batch-b"];
+			const namespaces = Array.from(
+				{ length: MAX_PROVIDER_BATCH_KEYS + 1 },
+				(_, i) => `provider-batch-${i}`,
+			);
 			await provider.announceProviders(namespaces, {
-				ttlMs: 10_000,
 				bootstrapMaxPeers: 1,
 			});
+			const streams = provider.peers.get(
+				tracker.publicKeyHash,
+			)!.rawOutboundStreams;
+			expect(streams).not.to.be.empty;
+			for (const stream of streams) {
+				expect(stream.protocol).to.equal("/peerbit/fanout-tree/0.6.0");
+			}
+			await waitForResolved(() =>
+				expect(received()).to.have.members([
+					MSG_PROVIDER_ANNOUNCE_BATCH,
+					MSG_PROVIDER_ANNOUNCE,
+				]),
+			);
 
 			const expected = provider.publicKeyHash;
 			const discovered = new Set<string>();
@@ -175,6 +214,261 @@ describe("fanout provider discovery", () => {
 
 			expect([...discovered]).to.have.members(namespaces);
 		} finally {
+			sandbox.restore();
+			await session.stop();
+		}
+	});
+
+	it("sends individual announcements only to trackers without unambiguous batch support", async () => {
+		const session = await InMemorySession.disconnected<{ fanout: FanoutTree }>(
+			3,
+			{
+				basePort: 47_210,
+				services: {
+					fanout: (c) => new FanoutTree(c, { connectionManager: false }),
+				},
+			},
+		);
+		const sandbox = sinon.createSandbox();
+		try {
+			const [writer, modern, other] = session.peers;
+			await session.connectFully([
+				[writer, modern],
+				[writer, other],
+			]);
+			const provider = writer.services.fanout;
+			const trackers = [modern, other].map((p) => p.services.fanout);
+			await provider.waitFor(
+				trackers.map((t) => t.publicKeyHash),
+				{ target: "neighbor" },
+			);
+			provider.setBootstraps([
+				...modern.getMultiaddrs(),
+				...other.getMultiaddrs(),
+			]);
+			const [batched, singles] = trackers.map((t) =>
+				receivedAnnouncements(sandbox, t),
+			);
+			// Only override the capability view. Actual writes, delivery and
+			// tracker updates still run on the connected in-memory streams.
+			const peer = provider.peers.get(other.services.fanout.publicKeyHash)!;
+			const legacy = "/peerbit/fanout-tree/0.5.0";
+			const cases = [
+				[legacy],
+				["/peerbit/fanout-tree/0.6.0", legacy],
+				[undefined],
+				[],
+			];
+			let protocols: (string | undefined)[] = [];
+			sandbox
+				.stub(peer, "rawOutboundStreams")
+				.get(() => protocols.map((protocol) => ({ protocol })));
+			for (const [i, values] of cases.entries()) {
+				protocols = values;
+				await provider.announceProviders([`a-${i}`, `b-${i}`]);
+			}
+			// Downgrade after publish selected both peers, just before the write.
+			protocols = ["/peerbit/fanout-tree/0.6.0"];
+			const publish = sandbox.spy(provider, "publishMessageMaybe");
+			let downgraded = false;
+			const write = sandbox
+				.stub(provider as any, "waitForPeerWrite")
+				.callsFake((...args: unknown[]): Promise<void> => {
+					const message = publish.lastCall?.args[1] as
+						| { data?: Uint8Array }
+						| undefined;
+					if (
+						message?.data?.[0] === MSG_PROVIDER_ANNOUNCE_BATCH &&
+						(args[0] as typeof peer).publicKey.equals(peer.publicKey)
+					) {
+						protocols = [legacy];
+						downgraded = true;
+					}
+					return write.wrappedMethod.apply(provider, args);
+				});
+			await provider.announceProviders(["downgrade-a", "downgrade-b"]);
+			expect(downgraded).to.equal(true);
+			await waitForResolved(() => {
+				expect(batched()).to.deep.equal(
+					Array(cases.length + 1).fill(MSG_PROVIDER_ANNOUNCE_BATCH),
+				);
+				expect(singles()).to.deep.equal(
+					Array((cases.length + 1) * 2).fill(MSG_PROVIDER_ANNOUNCE),
+				);
+			});
+		} finally {
+			sandbox.restore();
+			await session.stop();
+		}
+	});
+
+	it("rejects partial batches, recovers on reannounce and expires or withdraws every key", async () => {
+		const session = await InMemorySession.disconnected<{ fanout: FanoutTree }>(
+			2,
+			{
+				basePort: 47_230,
+				services: {
+					fanout: (c) => new FanoutTree(c, { connectionManager: false }),
+				},
+			},
+		);
+		const sandbox = sinon.createSandbox();
+		try {
+			const tracker = session.peers[0]!.services.fanout;
+			const provider = session.peers[1]!.services.fanout;
+			provider.setBootstraps(session.peers[0]!.getMultiaddrs());
+			const keys = ["reannounce-a", "reannounce-b"];
+			const check = async (expected: string[]) => {
+				for (const key of keys)
+					expect(await tracker.queryProviders(key, { want: 1 })).to.deep.equal(
+						expected,
+					);
+			};
+			let dropped: Uint8Array | undefined;
+			const publish = sandbox
+				.stub(provider, "publishMessageMaybe")
+				.callsFake(function (this: FanoutTree, ...args) {
+					const data = (args[1] as { data?: Uint8Array }).data;
+					if (!dropped && data?.[0] === MSG_PROVIDER_ANNOUNCE_BATCH) {
+						dropped = data;
+						return Promise.resolve(true);
+					}
+					return publish.wrappedMethod.apply(this, args);
+				});
+			await provider.announceProviders(keys);
+			expect(dropped).to.exist;
+			await check([]);
+
+			// Re-sign a truncated payload so the batch decoder must reject it.
+			const malformed = await provider.createMessage(dropped!.subarray(0, -1), {
+				mode: new AnyWhere(),
+			});
+			expect(
+				await tracker.onDataMessage(
+					provider.publicKey,
+					tracker.peers.get(provider.publicKeyHash)!,
+					malformed,
+					0,
+				),
+			).to.equal(false);
+			expect(
+				tracker.getProviderControlMetrics().providerAnnouncementsReceived,
+			).to.equal(0);
+			await check([]);
+
+			const present = () => check([provider.publicKeyHash]);
+			const ttlMs = 10_000;
+			await provider.announceProviders(keys, { ttlMs });
+			await waitForResolved(present);
+			const expiredAt = Date.now() + ttlMs + 1;
+			const afterExpiry = sandbox.stub(Date, "now").returns(expiredAt);
+			await check([]);
+			afterExpiry.restore();
+
+			await provider.announceProviders(keys);
+			await waitForResolved(present);
+			await provider.announceProviders(keys, { ttlMs: 0 });
+			await waitForResolved(() => check([]));
+		} finally {
+			sandbox.restore();
+			await session.stop();
+		}
+	});
+
+	it("does not enter a full node queue when cancelled during publication", async () => {
+		const session = await InMemorySession.disconnected<{ fanout: FanoutTree }>(
+			2,
+			{
+				basePort: 47_235,
+				services: {
+					fanout: (c) => new FanoutTree(c, { connectionManager: false }),
+				},
+			},
+		);
+		const sandbox = sinon.createSandbox();
+		try {
+			const provider = session.peers[1]!.services.fanout;
+			provider.setBootstraps(session.peers[0]!.getMultiaddrs());
+			await provider.announceProvider("ready");
+			const controller = new AbortController();
+			sandbox.stub(provider as any, "modifySeenCache").callsFake(async () => {
+				controller.abort();
+				return 0;
+			});
+			const queue = sandbox.stub(provider, "getQueuedBytes");
+			queue.onFirstCall().returns(Number.MAX_SAFE_INTEGER);
+			queue.returns(0);
+			await provider.announceProviders(["queued-a", "queued-b"], {
+				signal: controller.signal,
+			});
+			expect(controller.signal.aborted).to.equal(true);
+			expect(queue.called).to.equal(false);
+		} finally {
+			sandbox.restore();
+			await session.stop();
+		}
+	});
+
+	it("bounds iterator lookahead and cancels pending batch sends", async () => {
+		const session = await InMemorySession.disconnected<{ fanout: FanoutTree }>(
+			2,
+			{
+				basePort: 47_220,
+				services: {
+					fanout: (c) => new FanoutTree(c, { connectionManager: false }),
+				},
+			},
+		);
+		const sandbox = sinon.createSandbox();
+		const controller = new AbortController();
+		try {
+			const provider = session.peers[1]!.services.fanout;
+			provider.setBootstraps(session.peers[0]!.getMultiaddrs());
+			await provider.announceProvider("ready");
+			const held = pDefer<AbortSignal | undefined>();
+			const publish = sandbox
+				.stub(provider, "publishMessageMaybe")
+				.callsFake(function (this: FanoutTree, ...args) {
+					const [, message, , , signal] = args;
+					if (
+						(message as { data?: Uint8Array }).data?.[0] !==
+						MSG_PROVIDER_ANNOUNCE_BATCH
+					)
+						return publish.wrappedMethod.apply(this, args);
+					held.resolve(signal);
+					return new Promise<boolean>((resolve) => {
+						if (signal?.aborted) resolve(false);
+						else
+							signal?.addEventListener("abort", () => resolve(false), {
+								once: true,
+							});
+					});
+				});
+			let pulled = 0;
+			const namespaces = function* () {
+				while (pulled < 4096) yield `held-${pulled++}`;
+			};
+			const sending = provider.announceProviders(namespaces(), {
+				signal: controller.signal,
+			});
+			const signal = await Promise.race([
+				held.promise,
+				sending.then((): undefined => undefined),
+			]);
+			expect(signal).to.exist;
+			// No more than eight workers, each admitting at most one frame.
+			expect(pulled).to.be.within(
+				MAX_PROVIDER_BATCH_KEYS,
+				8 * MAX_PROVIDER_BATCH_KEYS,
+			);
+			const beforeAbort = pulled;
+			controller.abort();
+			await sending;
+			expect(signal!.aborted).to.equal(true);
+			expect(pulled).to.equal(beforeAbort);
+		} finally {
+			controller.abort();
+			sandbox.restore();
 			await session.stop();
 		}
 	});

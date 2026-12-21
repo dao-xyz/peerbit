@@ -65,13 +65,16 @@ describe("fanout memory bounds", () => {
 			});
 
 			const received = () =>
-				tracker.getProviderControlMetrics().controlReceives;
+				tracker.getProviderControlMetrics().providerAnnouncementsReceived;
 			const deadline = Date.now() + 30_000;
 			while (Date.now() < deadline && received() < count) {
 				await delay(100);
 			}
 
-			expect(received()).to.be.at.least(count);
+			expect(received()).to.equal(count);
+			expect(tracker.getProviderControlMetrics().controlReceives).to.equal(
+				Math.ceil(count / 64),
+			);
 			// Provider frames must not create per-namespace entries at all (the LRU
 			// cap alone would still allow DETACHED_METRICS_MAX_KEYS of them).
 			expect(internals(tracker).metricsBySuffixKey.size).to.be.below(100);

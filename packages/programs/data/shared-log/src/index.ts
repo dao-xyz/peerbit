@@ -19635,9 +19635,17 @@ export class SharedLog<
 						}
 					}
 				: undefined,
-			onPut: fanoutService ? announceBlockProvider : undefined,
+			// Publish the first hint immediately, then yield the background
+			// notification slot for one turn so independent appends can join
+			// the next bounded queue drain. No timer on the append path.
+			onPut: fanoutService
+				? async (cid, options) => {
+						await announceBlockProvider(cid, options);
+						await delay(0, { signal: options?.signal });
+					}
+				: undefined,
 			onPutMany: fanoutService
-				? (cids, options) => {
+				? async (cids, options) => {
 						// A renewable log-wide provider lease makes every CID in a
 						// stored batch discoverable to current readers. Appends of one
 						// block each that queued behind a running announcement arrive
@@ -19654,7 +19662,9 @@ export class SharedLog<
 								// ignore announce failures
 							}
 						}
-						return announceBlockProviders(cids, options);
+						await announceBlockProviders(cids, options);
+						if (options?.batch === false)
+							await delay(0, { signal: options.signal });
 					}
 				: undefined,
 		});
