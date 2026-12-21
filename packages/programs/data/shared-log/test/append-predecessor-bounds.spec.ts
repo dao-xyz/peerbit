@@ -2,12 +2,22 @@ import { AnyBlockStore } from "@peerbit/blocks";
 import { Ed25519Keypair } from "@peerbit/crypto";
 import { Log } from "@peerbit/log";
 import { expect } from "chai";
+import type { PeerSession } from "../src/peer-session.js";
+import {
+	HistoryWindowCredit,
+	captureAppendHistory,
+	historyWindow,
+} from "../src/sync/append-history.js";
 import {
 	MAX_APPEND_PREDECESSORS,
 	MAX_APPEND_PREDECESSOR_BYTES,
-	captureAppendChain,
 	prepareAppendPredecessors,
 } from "../src/sync/append-predecessors.js";
+import {
+	HISTORY_FRAME,
+	HistoryReceives,
+	preparePlainHistory,
+} from "../src/sync/history-receive.js";
 
 describe("append predecessor bounds", function () {
 	this.timeout(30_000);
@@ -40,13 +50,24 @@ describe("append predecessor bounds", function () {
 	};
 	const current = () => true;
 
-	it("captures complete batches up to the predecessor limit, never a suffix", async () => {
+	it("captures bounded contiguous windows with exactly one lookahead", async () => {
 		const added = await append(MAX_APPEND_PREDECESSORS + 2);
-		expect(captureAppendChain(added.slice(0, 1))).to.be.undefined;
-		expect(captureAppendChain(added.slice(0, -1))?.hashes).to.have.length(
-			MAX_APPEND_PREDECESSORS + 1,
+		expect(captureAppendHistory(added.slice(0, 1))).to.be.undefined;
+		const history = captureAppendHistory(added)!;
+		const first = historyWindow(history, history.start);
+		const second = historyWindow(history, history.start + history.window);
+		expect(first.hashes).to.have.length(MAX_APPEND_PREDECESSORS + 1);
+		expect(first.headHash).to.equal(second.hashes[0]);
+		expect([...first.hashes.slice(0, -1), ...second.hashes]).to.deep.equal(
+			added.map((a) => a.entry.hash),
 		);
-		expect(captureAppendChain(added)).to.be.undefined;
+		expect(captureAppendHistory([added[0]!, added[2]!])).to.be.undefined;
+	});
+
+	const captureAppendChain = (added: Awaited<ReturnType<typeof append>>) => ({
+		hashes: added.map(({ entry }) => entry.hash),
+		headHash: added.at(-1)!.entry.hash,
+		gid: added.at(-1)!.entry.meta.gid,
 	});
 
 	it("limits both stored bytes and the larger signed offer including hashes", async () => {
@@ -63,15 +84,16 @@ describe("append predecessor bounds", function () {
 		const blocks = await store.getMany([...chain.hashes]);
 		expect(await prepareAppendPredecessors(chain, blocks, current)).to.be
 			.undefined;
-		expect(captureAppendChain(await append(count, padding + 512))).to.be
+		expect(captureAppendHistory(await append(count, padding + 512))).to.be
 			.undefined;
 	});
 
 	it("uses the captured chain even if the caller changes the reported head", async () => {
 		const added = await append();
-		const chain = captureAppendChain(added)!;
+		const history = captureAppendHistory(added)!;
 		const tip = added[2]!.entry.hash;
 		added[2]!.entry.hash = added[0]!.entry.hash;
+		const chain = historyWindow(history, history.start);
 		const blocks = await store.getMany([...chain.hashes]);
 		const prepared = await prepareAppendPredecessors(chain, blocks, current);
 		expect(prepared?.head.hash).to.equal(tip);
@@ -102,5 +124,124 @@ describe("append predecessor bounds", function () {
 		const pending = prepareAppendPredecessors(chain, blocks, () => owned);
 		owned = false;
 		expect(await pending).to.be.undefined;
+	});
+
+	it("requires every hash from each captured sender and transport before advancing", async () => {
+		const credit = new HistoryWindowCredit("tip", 7);
+		const recipients = ["alice", "bob"].map((peer) => ({
+			peer,
+			peerSession: {} as PeerSession,
+			capabilitySession: 11n,
+			receiveEpoch: null,
+		}));
+		let ready = false;
+		const pending = credit.expect(recipients, ["a", "b"]).then(() => {
+			ready = true;
+		});
+		credit.confirm("alice", 11n, ["a", "b"]);
+		const alice = recipients[0]!;
+		expect(credit.covers("alice", alice)).to.be.true;
+		expect(credit.covers("alice", undefined)).to.be.false;
+		expect(credit.covers("alice", recipients[1])).to.be.false;
+		expect(credit.covers("alice", { ...alice, receiveEpoch: {} })).to.be.false;
+		expect(credit.covers("alice", { ...alice, capabilitySession: 12n })).to.be
+			.false;
+		credit.confirm("bob", 11n, ["b", "b"]);
+		credit.confirm("bob", 10n, ["a"]);
+		credit.confirm("alice", 11n, ["a"]);
+		await Promise.resolve();
+		expect(ready).to.be.false;
+		credit.confirm("bob", 11n, ["a"]);
+		await pending;
+		expect(credit.covers("alice", alice)).to.be.false;
+	});
+
+	it("reserves a published window for at most one matching direct successor", async () => {
+		const history = captureAppendHistory(await append())!;
+		const credit = new HistoryWindowCredit("tip", 7);
+		const target = {
+			peer: "alice",
+			peerSession: {} as PeerSession,
+			capabilitySession: 1n,
+			receiveEpoch: null,
+		};
+		const next = {
+			...history,
+			start: 1,
+			superseded: ["tip", ...history.superseded],
+		};
+		void credit.expect([target], ["a"]);
+		expect(credit.takeSuccessor(next, 7, [target])).to.be.undefined;
+		const settled = Promise.resolve(true);
+		credit.allowSuccessor(settled);
+		expect(credit.takeSuccessor(history, 7, [target])).to.be.undefined;
+		expect(credit.takeSuccessor({ ...next, start: 2 }, 7, [target])).to.be
+			.undefined;
+		expect(credit.takeSuccessor(next, 8, [target])).to.be.undefined;
+		expect(credit.takeSuccessor(next, 7, [])).to.be.undefined;
+		expect(credit.takeSuccessor(next, 7, [{ ...target, receiveEpoch: {} }])).to
+			.be.undefined;
+		expect(credit.takeSuccessor(next, 7, [target])).to.equal(settled);
+		expect(credit.takeSuccessor(next, 7, [target])).to.be.undefined;
+		credit.cancel();
+	});
+
+	it("waits only for matching in-flight parents and releases waiters on abort or completion", async () => {
+		const chain = captureAppendChain(await append());
+		const blocks = await store.getMany([...chain.hashes]);
+		const prepared = (await prepareAppendPredecessors(
+			chain,
+			blocks,
+			current,
+			true,
+		))!;
+		const receive = new HistoryReceives();
+		const session = {} as PeerSession;
+		const abort = new AbortController();
+		const frame = prepared.rawMessage!;
+		frame.reserved[0] |= HISTORY_FRAME;
+		const done = receive.begin(frame, session, 1n)!;
+		const parent = () => chain.hashes[1];
+		expect(
+			receive.waitForParent(
+				session,
+				1n,
+				() => {
+					throw new Error("metadata not decrypted yet");
+				},
+				abort.signal,
+			),
+		).to.be.undefined;
+		expect(receive.waitForParent({} as PeerSession, 1n, parent, abort.signal))
+			.to.be.undefined;
+		expect(receive.waitForParent(session, 2n, parent, abort.signal)).to.be
+			.undefined;
+		expect(
+			receive.waitForParent(session, 1n, () => chain.headHash, abort.signal),
+		).to.be.undefined;
+		const pending = receive.waitForParent(session, 1n, parent, abort.signal);
+		expect(pending).to.exist;
+		abort.abort();
+		await pending;
+		const again = receive.waitForParent(
+			session,
+			1n,
+			parent,
+			new AbortController().signal,
+		);
+		expect(again).to.exist;
+		done();
+		await again;
+		expect(
+			receive.waitForParent(session, 1n, parent, new AbortController().signal),
+		).to.be.undefined;
+		prepared.message.heads[0]!.entry.hash = chain.headHash;
+		let rejected = false;
+		try {
+			await preparePlainHistory(prepared.message.heads);
+		} catch {
+			rejected = true;
+		}
+		expect(rejected).to.be.true;
 	});
 });
