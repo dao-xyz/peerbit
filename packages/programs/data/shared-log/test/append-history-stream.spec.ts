@@ -1,4 +1,9 @@
 import { deserialize, serialize } from "@dao-xyz/borsh";
+import {
+	BlockRequest,
+	BlockResponse,
+	type RemoteBlocks,
+} from "@peerbit/blocks";
 import { SilentDelivery } from "@peerbit/stream-interface";
 import { TestSession } from "@peerbit/test-utils";
 import { waitForResolved } from "@peerbit/time";
@@ -23,6 +28,149 @@ describe("appendMany history stream", function () {
 		sinon.restore();
 		await session?.stop();
 	});
+
+	for (const loseRequest of [false, true]) {
+		it(
+			loseRequest
+				? "refreshes a lost parent request against another replica"
+				: "pulls each missing predecessor once from the signed head's author",
+			async () => {
+				session = await TestSession.connected(3);
+				const template = new EventStore<string, any>();
+				const stores = await Promise.all(
+					session.peers.map((peer) =>
+						peer.open(template.clone(), {
+							args: {
+								replicate: { offset: 0, factor: 1 },
+								replicas: { min: 3 },
+								timeUntilRoleMaturity: 0,
+								sync: { rawExchangeHeads: false },
+								nativeBackbone: false,
+							},
+						}),
+					),
+				);
+				const keys = session.peers.map((peer) => peer.identity.publicKey);
+				const writer = stores[0]!;
+				const author = keys[0]!.hashcode();
+				await waitForResolved(
+					() => {
+						for (const [i, store] of stores.entries()) {
+							for (const [j, key] of keys.entries()) {
+								if (i === j) continue;
+								expect(
+									(store.log as any).currentReplicationPeerSession(
+										key.hashcode(),
+									),
+								).to.exist;
+							}
+						}
+					},
+					{ timeout: 20_000 },
+				);
+
+				// Lose only the speculative history; keep the real signed tip and repairs.
+				const send = writer.log.rpc.send.bind(writer.log.rpc);
+				let dropped = false;
+				sinon
+					.stub(writer.log.rpc, "send")
+					.callsFake(async (message, options) => {
+						if (
+							message instanceof ExchangeHeadsMessage &&
+							message.reserved[0] & HISTORY_FRAME
+						) {
+							dropped = true;
+							return;
+						}
+						return send(message, options);
+					});
+				const blocks = stores.map(({ log }) => log.log.blocks as RemoteBlocks);
+				const received = sinon.spy(blocks[2]!, "onMessage");
+				const requests = blocks.map(({ options }, i) => {
+					const sent: { cid: string; to: string[] }[] = [];
+					const publish = options.publish.bind(options);
+					sinon.stub(options, "publish").callsFake(async (message, opts) => {
+						if (message instanceof BlockRequest) {
+							const mode = "mode" in opts ? opts.mode : undefined;
+							sent.push({
+								cid: message.cid,
+								to: mode instanceof SilentDelivery ? [...mode.to] : [],
+							});
+							if (loseRequest && i === 2 && sent.length === 1) return;
+						}
+						return publish(message, opts);
+					});
+					return sent;
+				});
+
+				const values = loseRequest ? ["parent", "tip"] : ["a", "b", "c", "tip"];
+				const { entries } = await writer.addMany(values);
+				expect(dropped).to.be.true;
+				const hashes = entries.map(({ hash }) => hash);
+				const tip = hashes.at(-1)!;
+				if (loseRequest) {
+					// Wake the real resolver only once its alternate provider has the block.
+					await waitForResolved(
+						async () => {
+							expect(requests[2]![0]).to.deep.equal({
+								cid: hashes[0],
+								to: [author],
+							});
+							expect(await blocks[1]!.localStore.has(hashes[0]!)).to.be.true;
+						},
+						{ timeout: 20_000 },
+					);
+					blocks[2]!.onReachable(keys[1]!);
+				}
+				await waitForResolved(
+					async () => {
+						for (const { log } of stores) {
+							expect(log.log.length).to.equal(values.length);
+							const heads = await log.log.getHeads().all();
+							expect(heads.map(({ hash }) => hash)).to.deep.equal([tip]);
+							const rows = await log.entryCoordinatesIndex
+								.iterate({}, { shape: { hash: true } })
+								.all();
+							expect(rows.map((row) => row.value.hash)).to.deep.equal([tip]);
+						}
+					},
+					{ timeout: 40_000 },
+				);
+				expect(requests[0]).to.be.empty;
+				const direct = hashes
+					.slice(0, -1)
+					.reverse()
+					.map((cid) => ({ cid, to: [author] }));
+				expect(requests[1]).to.deep.equal(direct);
+				if (loseRequest) {
+					const alternate = keys[1]!.hashcode();
+					expect(requests[2]).to.deep.include({
+						cid: hashes[0],
+						to: [alternate],
+					});
+					expect(
+						received
+							.getCalls()
+							.some(
+								({ args: [message, context] }) =>
+									message instanceof BlockResponse &&
+									message.cid === hashes[0] &&
+									context?.from === alternate,
+							),
+					).to.be.true;
+				} else {
+					expect(requests[2]).to.deep.equal(direct);
+				}
+				for (const { log } of stores) {
+					for (const [i, hash] of hashes.entries()) {
+						const local = await log.log.get(hash, { remote: false });
+						expect(local?.meta.next).to.deep.equal(i ? [hashes[i - 1]] : []);
+						expect((await local!.getPayloadValue()).value).to.equal(values[i]);
+					}
+				}
+			},
+		);
+	}
 
 	it("keeps a streaming tip on the repair frontier without delaying unrelated heads", async () => {
 		session = await TestSession.disconnected(1);

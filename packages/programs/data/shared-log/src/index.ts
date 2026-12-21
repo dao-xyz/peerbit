@@ -2195,6 +2195,7 @@ type TrustedLowerLogAppendHashesSink = (
 ) => void | Promise<void>;
 
 type TrustedLowerLogJoinOptions<T> = Parameters<Log<T>["join"]>[1] & {
+	__peerbitParentSource?: (child: Entry<T>) => string | undefined;
 	__peerbitBatchIndependent?: boolean;
 	__peerbitEntriesAlreadyMissing?: boolean;
 	__peerbitCanAppendAlreadyValidated?: boolean;
@@ -6198,6 +6199,50 @@ export class SharedLog<
 			peerSession,
 			receiveEpoch,
 			generation,
+		};
+	}
+
+	// For a single live head, ask its sending author before contacting
+	// replicas that may themselves be looking for the very same parent.
+	// This is only a first-hop hint; RemoteBlocks still widens on retry.
+	private parentSourceForReceive(
+		sender: HistoryRecipient,
+		revision: number,
+		gid: string,
+		leaders: LeaderMap | false | undefined,
+	): TrustedLowerLogJoinOptions<T>["__peerbitParentSource"] {
+		if (
+			!leaders ||
+			!leaders.has(sender.peer) ||
+			!leaders.has(this.node.identity.publicKey.hashcode()) ||
+			this._logProperties?.resolveRemotePeers ||
+			this._logProperties?.domain ||
+			this._isTrustedReplicator ||
+			this.domain.type !== "hash"
+		)
+			return;
+		return (child) => {
+			const peer = this.currentReplicationPeerSession(sender.peer);
+			if (
+				!peer ||
+				peer.peerSession !== sender.peerSession ||
+				peer.capabilitySession !== sender.capabilitySession ||
+				peer.receiveEpoch !== sender.receiveEpoch ||
+				!this.isReceiveOwnershipSnapshotStable(revision)
+			)
+				return;
+			try {
+				if (
+					child.meta.type === EntryType.APPEND &&
+					child.meta.gid === gid &&
+					child.meta.next.length === 1 &&
+					child.publicKeys.some((key) => key.hashcode() === sender.peer)
+				)
+					return sender.peer;
+			} catch {
+				// Leave encrypted or unavailable metadata to normal resolution.
+				return;
+			}
 		};
 	}
 
@@ -24782,6 +24827,24 @@ export class SharedLog<
 								if (!joinedPreparedFacts) {
 									await trustedLowerLog.join(materializeAllToMergeEntries(), {
 										signal: releasePeerReceiveLease.signal,
+										__peerbitParentSource:
+											heads.length === 1 &&
+											receiveGroups.length === 1 &&
+											!isRepairHint &&
+											receiveSession &&
+											transport != null
+												? this.parentSourceForReceive(
+														{
+															peer: receiveFromHash,
+															peerSession: receiveSession,
+															capabilitySession: transport,
+															receiveEpoch: receiveReplicationInfoReceiveEpoch,
+														},
+														receiveOwnershipRevision,
+														receiveGroups[0]!.gid,
+														joinPlans[0]?.leaders || receiveGroups[0]!.leaders,
+													)
+												: undefined,
 										__peerbitOnJoinCommitted: (committed) =>
 											completeReceiveCoordinates(
 												committed.hashes,

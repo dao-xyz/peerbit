@@ -545,6 +545,8 @@ export type JoinOptions<T> = {
 };
 
 type TrustedJoinOptions<T> = JoinOptions<T> & {
+	/** First provider for a missing parent, scoped to this receive only. */
+	__peerbitParentSource?: (child: Entry<T>) => string | undefined;
 	__peerbitBatchIndependent?: boolean;
 	__peerbitEntriesAlreadyMissing?: boolean;
 	__peerbitCanAppendAlreadyValidated?: boolean;
@@ -5044,6 +5046,7 @@ export class Log<T> {
 				trim: options?.trim,
 				onChange: options?.onChange,
 				__peerbitOnJoinCommitted: options?.__peerbitOnJoinCommitted,
+				__peerbitParentSource: options?.__peerbitParentSource,
 				remote,
 				resolveRemoteFrom,
 			});
@@ -5725,6 +5728,7 @@ export class Log<T> {
 			reset?: boolean;
 			onChange?: OnChange<T>;
 			__peerbitOnJoinCommitted?: TrustedJoinOptions<T>["__peerbitOnJoinCommitted"];
+			__peerbitParentSource?: TrustedJoinOptions<T>["__peerbitParentSource"];
 			remote?: GetOptions["remote"];
 			resolveRemoteFrom?: (
 				hash: string,
@@ -5834,7 +5838,10 @@ export class Log<T> {
 					}
 					if (nested) break;
 					try {
-						const from = await options.resolveRemoteFrom?.(a, remote?.signal);
+						const source = options.__peerbitParentSource?.(entry);
+						const from = source
+							? [source]
+							: await options.resolveRemoteFrom?.(a, remote?.signal);
 						nested = await Entry.fromMultihash<T>(this._storage, a, {
 							remote: {
 								timeout: remote?.timeout,
