@@ -13475,6 +13475,7 @@ export class SharedLog<
 			decodedReplicaCounts?: DecodedReplicaCountMap;
 			freshReceiveOwnerAudit?: boolean;
 			preserveExistingPruneOnLocalResult?: boolean;
+			receiveOwnershipRevision?: number;
 			reusableLeaderPlans?: ReadonlyMap<
 				string,
 				Pick<ReusableReceiveCoordinatePlan<R>, "plan" | "replicas">
@@ -13602,9 +13603,23 @@ export class SharedLog<
 				continue;
 			}
 			const entry = entries[i]!;
-			const leaders = plans[i]?.leaders ?? new Map();
+			const plan = plans[i];
+			const leaders = plan?.leaders ?? new Map();
 
-			if (leaders.has(selfHash)) {
+			// Native raw assignments return the local membership bit without
+			// materializing the leader map. A mixed batch may have awaited other
+			// plans since the receive snapshot was checked. On change, keep
+			// the normal empty-map retry rather than trusting a stale bit.
+			if (
+				leaders.has(selfHash) ||
+				(leaders.size === 0 &&
+					plan?.isLeader === true &&
+					options?.reusableLeaderPlans?.get(entry.hash)?.plan === plan &&
+					options.receiveOwnershipRevision !== undefined &&
+					this.isReceiveOwnershipSnapshotStable(
+						options.receiveOwnershipRevision,
+					))
+			) {
 				if (!options?.preserveExistingPruneOnLocalResult) {
 					await this.cancelCheckedPruneForLocalLeader(entry.hash);
 					this.throwIfReplicationOwnershipLifecycleInactive(
@@ -25053,6 +25068,7 @@ export class SharedLog<
 									{
 										decodedReplicaCounts: receiveReplicaCounts,
 										preserveExistingPruneOnLocalResult: true,
+										receiveOwnershipRevision,
 										reusableLeaderPlans: reusableCoordinatePlans,
 										profile: syncProfile,
 									},

@@ -1177,14 +1177,17 @@ describe("raw exchange-head sync", () => {
 				},
 			});
 
-			const { entry } = await source.add(uuid(), { meta: { next: [] } });
+			const hashes = [
+				(await source.add("first", { meta: { next: [] } })).entry.hash,
+				(await source.add("second", { meta: { next: [] } })).entry.hash,
+			];
 			let message:
 				| RawExchangeHeadsMessage
 				| ExchangeHeadsMessage<any>
 				| undefined;
 			for await (const generated of createRawExchangeHeadsMessages(
 				source.log.log,
-				[entry.hash],
+				hashes,
 			)) {
 				message = generated;
 				break;
@@ -1219,12 +1222,26 @@ describe("raw exchange-head sync", () => {
 				backbone,
 				"planPreparedRawReceiveGroupLeaders",
 			);
+			const retry = sinon.spy(sharedLog._checkedPrune, "setRetry");
 			try {
 				await target.log.onMessage(message!, {
 					from: source.node.identity.publicKey,
 				} as any);
 
-				expect(target.log.log.length).to.equal(1);
+				// Assignment-only plans omit the leader map. The sole replica must
+				// be able to prove presence immediately, without a prune retry.
+				expect(target.log.log.length).to.equal(hashes.length);
+				expect(retry.notCalled).to.equal(true);
+				for (const hash of hashes) {
+					expect(sharedLog._checkedPrune.hasActiveWork(hash)).to.equal(false);
+					expect(await target.log.log.blocks.has(hash)).to.equal(true);
+					expect(await target.log.log.entryIndex.getShallow(hash)).to.exist;
+					expect(
+						await sharedLog._coordinates.getAuthoritativeCoordinateEntryForReceipt(
+							hash,
+						),
+					).to.have.property("hash", hash);
+				}
 				expect(nativeGroupAssignmentSpy.callCount).to.be.greaterThan(0);
 				expect(nativeGroupLeaderSpy.callCount).to.equal(0);
 				expect(nativePreparedJoinCommitSpy.callCount).to.equal(0);
@@ -1266,6 +1283,7 @@ describe("raw exchange-head sync", () => {
 					committedProfile.details.nativePreparedCommitted,
 				).to.equal(true);
 			} finally {
+				retry.restore();
 				nativeGroupLeaderSpy.restore();
 				nativeGroupAssignmentSpy.restore();
 				nativeVerifiedAllPreparedJoinCommitSpy?.restore();
