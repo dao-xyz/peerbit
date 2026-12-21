@@ -544,10 +544,28 @@ export type JoinOptions<T> = {
 	reset?: boolean;
 };
 
+type RootAdmission =
+	| { hash: string; bytes: Uint8Array; allowed: boolean }
+	| { error: unknown };
+
+function checkRootAdmission<T>(entry: Entry<T>, decision: RootAdmission) {
+	if ("error" in decision) throw decision.error;
+	const bytes = entry.getStorageBytes();
+	if (
+		entry.hash !== decision.hash ||
+		bytes.length !== decision.bytes.length ||
+		bytes.some((byte, i) => byte !== decision.bytes[i])
+	) {
+		throw new Error("Independent root changed during admission");
+	}
+	return decision.allowed;
+}
+
 type TrustedJoinOptions<T> = JoinOptions<T> & {
 	/** First provider for a missing parent, scoped to this receive only. */
 	__peerbitParentSource?: (child: Entry<T>) => string | undefined;
-	__peerbitBatchIndependent?: boolean;
+	/** "roots" requires independent program admission and no parents. */
+	__peerbitBatchIndependent?: boolean | "roots";
 	__peerbitEntriesAlreadyMissing?: boolean;
 	__peerbitCanAppendAlreadyValidated?: boolean;
 	__peerbitOnAppendHashes?: InternalAppendHashesSink;
@@ -4993,14 +5011,14 @@ export class Log<T> {
 		const profile = options?.__peerbitProfile;
 		const headsStartedAt = internalProfileStart(profile);
 		const heads: Map<string, boolean> = new Map();
+		const independentRoots = options?.__peerbitBatchIndependent === "roots";
+		const batchIndependent =
+			options?.__peerbitBatchIndependent === true || independentRoots;
 		for (const entry of entries) {
 			// A child may already have marked this entry as a non-head. Its
 			// own parents still need demoting, regardless of arrival order.
 			if (!heads.has(entry.hash)) heads.set(entry.hash, true);
-			const nexts =
-				options?.__peerbitBatchIndependent === true
-					? entry.meta.next
-					: await entry.getNext();
+			const nexts = batchIndependent ? entry.meta.next : await entry.getNext();
 			for (const next of nexts) heads.set(next, false);
 		}
 		throwIfJoinCancelled(signal);
@@ -5011,17 +5029,25 @@ export class Log<T> {
 			count: heads.size,
 			messages: 1,
 			details: {
-				batchIndependent: options?.__peerbitBatchIndependent === true,
+				batchIndependent,
 			},
 		});
 
+		// A denial, exception or concurrent join can force scalar fallback after
+		// some policies ran. Keep decisions local to this invocation and these
+		// exact prepared roots. Never authorize a parent or a later retry.
+		const admissions = independentRoots
+			? new Map<Entry<T>, RootAdmission>()
+			: undefined;
 		if (
-			options?.__peerbitBatchIndependent === true &&
+			batchIndependent &&
+			options &&
 			(await this.tryJoinIndependentAppendBatch(
 				entries,
 				heads,
 				options,
 				signal,
+				admissions,
 			))
 		) {
 			throwIfJoinCancelled(signal);
@@ -5030,6 +5056,8 @@ export class Log<T> {
 
 		entryLoop: for (const entry of entries) {
 			throwIfJoinCancelled(signal);
+			const admission = admissions?.get(entry);
+			if (admission && "error" in admission) throw admission.error;
 			const isHead = heads.get(entry.hash)!;
 			for (
 				let prev = this._joining.get(entry.hash);
@@ -5040,6 +5068,7 @@ export class Log<T> {
 			}
 
 			const p = this.joinRecursively(entry, {
+				admissions,
 				references,
 				isHead,
 				reset: options?.reset,
@@ -5469,6 +5498,7 @@ export class Log<T> {
 		heads: Map<string, boolean>,
 		options: TrustedJoinOptions<T>,
 		signal: AbortSignal,
+		admissions?: Map<Entry<T>, RootAdmission>,
 	): Promise<boolean> {
 		if (
 			entries.length < 2 ||
@@ -5492,7 +5522,10 @@ export class Log<T> {
 				return false;
 			}
 			entry.init(this);
-			if (entry.meta.type !== EntryType.APPEND) {
+			if (
+				entry.meta.type !== EntryType.APPEND ||
+				(admissions && entry.meta.next.length)
+			) {
 				return false;
 			}
 			// Program admission and projection can depend on the committed
@@ -5540,7 +5573,19 @@ export class Log<T> {
 		if (!canAppendAlreadyValidated(options)) {
 			const canAppendStartedAt = internalProfileStart(profile);
 			for (const entry of entries) {
-				if (this._canAppend && !(await this._canAppend(entry))) {
+				if (admissions && this._canAppend) {
+					throwIfJoinCancelled(signal);
+					const hash = entry.hash;
+					const bytes = entry.getStorageBytes();
+					try {
+						const allowed = await this._canAppend(entry);
+						admissions.set(entry, { hash, bytes, allowed });
+						if (!allowed) return false;
+					} catch (error) {
+						admissions.set(entry, { error });
+						return false;
+					}
+				} else if (this._canAppend && !(await this._canAppend(entry))) {
 					return false;
 				}
 			}
@@ -5565,6 +5610,9 @@ export class Log<T> {
 			);
 			if (!hashMutationLockOwner) return false;
 			throwIfJoinCancelled(signal);
+			for (const [entry, decision] of admissions ?? []) {
+				if (!checkRootAdmission(entry, decision)) return false;
+			}
 			const preparedBatch = this.takePreparedIndependentAppendBatch(
 				entries,
 				headFlags,
@@ -5729,6 +5777,7 @@ export class Log<T> {
 	private async joinRecursively(
 		entry: Entry<T>,
 		options: {
+			admissions?: Map<Entry<T>, RootAdmission>;
 			verifySignatures?: boolean;
 			trim?: TrimOptions;
 			length?: number;
@@ -5875,7 +5924,10 @@ export class Log<T> {
 		}
 
 		if (this._canAppend) {
-			const allowed = await this._canAppend(entry);
+			const decision = options.admissions?.get(entry);
+			const allowed = decision
+				? checkRootAdmission(entry, decision)
+				: await this._canAppend(entry);
 			throwIfJoinCancelled(signal);
 			if (!allowed) return true;
 		}

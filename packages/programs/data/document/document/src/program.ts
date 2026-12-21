@@ -1209,6 +1209,16 @@ export type SetupOptions<
 	mode?: DocumentMode;
 	canOpen?: (program: T) => MaybePromise<boolean>;
 	canPerform?: CanPerform<T>;
+	/**
+	 * In auto mode with persistent native storage, opt into grouping plain
+	 * PUT roots by distinct id. Enable only if authorization and projection are
+	 * independent of sibling writes: canPerform may run before earlier PUTs
+	 * are visible and one change event may contain the entire group. Use a
+	 * non-throwing transform: as with raw batches, a projection failure will
+	 * not roll back the committed log or replay on redelivery. Receipts cover
+	 * the log, not projection. No change to wire format. Default: false.
+	 */
+	batchIndependentPuts?: boolean;
 	strictHistory?: boolean;
 	id?: (obj: any) => indexerTypes.Ideable;
 	index?: {
@@ -2767,6 +2777,18 @@ export class Documents<
 			encoding: BORSH_ENCODING_OPERATION,
 			canReplicate: options?.canReplicate,
 			canAppend: this.canAppend.bind(this),
+			canGroupIndependentRoots:
+				options.batchIndependentPuts === true &&
+				this._mode === "auto" &&
+				!this.immutable &&
+				!this.strictHistory &&
+				!this._hasCustomIdResolver &&
+				!this._valueClassIsProgram &&
+				!options.keep &&
+				!options.domain &&
+				!this.nativePlainPutPolicyNeedsPreviousEntries()
+					? this.areDistinctPlainPuts.bind(this)
+					: undefined,
 			onChange: this.handleChanges.bind(this),
 			trim: this.detachTrimEntryCallback(options?.log?.trim),
 			appendDurability: options?.appendDurability,
@@ -3925,6 +3947,26 @@ export class Documents<
 			removed.push(...appended.removed);
 		}
 		return { entries, removed };
+	}
+
+	private async areDistinctPlainPuts(blocks: readonly Uint8Array[]) {
+		const keys = new Set<string | number | bigint>();
+		try {
+			for (const block of blocks) {
+				const data = await entryV0PlainPayloadDataFromStorage(block);
+				if (!data) return false;
+				const operation = BORSH_ENCODING_OPERATION.decoder(data);
+				if (!(operation instanceof PutOperation)) return false;
+				const value = this.index.valueEncoding.decoder(operation.data);
+				const key = indexerTypes.toId(this.idResolver(value)).primitive;
+				if (keys.has(key)) return false;
+				keys.add(key);
+			}
+			return true;
+		} catch {
+			// Let normal admission handle malformed or unsupported operations.
+			return false;
+		}
 	}
 
 	private hasDuplicatePreparedPutKeys(
