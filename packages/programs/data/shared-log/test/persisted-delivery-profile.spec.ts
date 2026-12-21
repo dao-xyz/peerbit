@@ -4,7 +4,9 @@ import { expect } from "chai";
 import pDefer from "p-defer";
 import sinon from "sinon";
 import { PersistedDeliveryError } from "../src/errors.js";
+import { SharedLog } from "../src/index.js";
 import { createPersistedDeliveryProfile } from "../src/sync/persisted-delivery-profile.js";
+import { PersistedTransferHints } from "../src/sync/persisted-transfer-hints.js";
 import type { SyncProfileEvent, SyncProfileFn } from "../src/sync/profile.js";
 import {
 	ConfirmEntriesMessage,
@@ -49,6 +51,109 @@ describe("append delivery options — persisted profiling", function () {
 		});
 		return { log: writer.log as any, entry };
 	};
+
+	it("wakes transfer probes for matching hints but rechecks the entire chunk and session", async () => {
+		const log = new SharedLog<unknown>() as any;
+		const entry = { hash: "first" };
+		const clock = sinon.useFakeTimers({
+			now: Date.now(),
+			toFake: ["Date", "setTimeout", "clearTimeout"],
+		});
+		const peer = peers[0]!;
+		const captured = { capabilitySession: 1n, peerSession: { peer } };
+		const sessionFor = sinon
+			.stub(log, "persistedReceiptPeerSession")
+			.returns(captured);
+		const wait = (hashes: string[]): Promise<boolean> =>
+			log.waitForPersistedTransferAdmission(
+				peer,
+				hashes,
+				captured,
+				new AbortController().signal,
+				() => true,
+			);
+		const results: boolean[] = [];
+		const first = wait([entry.hash, "next"]).then((ok) => results.push(ok));
+		log.markEntriesKnownByPeer([entry.hash], peers[1]);
+		log.markEntriesKnownByPeer(["other"], peer);
+		await clock.tickAsync(0);
+		expect(sessionFor.callCount).to.equal(1);
+		log.markEntriesKnownByPeer([entry.hash], peer);
+		await clock.tickAsync(0);
+		expect(sessionFor.callCount).to.equal(2);
+		log.removeEntriesKnownByPeer([entry.hash], peer);
+		log.markEntriesKnownByPeer(["next"], peer);
+		await clock.tickAsync(0);
+		expect(results).deep.equal([]);
+		log.markEntriesKnownByPeer([entry.hash], peer);
+		await clock.tickAsync(0);
+		expect(results).deep.equal([true]);
+		await first;
+
+		const replacement = wait(["stale"]).then((ok) => results.push(ok));
+		sessionFor.returns({ ...captured, peerSession: { peer } });
+		log.markEntriesKnownByPeer(["stale"], peer);
+		await clock.tickAsync(0);
+		expect(results).deep.equal([true, false]);
+		await replacement;
+		expect(clock.countTimers()).to.equal(0);
+	});
+
+	it("bounds transfer listeners and releases them on abort, hint and fallback timeout", async () => {
+		const clock = sinon.useFakeTimers();
+		const hints = new PersistedTransferHints(2);
+		const controller = new AbortController();
+		const other = new AbortController();
+		const first = hints.wait("hash", "peer", controller.signal, 50);
+		const second = hints.wait("hash", "peer", other.signal, 50);
+		expect(hints.wait("x", "peer", other.signal, 50)).to.be.undefined;
+		controller.abort();
+		await first;
+		expect(clock.countTimers()).to.equal(1);
+		const third = hints.wait("x", "peer", other.signal, 50);
+		expect(third).to.exist;
+		hints.notify("hash", "peer");
+		await second;
+		expect(clock.countTimers()).to.equal(1);
+		await clock.tickAsync(50);
+		await third;
+		expect(clock.countTimers()).to.equal(0);
+	});
+
+	it("keeps the original deadline for missing hints and propagates transfer aborts", async () => {
+		const log = new SharedLog<unknown>() as any;
+		const entry = { hash: "first" };
+		const clock = sinon.useFakeTimers({
+			now: Date.now(),
+			toFake: ["Date", "setTimeout", "clearTimeout"],
+		});
+		const peer = peers[0]!;
+		const captured = { capabilitySession: 1n, peerSession: { peer } };
+		sinon.stub(log, "persistedReceiptPeerSession").returns(captured);
+		const controller = new AbortController();
+		const wait = (): Promise<boolean> =>
+			log.waitForPersistedTransferAdmission(
+				peer,
+				[entry.hash, "missing"],
+				captured,
+				controller.signal,
+				() => true,
+			);
+		let result: boolean | undefined;
+		const pending = wait().then((ok) => (result = ok));
+		await clock.tickAsync(1_999);
+		log.markEntriesKnownByPeer([entry.hash], peer);
+		await clock.tickAsync(0);
+		expect(result).to.be.undefined;
+		await clock.tickAsync(1);
+		expect(result).to.equal(false);
+		await pending;
+		const reason = new Error("cancel transfer");
+		const cancelled = wait().catch((error) => error);
+		controller.abort(reason);
+		expect(await cancelled).to.equal(reason);
+		expect(clock.countTimers()).to.equal(0);
+	});
 
 	const setup = (log: any, entry: any, profile?: SyncProfileFn) => {
 		const sandbox = sinon.createSandbox();

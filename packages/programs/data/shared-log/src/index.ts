@@ -335,6 +335,7 @@ import {
 	createPersistedDeliveryProfile,
 } from "./sync/persisted-delivery-profile.js";
 import { PersistedReceiptBatcher } from "./sync/persisted-receipt-batcher.js";
+import { PersistedTransferHints } from "./sync/persisted-transfer-hints.js";
 import {
 	emitSyncProfileDuration,
 	emitSyncProfileEvent,
@@ -2051,6 +2052,7 @@ const MAX_PERSISTED_RECEIPT_ATTEMPT_MS = 2_000;
 const MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL = 8;
 const MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER = 2;
 const MAX_PERSISTED_RECEIPT_READINESS_WAITERS = 1_024;
+const MAX_PERSISTED_TRANSFER_WAITERS = 1_024;
 const MAX_PERSISTED_RECEIPT_READINESS_DIAGNOSTIC_SUMMARY_CHARS = 768;
 const PERSISTED_RECEIPT_INGRESS_PEER_REQUEST_CAPACITY = 16;
 const PERSISTED_RECEIPT_INGRESS_PEER_HASH_CAPACITY = 8_192;
@@ -4152,6 +4154,7 @@ export class SharedLog<
 	private _persistedReceiptRequestsInFlight!: Map<string, number>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
+	private _persistedTransferHints?: PersistedTransferHints;
 	private _appendHistoryCredit?: HistoryWindowCredit;
 	private _historyReceives?: HistoryReceives;
 	// Pending live raw exchange-head gossip, coalesced per recipient set and
@@ -6403,10 +6406,13 @@ export class SharedLog<
 
 	private canSharePersistedReceipt(hash: string) {
 		// A single malformed or oversized CID would invalidate the whole request.
+		// Share only printable ASCII so the length bound also caps UTF-8 bytes.
 		if (
+			typeof hash !== "string" ||
 			!hash ||
 			hash.length >
-				MAX_PERSISTED_RECEIPT_HASH_BYTES / PERSISTED_RECEIPT_CHUNK_SIZE
+				MAX_PERSISTED_RECEIPT_HASH_BYTES / PERSISTED_RECEIPT_CHUNK_SIZE ||
+			/[^!-~]/.test(hash)
 		)
 			return false;
 		try {
@@ -6546,15 +6552,20 @@ export class SharedLog<
 			) {
 				return false;
 			}
-			if (hashes.every((hash) => this.isEntryKnownByPeer(hash, peer))) {
-				return true;
-			}
+			const missing = hashes.find(
+				(hash) => !this.isEntryKnownByPeer(hash, peer),
+			);
+			if (missing === undefined) return true;
 			const remaining = expiresAt - Date.now();
 			if (remaining <= 0) return false;
-			await this.waitPersistedReceiptRetry(
-				signal,
-				Math.min(PERSISTED_RECEIPT_RETRY_MS, remaining),
-			);
+			// Register synchronously after checking the first missing hash. A
+			// hint only shortens the sleep; recheck every hash and session on
+			// wake and retain the same retry interval for stale or lost hints.
+			const ms = Math.min(PERSISTED_RECEIPT_RETRY_MS, remaining);
+			const hints = (this._persistedTransferHints ??=
+				new PersistedTransferHints(MAX_PERSISTED_TRANSFER_WAITERS));
+			await (hints.wait(missing, peer, signal, ms) ??
+				this.waitPersistedReceiptRetry(signal, ms));
 		}
 		if (signal.aborted) throw signal.reason ?? new AbortError();
 		return false;
@@ -7230,20 +7241,22 @@ export class SharedLog<
 								const timeout = () =>
 									getAttemptTimeout(maxReceiptResponseAttemptMs);
 								try {
-									// Each candidate finishes its transfer before its one singleton
-									// probe. In a single wave even all candidates together fit the
-									// operation limit. Larger fanouts still need the shared queue.
+									// One transfer chunk per candidate fits a single receipt
+									// probe. In a single wave all candidates together fit the
+									// operation limit. Keep larger sends on the paced queue.
 									if (
-										records.size === 1 &&
+										records.size <= PERSISTED_TRANSFER_CHUNK_SIZE &&
 										candidateWaves === 1 &&
 										delivery.timeout == null &&
-										this.canSharePersistedReceipt(requestedHashes[0]!)
+										requestedHashes.every((hash) =>
+											this.canSharePersistedReceipt(hash),
+										)
 									) {
 										receipt = await this.persistedReceiptBatcher.query({
 											...captured,
 											peer,
 											ownershipRevision,
-											hash: requestedHashes[0]!,
+											hashes: requestedHashes,
 											priority: delivery.priority,
 											attemptLimit: maxReceiptResponseAttemptMs,
 											timeout,
@@ -11141,6 +11154,7 @@ export class SharedLog<
 				this._entryKnownPeerObservedAt.set(hash, observedAt);
 			}
 			observedAt.set(peer, now);
+			this._persistedTransferHints?.notify(hash, peer);
 		}
 	}
 
