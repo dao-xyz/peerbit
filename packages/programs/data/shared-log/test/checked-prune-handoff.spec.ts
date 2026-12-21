@@ -1621,6 +1621,81 @@ describe("checked prune correlated handoff", () => {
 		}
 	});
 
+	for (const changeOwnership of [false, true]) {
+		it(`uses a map-free local assignment only while ownership is stable (change: ${changeOwnership})`, async () => {
+			session = await TestSession.disconnected(2);
+			const db = await session.peers[0].open(new EventStore(), {
+				args: { replicate: false, keep: () => true, timeUntilRoleMaturity: 0 },
+			});
+			const log = db.log as any;
+			const { entry: local } = await db.add("local");
+			const { entry: unknown } = await db.add("unknown");
+			const { entry: remote } = await db.add("remote");
+			const remoteHash = session.peers[1].identity.publicKey.hashcode();
+			const leaders = new Map([[remoteHash, { intersecting: true }]]);
+			const assignment = (isLeader: boolean, replicas = 1) => ({
+				replicas,
+				plan: { coordinates: [], leaders: new Map(), isLeader },
+			});
+			const canPlanNative = sinon
+				.stub(log, "canPlanNativeEntryLeaderBatch")
+				.returns(false);
+			const plan = sinon
+				.stub(log, "planEntryLeaderBatch")
+				.callsFake(async () => {
+					if (changeOwnership) {
+						log._instanceLifecycle._receiveOwnershipRevision++;
+					}
+					return [{ coordinates: [], leaders, isLeader: false }];
+				});
+			const enqueue = sinon
+				.stub(log, "pruneDebouncedFnAddIfNotKeeping")
+				.resolves(true);
+			const entries = [local, unknown, remote];
+			const candidate = log._checkedPrune.trackCandidate(
+				local.hash,
+				local,
+				leaders,
+			);
+			try {
+				await log.pruneJoinedEntriesNoLongerLed(entries, {
+					decodedReplicaCounts: new Map(entries.map(({ hash }) => [hash, 1])),
+					receiveOwnershipRevision:
+						log._instanceLifecycle._receiveOwnershipRevision,
+					preserveExistingPruneOnLocalResult: true,
+					reusableLeaderPlans: new Map([
+						[local.hash, assignment(true)],
+						[unknown.hash, assignment(false)],
+						// A mismatched replica count must force a fresh lookup.
+						[remote.hash, assignment(true, 2)],
+					]),
+				});
+				expect(plan.calledOnce).to.be.true;
+				expect(plan.firstCall.args[0]).to.have.length(1);
+				expect(plan.firstCall.args[0][0].entry).to.equal(remote);
+				expect(log._checkedPrune.hasRetry(local.hash)).to.equal(
+					changeOwnership,
+				);
+				// A real retry supersedes the candidate; local reuse must not.
+				expect(
+					log._checkedPrune.isCandidateTokenCurrent(local.hash, candidate),
+				).to.equal(!changeOwnership);
+				expect(log._checkedPrune.getRetry(unknown.hash)?.attempts).to.equal(1);
+				expect(log._checkedPrune.hasRetry(remote.hash)).to.be.false;
+				expect(enqueue.calledOnce).to.be.true;
+				expect(enqueue.firstCall.args[0].key).to.equal(remote.hash);
+			} finally {
+				log._checkedPrune.invalidateCandidateToken(local.hash);
+				for (const entry of entries) {
+					log._checkedPrune.clearRetry(entry.hash);
+				}
+				enqueue.restore();
+				plan.restore();
+				canPlanNative.restore();
+			}
+		});
+	}
+
 	it("freshly replans received entries without cancelling newer prune work", async () => {
 		session = await TestSession.disconnected(2);
 		const db = await session.peers[0].open(new EventStore(), {
