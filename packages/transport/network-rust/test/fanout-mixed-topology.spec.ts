@@ -54,6 +54,42 @@ describe("fanout rust-core mixed topology", () => {
 		};
 	};
 
+	for (const rustProvider of [false, true]) {
+		const direction = rustProvider ? "rust-core to TS" : "TS to rust-core";
+		it(`discovers a provider from one batched frame (${direction})`, async () => {
+			const { root, relay, leaf } = await createMixedSession([
+				rustProvider,
+				!rustProvider,
+				rustProvider,
+			]);
+			const tracker = session.peers[1].getMultiaddrs();
+			await Promise.all(
+				[root, leaf].map((peer) => {
+					peer.setBootstraps(tracker);
+					return peer.waitFor([relay.publicKeyHash], { target: "neighbor" });
+				}),
+			);
+			const keys = ["mixed:first", "mixed:second", "mixed:last"];
+			// Diagnostic counters are stripped from the public declarations.
+			const metrics = (peer: FanoutTree) =>
+				(peer as any).getProviderControlMetrics() as Record<string, number>;
+			await root.announceProviders(keys);
+			await waitForResolved(() =>
+				expect(metrics(relay).providerAnnouncementsReceived).to.equal(
+					keys.length,
+				),
+			);
+			// Count physical frames before queries add their own control traffic.
+			expect(metrics(root).controlSends).to.equal(1);
+			expect(metrics(relay).controlReceives).to.equal(1);
+			for (const key of keys) {
+				expect(await leaf.queryProviders(key, { want: 1 })).to.deep.equal([
+					root.publicKeyHash,
+				]);
+			}
+		});
+	}
+
 	const formTreeAndExchange = async (rustPeers: [boolean, boolean, boolean]) => {
 		const { root, relay, leaf } = await createMixedSession(rustPeers);
 		const topic = "mixed-concert";

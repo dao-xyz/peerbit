@@ -456,6 +456,39 @@ describe("join provider resolution", () => {
 		expect(provide.firstCall.args[0]).to.equal(`shared-log|${log.topic}`);
 	});
 
+	it("coalesces independent puts across microtasks without delaying the first hint", async () => {
+		session = await TestSession.disconnected(1);
+		const store = await session.peers[0].open(new EventStore<string, any>(), {
+			args: { replicate: false },
+		});
+		const log = store.log as any;
+		const blocks = log.remoteBlocks;
+		await blocks.waitForStoredNotifications();
+		const fanout = (session.peers[0].services as any).fanout;
+		const hints: string[][] = [];
+		sinon
+			.stub(fanout, "announceProviders")
+			.callsFake(async (namespaces: unknown) => {
+				hints.push([...(namespaces as Iterable<string>)]);
+			});
+		const clock = sinon.useFakeTimers({
+			toFake: ["setTimeout", "clearTimeout"],
+		});
+		try {
+			for (const cid of ["a", "b", "c"]) {
+				blocks.notifyStoredDeferred(cid);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+			}
+			expect(hints).to.deep.equal([["cid:a"]]);
+			await clock.runAllAsync();
+			await blocks.waitForStoredNotifications();
+			expect(hints).to.deep.equal([["cid:a"], ["cid:b", "cid:c"]]);
+			expect(log._providerHandle).to.equal(undefined);
+		} finally {
+			clock.restore();
+		}
+	});
+
 	it("passes the block store's close signal to provider announcements", async () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
