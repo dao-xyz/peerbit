@@ -2043,6 +2043,12 @@ type PendingPersistedReceipt = {
 	current: () => boolean;
 };
 
+type ReceiptSlots = {
+	active: number;
+	inventory: number;
+	handoff?: () => boolean;
+};
+
 type PersistedReceiptGroup = {
 	requests: PendingPersistedReceipt[];
 	size: number;
@@ -2073,6 +2079,7 @@ const PERSISTED_RECEIPT_RETRY_MS = 50;
 const MAX_PERSISTED_RECEIPT_ATTEMPT_MS = 2_000;
 const MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL = 8;
 const MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER = 2;
+const RECEIPT_SLOT_WAIT_MS = 250;
 const MAX_PERSISTED_RECEIPT_READINESS_WAITERS = 1_024;
 const MAX_PERSISTED_TRANSFER_WAITERS = 1_024;
 const MAX_PERSISTED_RECEIPT_READINESS_DIAGNOSTIC_SUMMARY_CHARS = 768;
@@ -4175,7 +4182,7 @@ export class SharedLog<
 	private _persistedReceiptReadinessWaiters!: Set<object>;
 	private _persistedReceiptStorage?: PersistedReceiptStorage;
 	private _pendingReceiptGroup?: PersistedReceiptGroup;
-	private _persistedReceiptRequestsInFlight!: Map<string, number>;
+	private _persistedReceiptRequestsInFlight!: Map<string, ReceiptSlots>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
 	private _persistedTransferHints?: PersistedTransferHints;
@@ -25977,6 +25984,72 @@ export class SharedLog<
 		return true;
 	}
 
+	private tryAcquireReceiptSlot(peer: string, inventory: boolean) {
+		let slots = this._persistedReceiptRequestsInFlight.get(peer);
+		if (
+			(slots?.active ?? 0) >= MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
+			this._persistedReceiptRequestsInFlightTotal >=
+				MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL
+		)
+			return;
+		if (!slots) {
+			slots = { active: 0, inventory: 0 };
+			this._persistedReceiptRequestsInFlight.set(peer, slots);
+		}
+		slots.active++;
+		if (inventory) slots.inventory++;
+		this._persistedReceiptRequestsInFlightTotal++;
+		return slots;
+	}
+
+	private releaseReceiptSlot(
+		peer: string,
+		slots: ReceiptSlots,
+		inventory: boolean,
+	) {
+		if (this._persistedReceiptRequestsInFlight.get(peer) !== slots) return;
+		if (inventory) slots.inventory--;
+		// Transfer the reservation before waking the receipt. A new request
+		// cannot take its place between this release and the continuation.
+		if (slots.handoff?.()) return;
+		if (--slots.active === 0)
+			this._persistedReceiptRequestsInFlight.delete(peer);
+		this._persistedReceiptRequestsInFlightTotal--;
+	}
+
+	// Both slots may already be occupied by an inventory page and a
+	// receipt. Park one validated receipt per such peer (at most four
+	// globally), without another ingress charge or any storage work.
+	private waitForReceiptSlot(lane: ReceiveLaneContext) {
+		const slots = this._persistedReceiptRequestsInFlight.get(lane.fromHash);
+		if (
+			!slots?.inventory ||
+			slots.active < MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
+			slots.handoff
+		)
+			return;
+		const signal = AbortSignal.any([
+			lane.lease.signal,
+			lane.ownershipLifecycleController.signal,
+		]);
+		if (signal.aborted) return;
+		const deadline = performance.now() + RECEIPT_SLOT_WAIT_MS;
+		return new Promise<ReceiptSlots | undefined>((resolve) => {
+			const finish = (transfer: boolean) => {
+				clearTimeout(timer);
+				signal.removeEventListener("abort", cancel);
+				slots.handoff = undefined;
+				resolve(transfer ? slots : undefined);
+				return transfer;
+			};
+			const cancel = () => finish(false);
+			const timer = setTimeout(cancel, RECEIPT_SLOT_WAIT_MS);
+			signal.addEventListener("abort", cancel, { once: true });
+			slots.handoff = () =>
+				finish(!signal.aborted && performance.now() < deadline);
+		});
+	}
+
 	private async handleRequestEntryInventoryV1(
 		request: RequestEntryInventoryV1,
 		context: ReceiveRequestContext,
@@ -26009,16 +26082,8 @@ export class SharedLog<
 			if (bytes > 16 * 1024) return undefined;
 		}
 		if (!this.hasValidPersistedReceiptHashes(request)) return undefined;
-		const inFlight =
-			this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 0;
-		if (
-			inFlight >= MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
-			this._persistedReceiptRequestsInFlightTotal >=
-				MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL
-		)
-			return undefined;
-		this._persistedReceiptRequestsInFlight.set(lane.fromHash, inFlight + 1);
-		this._persistedReceiptRequestsInFlightTotal++;
+		const slots = this.tryAcquireReceiptSlot(lane.fromHash, true);
+		if (!slots) return undefined;
 		try {
 			const lower = this.log.entryIndex;
 			const generation = lower.captureMutationGeneration();
@@ -26056,15 +26121,7 @@ export class SharedLog<
 					: [],
 			});
 		} finally {
-			const remaining =
-				(this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 1) - 1;
-			if (remaining <= 0)
-				this._persistedReceiptRequestsInFlight.delete(lane.fromHash);
-			else this._persistedReceiptRequestsInFlight.set(lane.fromHash, remaining);
-			this._persistedReceiptRequestsInFlightTotal = Math.max(
-				0,
-				this._persistedReceiptRequestsInFlightTotal - 1,
-			);
+			this.releaseReceiptSlot(lane.fromHash, slots, true);
 		}
 	}
 
@@ -26263,19 +26320,20 @@ export class SharedLog<
 		if (!this.hasValidPersistedReceiptHashes(request)) {
 			return undefined;
 		}
-		const peerInFlight =
-			this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 0;
-		if (
-			peerInFlight >= MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
-			this._persistedReceiptRequestsInFlightTotal >=
-				MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL
-		) {
-			return undefined;
-		}
-		this._persistedReceiptRequestsInFlight.set(lane.fromHash, peerInFlight + 1);
-		this._persistedReceiptRequestsInFlightTotal++;
+		const immediate = this.tryAcquireReceiptSlot(lane.fromHash, false);
+		const slots = immediate ?? (await this.waitForReceiptSlot(lane));
+		if (!slots) return undefined;
 
 		try {
+			if (!immediate) {
+				if (
+					lane.lease.signal.aborted ||
+					lane.ownershipLifecycleController.signal.aborted ||
+					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
+				)
+					return undefined;
+				this.throwIfNativeDurableCommitFailed();
+			}
 			const pending =
 				lane.session &&
 				this._persistedTransferReceives?.wait(
@@ -26327,17 +26385,7 @@ export class SharedLog<
 				lane.ownershipLifecycleController,
 			);
 		} finally {
-			const remaining =
-				(this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 1) - 1;
-			if (remaining <= 0) {
-				this._persistedReceiptRequestsInFlight.delete(lane.fromHash);
-			} else {
-				this._persistedReceiptRequestsInFlight.set(lane.fromHash, remaining);
-			}
-			this._persistedReceiptRequestsInFlightTotal = Math.max(
-				0,
-				this._persistedReceiptRequestsInFlightTotal - 1,
-			);
+			this.releaseReceiptSlot(lane.fromHash, slots, false);
 		}
 	}
 
