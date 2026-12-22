@@ -1692,6 +1692,10 @@ const ASSUME_SYNCED_REPAIR_SUPPRESSION_MS = 5_000;
 const REPAIR_CONFIRMATION_HASH_BATCH_SIZE = 1_024;
 // Total confirmed hashes kept per log for reconnect entry inventories.
 const ENTRY_INVENTORY_CONFIRMED_LIMIT = 65_536;
+const JOIN_INVENTORY_MIN_ENTRIES = 8;
+const JOIN_INVENTORY_PAGES = 3;
+const JOIN_INVENTORY_MAX_ACTIVE = 2;
+const JOIN_INVENTORY_TIMEOUT_MS = 500;
 
 // Hashes a peer reported present during a reconnect entry inventory. They are
 // trusted while every field but `hashes` is unchanged, so a pass restarted by a
@@ -2569,6 +2573,7 @@ export class SharedLog<
 	// boundaries, so host-side inference is unchanged.
 	private _coordinates!: CoordinatePersistenceCoordinator<any>;
 	private _entryInventoryRecovery?: EntryInventoryRecovery<PeerSession>;
+	private _joinInventoryProbes?: Map<string, AbortController>;
 	// Per peer, the hashes it confirmed in the current inventory scope. Created
 	// in open(), since deserialized instances skip field initializers, or by
 	// entryInventoryConfirmationsFor on an instance that never ran open().
@@ -11835,6 +11840,57 @@ export class SharedLog<
 		};
 	}
 
+	private async requestEntryInventoryPage(
+		peer: string,
+		transportSession: bigint,
+		hashes: string[],
+		pageSignal: AbortSignal,
+		current: () => boolean,
+	) {
+		const requested = new Set(hashes);
+		let physical: Promise<void> | undefined;
+		let responses: Awaited<ReturnType<typeof this.rpc.request>>;
+		try {
+			responses = await this.rpc.request(
+				new RequestEntryInventoryV1({
+					expectedReceiverSession: transportSession,
+					hashes,
+				}),
+				{
+					mode: new SilentDelivery({ to: [peer], redundancy: 1 }),
+					amount: 1,
+					priority: SYNC_MESSAGE_PRIORITY,
+					timeout: 1_000,
+					signal: pageSignal,
+					isCurrent: current,
+					onPhysicalSettlement: (settled) => {
+						physical = settled;
+					},
+				},
+			);
+		} finally {
+			// RPC timeout/abort can precede publish settlement. Keep this worker
+			// charged until the physical operation actually relinquishes ownership.
+			await physical;
+		}
+		if (responses.length !== 1) return;
+		const result = responses[0]!;
+		if (
+			!(result.response instanceof ConfirmEntriesMessage) ||
+			result.from?.hashcode() !== peer ||
+			result.message.header.session !== transportSession ||
+			result.response.hashes.length > hashes.length
+		)
+			return;
+		const present = new Set(result.response.hashes);
+		if (
+			present.size !== result.response.hashes.length ||
+			[...present].some((hash) => !requested.has(hash))
+		)
+			return;
+		return present;
+	}
+
 	private async recoverEntryInventoryPage(
 		peer: string,
 		transportSession: bigint,
@@ -11847,7 +11903,6 @@ export class SharedLog<
 		const timer = setTimeout(() => deadline.abort(), 2_000);
 		const pageSignal = AbortSignal.any([signal, deadline.signal]);
 		const current = () => !pageSignal.aborted && isCurrent();
-		const requested = new Set(hashes);
 		let sent = false;
 		try {
 			while (current()) {
@@ -11858,46 +11913,14 @@ export class SharedLog<
 					pageSignal,
 				);
 				if (!current()) return false;
-				let physical: Promise<void> | undefined;
-				let responses: Awaited<ReturnType<typeof this.rpc.request>>;
-				try {
-					responses = await this.rpc.request(
-						new RequestEntryInventoryV1({
-							expectedReceiverSession: transportSession,
-							hashes,
-						}),
-						{
-							mode: new SilentDelivery({ to: [peer], redundancy: 1 }),
-							amount: 1,
-							priority: SYNC_MESSAGE_PRIORITY,
-							timeout: 1_000,
-							signal: pageSignal,
-							isCurrent: current,
-							onPhysicalSettlement: (settled) => {
-								physical = settled;
-							},
-						},
-					);
-				} finally {
-					// RPC timeout/abort can precede publish settlement. Keep this worker
-					// charged until the physical operation actually relinquishes ownership.
-					await physical;
-				}
-				if (responses.length !== 1) return false;
-				const result = responses[0]!;
-				if (
-					!(result.response instanceof ConfirmEntriesMessage) ||
-					result.from?.hashcode() !== peer ||
-					result.message.header.session !== transportSession ||
-					result.response.hashes.length > hashes.length
-				)
-					return false;
-				const present = new Set(result.response.hashes);
-				if (
-					present.size !== result.response.hashes.length ||
-					[...present].some((hash) => !requested.has(hash))
-				)
-					return false;
+				const present = await this.requestEntryInventoryPage(
+					peer,
+					transportSession,
+					hashes,
+					pageSignal,
+					current,
+				);
+				if (!present) return false;
 				// A reply that crossed a local write is never acted on, but what the
 				// peer reported present is still true, so the caller may keep it.
 				onPresent?.(present);
@@ -12230,6 +12253,125 @@ export class SharedLog<
 		}
 	}
 
+	// Both receivers of a concurrent write know its writer has it, but not
+	// that the other receiver does. Ask before retrying with full payloads.
+	private probeJoinRepairInventory(
+		target: string,
+		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
+		controller: AbortController,
+	) {
+		const mode = "join-authoritative";
+		const targets = this._repairFrontierByMode.get(mode);
+		const frontier = targets?.get(target);
+		const active = (this._joinInventoryProbes ??= new Map());
+		if (
+			!frontier ||
+			frontier !== entries ||
+			active.has(target) ||
+			active.size >= JOIN_INVENTORY_MAX_ACTIVE
+		)
+			return;
+		const session = this.currentReplicationPeerSession(
+			target,
+			SYNC_CAPABILITY_ENTRY_INVENTORY,
+		);
+		if (!session || session.peerSession.hasPredecessor) return;
+		const lower = this.log.entryIndex;
+		const sameTarget = () => {
+			if (
+				!this.isRepairLifecycleActive(controller) ||
+				this._repairFrontierByMode.get(mode)?.get(target) !== frontier
+			)
+				return false;
+			const now = this.currentReplicationPeerSession(
+				target,
+				SYNC_CAPABILITY_ENTRY_INVENTORY,
+			);
+			return (
+				now?.peerSession === session.peerSession &&
+				now.receiveEpoch === session.receiveEpoch &&
+				now.capabilitySession === session.capabilitySession
+			);
+		};
+		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
+		const probe = new AbortController();
+		const signal = AbortSignal.any([controller.signal, probe.signal]);
+		const current = () =>
+			!signal.aborted &&
+			sameTarget() &&
+			this.log.entryIndex === lower &&
+			this.isReceiveOwnershipSnapshotStable(revision) &&
+			!this._repairFrontierBypassKnownPeersByMode.get(mode)?.has(target);
+		if (!current()) return;
+		const candidates = new Map<string, RepairDispatchEntry<R>>();
+		for (const [hash, entry] of frontier) {
+			// Canonical CID strings are ASCII. Fit even a full page in 16 KiB.
+			if (
+				hash.length <= 128 &&
+				hash !== this._appendHistoryCredit?.tipHash &&
+				!this.isEntryKnownByPeer(hash, target)
+			)
+				candidates.set(hash, entry);
+			if (candidates.size === ENTRY_INVENTORY_PAGE_SIZE * JOIN_INVENTORY_PAGES)
+				break;
+		}
+		if (candidates.size < JOIN_INVENTORY_MIN_ENTRIES) return;
+
+		active.set(target, probe);
+		const timer = setTimeout(() => probe.abort(), JOIN_INVENTORY_TIMEOUT_MS);
+		const run = async () => {
+			const hashes = [...candidates.keys()];
+			let retryEmpty = true;
+			for (let i = 0; i < hashes.length; ) {
+				const page = hashes.slice(i, i + ENTRY_INVENTORY_PAGE_SIZE);
+				if (
+					!current() ||
+					this.reservePersistedReceiptEgress(
+						target,
+						session.capabilitySession,
+						page.length,
+					) !== 0
+				)
+					break;
+				const present = await this.requestEntryInventoryPage(
+					target,
+					session.capabilitySession,
+					page,
+					signal,
+					current,
+				);
+				if (!current() || !present) break;
+				// A busy peer can return an empty page during a mutation.
+				// Give it one more chance within the same time and credit limits.
+				if (!present.size && retryEmpty) {
+					retryEmpty = false;
+					continue;
+				}
+				i += page.length;
+				// Retire only the exact join work confirmed by this reply. No
+				// knowledge marks, churn confirmations or durable delivery credit.
+				for (const hash of present) {
+					if (frontier.get(hash) === candidates.get(hash)) frontier.delete(hash);
+				}
+				if (!frontier.size) {
+					targets!.delete(target);
+					break;
+				}
+			}
+		};
+		// Keep the slot charged until the physical publish settles, even
+		// after the timer or the repair runner has cancelled the probe.
+		const settled = run()
+			.catch(() => {
+				// Unconfirmed entries stay on the normal repair path.
+			})
+			.finally(() => {
+				clearTimeout(timer);
+				active.delete(target);
+			});
+		return { abort: () => probe.abort(), settled };
+	}
+
 	private async sendMaybeMissingEntriesNow(
 		target: string,
 		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
@@ -12434,9 +12576,21 @@ export class SharedLog<
 								)
 							: steadyStateDelay;
 					attemptIndex = Math.min(attemptIndex + 1, retrySchedule.length - 1);
-					if (!(await this.sleepTracked(waitMs, repairLifecycleController))) {
-						return;
-					}
+					// Use only the existing retry interval. Never wait for inventory
+					// at dispatch time, even if publishing the RPC is still blocked.
+					const probe =
+						mode === "join-authoritative" &&
+						waitMs >= JOIN_INVENTORY_TIMEOUT_MS &&
+						remaining.size >= JOIN_INVENTORY_MIN_ENTRIES
+							? this.probeJoinRepairInventory(
+									target,
+									remaining,
+									repairLifecycleController,
+								)
+							: undefined;
+					const awake = await this.sleepTracked(waitMs, repairLifecycleController);
+					probe?.abort();
+					if (!awake) return;
 				}
 			} finally {
 				if (activeTargets.get(target) === runnerToken) {
@@ -25894,7 +26048,13 @@ export class SharedLog<
 			this.throwIfNativeDurableCommitFailed();
 			// No barriers, fsync or durable acknowledgment: only a fresh presence
 			// answer to this exact RPC request. Never feed this into delivery receipts.
-			return new ConfirmEntriesMessage({ hashes: current() ? present : [] });
+			// A checked prune can start while later hashes are being read,
+			// without yet mutating the lower index.
+			return new ConfirmEntriesMessage({
+				hashes: current()
+					? present.filter((hash) => !this._checkedPrune.hasActiveWork(hash))
+					: [],
+			});
 		} finally {
 			const remaining =
 				(this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 1) - 1;
@@ -26204,6 +26364,7 @@ export class SharedLog<
 
 		const coordinatorCleanupStartedAt = syncProfileStart(syncProfile);
 		this.removeEntriesKnownByPeer(hashes, from);
+		this._joinInventoryProbes?.get(from)?.abort();
 		// A prune request means the sender is preparing to stop retaining these
 		// hashes. Any receipt it gave our current generation is therefore stale,
 		// even when we cannot grant its reciprocal request.
