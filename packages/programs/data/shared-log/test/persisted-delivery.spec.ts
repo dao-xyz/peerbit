@@ -50,6 +50,7 @@ import {
 } from "../src/sync/persisted-transfer-receives.js";
 import {
 	ConfirmEntriesMessage,
+	RequestEntryInventoryV1,
 	RequestPersistedEntriesV1,
 } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/index.js";
@@ -4358,6 +4359,113 @@ describe("append delivery options — persisted receipts", function () {
 			}
 		});
 	}
+
+	it("hands an inventory slot to a concurrent receipt without a retry or repair", async () => {
+		const { writer, receiver } = await openPair(true);
+		await waitForPersistedCapability(writer, receiver);
+		const log = writer.log as any;
+		const remote = receiver.log as any;
+		log._entryInventoryRecovery.close();
+		sinon.stub(log, "dispatchMaybeMissingEntries");
+		const add = (value: string) =>
+			writer.add(value, { target: "none", meta: { next: [] } });
+		const { entry: a } = await add("held-receipt");
+		const { entry: b } = await add("contended-receipt");
+		await receiver.log.join([a, b]);
+		await waitForResolved(() =>
+			expect(remote.log.entryIndex.captureMutationGeneration()).to.not.equal(
+				undefined,
+			),
+		);
+
+		// Hold an unrelated inventory read and A's receipt. Neither can
+		// supply evidence for B, which needs its own durability barrier.
+		const absent = (await calculateRawCid(randomBytes(32))).cid;
+		const first = pDefer<void>();
+		const inventory = pDefer<void>();
+		const gates = new Map([
+			[a.hash, first],
+			[absent, inventory],
+		]);
+		const blocks = remote.remoteBlocks.localStore;
+		const read = blocks.hasMany.bind(blocks);
+		sinon.stub(blocks, "hasMany").callsFake(async (value) => {
+			const hashes = value as string[];
+			const gate = hashes.length === 1 && gates.get(hashes[0]!);
+			if (gate) {
+				const result = await read(hashes);
+				gates.delete(hashes[0]!);
+				await gate.promise;
+				return result;
+			}
+			return read(hashes);
+		});
+		const storage = remote.resolvePersistedReceiptStorage();
+		sinon.stub(remote, "resolvePersistedReceiptStorage").returns(storage);
+		const barrier = sinon.spy(storage.block, "barrier");
+		const push = sinon.spy(log, "pushEntryHashes");
+		const handle = remote.handleRequestPersistedEntriesV1.bind(remote);
+		const arrivals: number[] = [];
+		sinon
+			.stub(remote, "handleRequestPersistedEntriesV1")
+			.callsFake((...args: any[]) => {
+				const result = handle(...args);
+				if (args[0].hashes.includes(b.hash)) {
+					arrivals.push(remote._persistedReceiptRequestsInFlightTotal);
+					inventory.resolve();
+				}
+				return result;
+			});
+
+		const expectedReceiverSession = remote.ownTransportSession();
+		const ask = (
+			request: RequestEntryInventoryV1 | RequestPersistedEntriesV1,
+		) =>
+			writer.log.rpc.request(request, {
+				mode: new SilentDelivery({
+					to: [receiver.node.identity.publicKey],
+					redundancy: 1,
+				}),
+				amount: 1,
+				timeout: 10_000,
+			});
+		const held = ask(
+			new RequestPersistedEntriesV1({
+				expectedReceiverSession,
+				hashes: [a.hash],
+			}),
+		);
+		const page = ask(
+			new RequestEntryInventoryV1({
+				expectedReceiverSession,
+				hashes: [absent],
+			}),
+		);
+		const drain = Promise.allSettled([held, page]);
+		try {
+			await waitForResolved(() => expect(gates.size).to.equal(0));
+			expect(remote._persistedReceiptRequestsInFlightTotal).to.equal(2);
+			// Probe the pre-joined entry through the real sender settlement loop.
+			await log.settlePersistedDelivery(planningRecords(log, [b]), 2, {
+				reliability: "persisted",
+				minAcks: 1,
+			});
+			expect(arrivals).to.deep.equal([2]);
+			expect(barrier.calledOnce).to.equal(true);
+			expect(push.notCalled).to.equal(true);
+			expect(
+				((await page)[0]!.response as ConfirmEntriesMessage).hashes,
+			).to.deep.equal([]);
+		} finally {
+			inventory.resolve();
+			first.resolve();
+			await drain;
+		}
+		expect(
+			((await held)[0]!.response as ConfirmEntriesMessage).hashes,
+		).to.deep.equal([a.hash]);
+		expect(remote._persistedReceiptRequestsInFlightTotal).to.equal(0);
+	});
 
 	it("reissues an idempotent receipt after the first durable response is lost", async () => {
 		const { writer, receiver } = await openPair(true);

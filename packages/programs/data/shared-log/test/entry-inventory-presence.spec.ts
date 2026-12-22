@@ -376,6 +376,102 @@ describe("entry inventory correlated presence", function () {
 		expectNoStorage(spies);
 	});
 
+	const fillSlots = async (includeInventory = true) => {
+		const log = (await openStore()).log as any;
+		allowInventorySession(log);
+		const current = sandbox
+			.stub(log, "isPersistedReceiptRequestSessionCurrent")
+			.returns(true);
+		const ingress = sandbox.spy(log, "admitPersistedReceiptIngress");
+		const held = [gate(), gate()];
+		const blocks = sandbox.stub(log.remoteBlocks.localStore, "hasMany");
+		for (const [index, hold] of held.entries()) {
+			blocks.onCall(index).callsFake(async () => {
+				await hold.promise;
+				return [false];
+			});
+		}
+		blocks.resolves([false]);
+		const hashes = [await newHash(0)];
+		const receipt = (
+			lease = new AbortController(),
+			ownership = new AbortController(),
+		) =>
+			track<ConfirmEntriesMessage | undefined>(
+				log.handleRequestPersistedEntriesV1(
+					new RequestPersistedEntriesV1({
+						expectedReceiverSession: 1n,
+						hashes,
+					}),
+					context,
+					{ ...lane, lease, ownershipLifecycleController: ownership },
+				),
+			);
+		const first = includeInventory
+			? track(log.handleRequestEntryInventoryV1(request(hashes), context, lane))
+			: receipt();
+		const second = receipt();
+		expect(blocks.calledTwice).to.equal(true);
+		return { log, receipt, current, blocks, ingress, held, first, second };
+	};
+
+	it("hands off the first freed receipt slot without increasing work or charging twice", async () => {
+		const { log, receipt, blocks, ingress, held, first, second } =
+			await fillSlots();
+		const waiting = receipt();
+		expect(await receipt()).to.equal(undefined); // one waiter only
+		expect(blocks.calledTwice).to.equal(true);
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(2);
+		held[1]!.resolve(); // inventory is still running
+		await second;
+		expect((await waiting)?.hashes).to.deep.equal([]);
+		expect(blocks.calledThrice).to.equal(true);
+		expect(ingress.callCount).to.equal(4);
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(1);
+		held[0]!.resolve();
+		await first;
+		expect(log._persistedReceiptRequestsInFlight.size).to.equal(0);
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+	});
+
+	it("keeps receipt-only saturation quiet without parking another receipt", async () => {
+		const { receipt, blocks, held } = await fillSlots(false);
+		const overflow = receipt();
+		held[0]!.resolve();
+		expect(await overflow).to.equal(undefined);
+		expect(blocks.calledTwice).to.equal(true);
+	});
+
+	it("frees a waiting receipt on cancellation or expiry and rechecks its session on handoff", async () => {
+		const { receipt, current, blocks, held, first, second, log } =
+			await fillSlots();
+		const clock = sandbox.useFakeTimers({
+			toFake: ["setTimeout", "clearTimeout"],
+		});
+		for (const source of ["lease", "ownership", "timeout"]) {
+			const lease = new AbortController();
+			const ownership = new AbortController();
+			const waiting = receipt(lease, ownership);
+			expect(clock.countTimers()).to.equal(1);
+			if (source === "lease") lease.abort();
+			else if (source === "ownership") ownership.abort();
+			else clock.tick(250);
+			expect(await waiting).to.equal(undefined);
+			expect(clock.countTimers()).to.equal(0);
+			expect(log._persistedReceiptRequestsInFlightTotal).to.equal(2);
+		}
+		const stale = receipt();
+		current.returns(false);
+		held[0]!.resolve();
+		await first;
+		expect(await stale).to.equal(undefined);
+		expect(clock.countTimers()).to.equal(0);
+		expect(blocks.calledTwice).to.equal(true);
+		held[1]!.resolve();
+		await second;
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+	});
+
 	it("does not read when the lower mutation generation cannot be captured", async () => {
 		const log = (await openStore()).log as any;
 		allowInventorySession(log);
