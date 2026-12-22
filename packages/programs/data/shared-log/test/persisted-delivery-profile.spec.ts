@@ -175,6 +175,9 @@ describe("append delivery options — persisted profiling", function () {
 		);
 		const previousProfile = log._logProperties.sync?.profile;
 		log._logProperties.sync = { ...log._logProperties.sync, profile };
+		// A background role change must not plan pruning against the
+		// scripted remote-only leader map used by this delivery.
+		sandbox.stub(log, "pruneCurrentHeadsNoLongerLed").resolves();
 		const plan = sandbox
 			.stub(log, "findLeadersFromEntry")
 			.callsFake(async (...args: any[]) => {
@@ -238,7 +241,11 @@ describe("append delivery options — persisted profiling", function () {
 						hashcode: () => {
 							calls.push(`validate:${peer}`);
 							consumed.add(peer);
-							if (consumed.size === 2) twoConsumed.resolve();
+							// The batcher validates the peer before handing the
+							// receipt back to its caller. Let both peers
+							// record progress while the third peer is still held.
+							if (consumed.size === 2)
+								setTimeout(() => twoConsumed.resolve(), 0);
 							return peer;
 						},
 					},

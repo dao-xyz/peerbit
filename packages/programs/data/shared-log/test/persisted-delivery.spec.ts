@@ -6134,10 +6134,17 @@ describe("append delivery options — persisted receipts", function () {
 			signal?: AbortSignal,
 			priority?: number,
 			minAcks = 1,
+			timeout?: number,
 		) =>
 			writer.log.deliverPersistedEntries([value], {
 				target: "replicators",
-				delivery: { reliability: "persisted", minAcks, signal, priority },
+				delivery: {
+					reliability: "persisted",
+					minAcks,
+					signal,
+					priority,
+					timeout,
+				},
 			});
 		return {
 			writer,
@@ -6151,6 +6158,118 @@ describe("append delivery options — persisted receipts", function () {
 				[deliver(entry, signal), deliver(second!)] as const,
 		};
 	};
+
+	it("shares initial explicit-deadline receipts but retries a missing hash directly", async () => {
+		const { log, response, entry, second, hashes, deliver } =
+			await openConcurrentReceipts();
+		const requests: string[][] = [];
+		const shared = sinon.spy(log.persistedReceiptBatcher, "query");
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const message = args[0] as RequestPersistedEntriesV1;
+			requests.push([...message.hashes]);
+			return response(requests.length === 1 ? [entry.hash] : message.hashes);
+		});
+		await Promise.all([
+			deliver(entry, undefined, 1, 1, 5_000),
+			deliver(second, undefined, 1, 1, 30_000),
+		]);
+		expect(requests[0]).to.have.members(hashes);
+		expect(requests.slice(1)).to.deep.equal([[second.hash]]);
+		expect(shared.callCount).to.equal(2);
+	});
+
+	it("does not extend an expired explicit deadline through a shared receipt", async () => {
+		const { log, response, entry, second, hashes, deliver } =
+			await openConcurrentReceipts();
+		const clock = sinon.useFakeTimers();
+		const release = pDefer<void>();
+		const request = sinon
+			.stub(log.rpc, "request")
+			.callsFake(async (...args: unknown[]) => {
+				await release.promise;
+				return response((args[0] as RequestPersistedEntriesV1).hashes);
+			});
+		const stop = new AbortController();
+		const early = deliver(entry, stop.signal, 1, 1, 5_000).catch((e) => e);
+		const late = deliver(second, stop.signal, 1, 1, 12_000);
+		try {
+			await clock.tickAsync(10);
+			expect(request.callCount).to.equal(1);
+			expect(request.firstCall.args[0].hashes).to.have.members(hashes);
+			// A stalled RPC may outlive one caller's deadline.
+			await clock.tickAsync(5_000);
+			const error = await early;
+			expect(error).to.be.instanceOf(PersistedDeliveryError);
+			expect(error.cause).to.be.instanceOf(TimeoutError);
+			expect(error.committedHashes).to.deep.equal([entry.hash]);
+			expect(request.firstCall.args[1].signal.aborted).to.equal(false);
+			release.resolve();
+			await clock.tickAsync(10);
+			await late;
+			expect(request.callCount).to.equal(1);
+		} finally {
+			const done = Promise.allSettled([early, late]);
+			stop.abort();
+			release.resolve();
+			await clock.tickAsync(0);
+			await done;
+			clock.restore();
+		}
+	});
+
+	it("keeps short remaining deadlines out of a saturated receipt queue", async () => {
+		const { log, response, entry, second, deliver } =
+			await openConcurrentReceipts();
+		const physical = pDefer<void>();
+		const requests: number[] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { priority, onPhysicalSettlement } = args[1] as {
+				priority: number;
+				onPhysicalSettlement?: (settled: Promise<void>) => void;
+			};
+			requests.push(priority);
+			onPhysicalSettlement?.(physical.promise);
+			return response((args[0] as RequestPersistedEntriesV1).hashes);
+		});
+		const clock = sinon.useFakeTimers();
+		const stop = new AbortController();
+		const pending: Promise<void>[] = [];
+		try {
+			for (const priority of [1, 2, 3]) {
+				pending.push(deliver(entry, stop.signal, priority, 1, 10_000));
+			}
+			await clock.tickAsync(10);
+			expect(requests).to.deep.equal([1, 2]);
+			// A 5s budget would qualify at the start, but the transfer
+			// leaves too little time for both the queue and a full attempt.
+			log.pushEntryHashes.callsFake(
+				async (
+					_peer: string,
+					hashes: string[],
+					options: { onChunkAttempted: (hashes: string[]) => void },
+				) => {
+					options.onChunkAttempted(hashes);
+					await new Promise((resolve) => setTimeout(resolve, 1_100));
+				},
+			);
+			const urgent = deliver(second, stop.signal, 4, 1, 5_000);
+			pending.push(urgent);
+			await clock.tickAsync(1_110);
+			expect(requests).to.deep.equal([1, 2, 4]);
+			await urgent;
+			physical.resolve();
+			await clock.tickAsync(10);
+			expect(requests).to.deep.equal([1, 2, 4, 3]);
+			await Promise.all(pending);
+		} finally {
+			const done = Promise.allSettled(pending);
+			physical.resolve();
+			stop.abort();
+			await clock.tickAsync(0);
+			await done;
+			clock.restore();
+		}
+	});
 
 	for (const reply of ["subset", "duplicate", "extra", "stale session"]) {
 		it(`coalesces singleton receipts and retries only unconfirmed hashes (${reply})`, async () => {
