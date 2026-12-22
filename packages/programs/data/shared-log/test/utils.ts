@@ -3,7 +3,7 @@ import type { PublicSignKey } from "@peerbit/crypto";
 import type { Entry } from "@peerbit/log";
 import type { ProgramClient } from "@peerbit/program";
 import type { TopicControlPlane } from "@peerbit/pubsub";
-import { delay, waitForResolved } from "@peerbit/time";
+import { AbortError, delay, waitForResolved } from "@peerbit/time";
 import { expect } from "chai";
 import {
 	EXCHANGE_HEADS_REPAIR_HINT,
@@ -190,7 +190,7 @@ export const slowDownPubSubWritesWithSeed = (
 		const waitForWriteFn = peer.waitForWrite.bind(peer);
 		const pendingWrites = new Set<Promise<void>>();
 		const writeFailures: any[] = [];
-		peer.waitForWrite = (bytes, priority, signal) => {
+		peer.waitForWrite = (...args) => {
 			const canDelay = abortSignal ? abortSignal.aborted === false : true;
 			if (
 				canDelay &&
@@ -204,13 +204,17 @@ export const slowDownPubSubWritesWithSeed = (
 				const delayMs =
 					options.minDelayMs +
 					Math.floor(random() * (maxDelayMs - options.minDelayMs + 1));
+				let cancelledBeforeWrite = false;
 				const pending = (async () => {
 					try {
 						await delay(delayMs, { signal: abortSignal });
 					} catch (error) {
 						// Abort just means "stop delaying new pubsub writes now".
 					}
-					await waitForWriteFn(bytes, priority, signal);
+					// The caller can cancel during the artificial delay. Preserve its
+					// rejection, but don't report it again as a transport failure.
+					cancelledBeforeWrite = args[2]?.aborted === true;
+					await waitForWriteFn(...args);
 				})();
 				pending.then(
 					() => {
@@ -218,7 +222,10 @@ export const slowDownPubSubWritesWithSeed = (
 					},
 					(error) => {
 						pendingWrites.delete(pending);
-						if (!abortSignal?.aborted) {
+						if (
+							!abortSignal?.aborted &&
+							!(cancelledBeforeWrite && error instanceof AbortError)
+						) {
 							writeFailures.push(error);
 						}
 					},
@@ -226,7 +233,7 @@ export const slowDownPubSubWritesWithSeed = (
 				pendingWrites.add(pending);
 				return pending;
 			}
-			return waitForWriteFn(bytes, priority, signal);
+			return waitForWriteFn(...args);
 		};
 		restoreFns.push(async () => {
 			peer.waitForWrite = waitForWriteFn;

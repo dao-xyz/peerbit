@@ -16,6 +16,7 @@ import pDefer from "p-defer";
 import sinon from "sinon";
 import { Uint8ArrayList } from "uint8arraylist";
 import {
+	BackpressureError,
 	DirectStream,
 	type DirectStreamComponents,
 	type InboundStreamRecord,
@@ -62,6 +63,265 @@ const pauseClose = async (peer: PeerStreams) => {
 const tick = async () => {
 	for (let i = 0; i < 12; i++) await Promise.resolve();
 };
+
+describe("stream aggregate queue accounting", () => {
+	let node: Awaited<ReturnType<typeof createNode>>;
+	let writer: ReplacementStream;
+	let clock: sinon.SinonFakeTimers;
+	const options = (perPeer: number, total: number) => {
+		// The production constructor floors both limits at one maximum frame.
+		(writer as any).outboundQueueOptions = {
+			maxBufferedBytes: perPeer,
+			reservedPriorityBytes: 0,
+			maxTotalBufferedBytes: total,
+			reservedTotalPriorityBytes: 0,
+		};
+	};
+	const add = async () => {
+		const key = (await Ed25519Keypair.create()).publicKey;
+		return writer.addPeer(key.toPeerId(), key, protocol, key.hashcode());
+	};
+	const attach = async (peer: PeerStreams, id = "blocked") => {
+		const outbound = raw(id);
+		outbound.send = () => false;
+		await peer.attachOutboundStream(outbound);
+		return outbound;
+	};
+	const blocked = async () => {
+		const peer = await add();
+		await attach(peer);
+		// The first frame flows straight into the waiting pump.
+		peer.write(new Uint8Array(1), 0);
+		return peer;
+	};
+	beforeEach(async () => {
+		node = await createNode();
+		writer = node.services.directstream;
+		// Prevent the raw transport's fallback drain timer from racing assertions.
+		clock = sinon.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	});
+	afterEach(async () => {
+		clock.restore();
+		await node.stop();
+	});
+
+	it("measures only changing queues across a full fanout", async () => {
+		const peers = await Promise.all(Array.from({ length: 16 }, blocked));
+		const probes = peers.map((peer) =>
+			sinon.spy(peer, "_getActiveOutboundPushable"),
+		);
+		await Promise.all(
+			peers.map((peer, i) =>
+				writer["waitForPeerWrite"](peer, new Uint8Array(i + 1), i % 4),
+			),
+		);
+		for (const _ of peers) expect(writer.getQueuedBytes()).to.equal(136);
+		for (const probe of probes) expect(probe.callCount).to.be.at.most(2);
+		await Promise.all(peers.map((peer) => peer.close()));
+		expect(writer.getQueuedBytes()).to.equal(0);
+	});
+
+	it("counts only the active candidate and transfers its charge on promotion", async () => {
+		const peer = await blocked();
+		const first = peer.rawOutboundStreams[0];
+		peer.write(new Uint8Array(3), 0);
+		await attach(peer, "second");
+		const second = peer["outboundStreams"][1].pushable;
+		second.push(new Uint8Array(1));
+		second.push(new Uint8Array(7));
+		expect(writer.getQueuedBytes()).to.equal(3);
+		first.abort(new AbortError("old"));
+		expect(writer.getQueuedBytes()).to.equal(0);
+		peer.forcePruneOutbound();
+		expect(peer._getActiveOutboundPushable()).to.equal(second);
+		expect(writer.getQueuedBytes()).to.equal(7);
+		await tick();
+		expect(writer.getQueuedBytes()).to.equal(7);
+		await peer.close();
+		expect(writer.getQueuedBytes()).to.equal(0);
+	});
+
+	it("refreshes the active candidate when a partial failure leaves two survivors", async () => {
+		options(3, 10);
+		const peer = await blocked();
+		peer.write(new Uint8Array(3), 0);
+		await attach(peer, "second");
+		await attach(peer, "third");
+		expect(writer.getQueuedBytes()).to.equal(3);
+		peer.write(new Uint8Array(1), 0);
+		expect(peer._getOutboundCount()).to.equal(2);
+		expect(writer.getQueuedBytes()).to.equal(0);
+		peer.write(new Uint8Array(2), 0);
+		expect(writer.getQueuedBytes()).to.equal(2);
+	});
+
+	it("releases a blocked writer at replacement and ignores late retired events", async () => {
+		options(3, 3);
+		const old = await add();
+		const key = old.publicKey;
+		const release = await pauseClose(old);
+		old.write(new Uint8Array(1), 0);
+		old.write(new Uint8Array(3), 0);
+		const closing = old.close();
+		try {
+			const other = await blocked();
+			expect(writer.getQueuedBytes()).to.equal(3);
+			const pending = writer["waitForPeerWrite"](other, new Uint8Array(1));
+			expect(writer["totalOutboundQueueWaiters"].size).to.equal(1);
+			const replacement = writer.addPeer(key.toPeerId(), key, protocol, "new");
+			await pending;
+			await attach(replacement);
+			replacement.write(new Uint8Array(1), 0);
+			replacement.write(new Uint8Array(2), 0);
+			expect(writer.getQueuedBytes()).to.equal(3);
+			old.dispatchEvent(new CustomEvent("queue:outbound"));
+			release();
+			await closing;
+			expect(writer.getQueuedBytes()).to.equal(3);
+			await writer["_removePeer"](key);
+			expect(writer.getQueuedBytes()).to.equal(1);
+		} finally {
+			release();
+			await closing;
+		}
+	});
+
+	it("handles direct same-size map replacement, deletion and clear", async () => {
+		const old = await blocked();
+		old.write(new Uint8Array(3), 0);
+		const key = old.publicKey;
+		const unmanaged = new PeerStreams({
+			peerId: key.toPeerId(),
+			publicKey: key,
+			protocol,
+			connId: "external",
+		});
+		try {
+			writer.peers.set(key.hashcode(), unmanaged);
+			await attach(unmanaged);
+			unmanaged.write(new Uint8Array(1), 0);
+			unmanaged.write(new Uint8Array(5), 0);
+			expect(writer.getQueuedBytes()).to.equal(5);
+			writer.peers.delete(key.hashcode());
+			expect(writer.getQueuedBytes()).to.equal(0);
+			writer.peers.set(key.hashcode(), old);
+			expect(writer.getQueuedBytes()).to.equal(3);
+			writer.peers.clear();
+			expect(writer.getQueuedBytes()).to.equal(0);
+		} finally {
+			await Promise.all([old.close(), unmanaged.close()]);
+		}
+	});
+
+	it("wakes blocked writes on the first drain of a reinserted peer", async () => {
+		options(2, 2);
+		const a = await blocked();
+		const b = await blocked();
+		a.write(new Uint8Array(2), 0);
+		const key = a.publicKey.hashcode();
+		writer.peers.delete(key);
+		writer.peers.set(key, a);
+		const pending = writer["waitForPeerWrite"](b, new Uint8Array(1));
+		expect(writer["totalOutboundQueueWaiters"].size).to.equal(1);
+		await a._getActiveOutboundPushable()!.next();
+		expect(writer["totalOutboundQueueWaiters"].size).to.equal(0);
+		await pending;
+		expect(writer.getQueuedBytes()).to.equal(1);
+	});
+
+	it("rechecks aggregate limits after waiting for peer queue space", async () => {
+		options(2, 3);
+		const a = await blocked();
+		const b = await blocked();
+		a.write(new Uint8Array(1), 0);
+		a.write(new Uint8Array(1), 0);
+		const pending = writer["waitForPeerWrite"](a, new Uint8Array(1));
+		b.write(new Uint8Array(1), 0);
+		// Drain a byte and immediately spend it on B before A resumes.
+		const drain = a._getActiveOutboundPushable()!.next();
+		b.write(new Uint8Array(1), 0);
+		await drain;
+		await tick();
+		expect(writer.getQueuedBytes()).to.equal(3);
+		expect(writer["totalOutboundQueueWaiters"].size).to.equal(1);
+		await b._getActiveOutboundPushable()!.next();
+		await pending;
+		expect(writer.getQueuedBytes()).to.equal(3);
+		expect(a.getOutboundQueuedBytes()).to.equal(2);
+	});
+
+	for (const stop of ["abort", "close"] as const) {
+		it(`releases a node waiter on ${stop} while another peer holds the budget`, async () => {
+			options(2, 2);
+			const negotiating = await add();
+			const other = await blocked();
+			const controller = new AbortController();
+			const pending = writer["waitForPeerWrite"](
+				negotiating,
+				new Uint8Array(1),
+				0,
+				controller.signal,
+			);
+			other.write(new Uint8Array(2), 0);
+			await attach(negotiating);
+			await tick();
+			expect(writer["totalOutboundQueueWaiters"].size).to.equal(1);
+			if (stop === "close") await negotiating.close();
+			else controller.abort();
+			await expect(pending).to.be.rejectedWith(AbortError);
+			expect(writer["totalOutboundQueueWaiters"].size).to.equal(0);
+			expect(writer.getQueuedBytes()).to.equal(2);
+		});
+	}
+
+	for (const scope of ["node", "peer"] as const) {
+		it(`rejects a write larger than its entire ${scope} priority allowance`, async () => {
+			options(3, 3);
+			const limits = writer["outboundQueueOptions"]!;
+			if (scope === "node") limits.reservedTotalPriorityBytes = 2;
+			else limits.reservedPriorityBytes = 2;
+			const peer = await blocked();
+			// A retry against an empty queue never makes progress. Fail a
+			// second attempt explicitly so a regression cannot starve the timer.
+			const original = writer["assertTotalQueueCapacity"].bind(writer);
+			let attempts = 0;
+			writer["assertTotalQueueCapacity"] = (...args) => {
+				if (++attempts > 1) throw new Error("unexpected retry");
+				original(...args);
+			};
+			const payload = new Uint8Array(2);
+			const error = await writer["waitForPeerWrite"](peer, payload, 0).catch(
+				(error: unknown) => error,
+			);
+			expect(error).to.be.instanceOf(BackpressureError);
+			expect(error).to.include({ scope, attemptedBytes: 2, limitBytes: 1 });
+			expect(writer["totalOutboundQueueWaiters"].size).to.equal(0);
+			expect(writer.getQueuedBytes()).to.equal(0);
+			writer["assertTotalQueueCapacity"] = original;
+			await writer["waitForPeerWrite"](peer, payload, 3);
+			expect(writer.getQueuedBytes()).to.equal(2);
+		});
+
+		it(`does not enqueue after a ${scope} drain and abort in the same turn`, async () => {
+			options(2, scope === "node" ? 2 : 3);
+			const peer = await blocked();
+			peer.write(new Uint8Array(2), 0);
+			const controller = new AbortController();
+			const pending = writer["waitForPeerWrite"](
+				peer,
+				new Uint8Array(1),
+				0,
+				controller.signal,
+			);
+			const drain = peer._getActiveOutboundPushable()!.next();
+			controller.abort();
+			await drain;
+			await expect(pending).to.be.rejectedWith(AbortError);
+			expect(writer["totalOutboundQueueWaiters"].size).to.equal(0);
+			expect(writer.getQueuedBytes()).to.equal(0);
+		});
+	}
+});
 
 describe("stream same-identity replacement ownership", () => {
 	it("retains failed retirement and drains other closes before reporting failure", async () => {
