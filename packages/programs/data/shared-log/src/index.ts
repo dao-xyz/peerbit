@@ -21059,6 +21059,7 @@ export class SharedLog<
 			store,
 			buffered: true,
 			flushOnAppend: true,
+			coalesceAppendFlush: isNode,
 		});
 	}
 

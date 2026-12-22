@@ -3003,6 +3003,11 @@ type NativeBackboneCoordinatePersistenceFiles = {
 export type NativeBackboneCoordinatePersistenceOptions =
 	NativeBackboneCoordinatePersistenceFiles & {
 		flushOnAppend?: boolean;
+		/**
+		 * Capture the first strict append's journal prefix in the next microtask.
+		 * As with queued flushes, do not mutate the backbone after close or drop.
+		 */
+		coalesceAppendFlush?: boolean;
 		flushMaxPendingBytes?: number;
 		flushIntervalMs?: number;
 		compactMaxJournalBytes?: number;
@@ -10076,6 +10081,7 @@ const bufferedCoordinateStoreFlush =
 
 export class NativeBackboneCoordinatePersistence {
 	readonly flushOnAppend: boolean;
+	private readonly coalesceAppendFlush: boolean;
 	readonly flushMaxPendingBytes?: number;
 	readonly flushIntervalMs?: number;
 	readonly compactMaxJournalBytes?: number;
@@ -10220,6 +10226,8 @@ export class NativeBackboneCoordinatePersistence {
 			this.supportsDrop &&
 			this.durableBarrier;
 		this.flushOnAppend = options.flushOnAppend ?? true;
+		this.coalesceAppendFlush =
+			this.flushOnAppend && options.coalesceAppendFlush === true;
 		this.flushMaxPendingBytes = resolveCoordinateFlushMaxPendingBytes(options);
 		if (options.flushIntervalMs != null) {
 			this.flushIntervalMs = Math.max(0, options.flushIntervalMs);
@@ -10873,6 +10881,16 @@ export class NativeBackboneCoordinatePersistence {
 		this.assertActive("flush on append");
 		if (!this.shouldFlushJournalOnAppend(backbone)) {
 			return 0;
+		}
+		if (this.coalesceAppendFlush && !this.persistenceQueue) {
+			// Reserve the queue before yielding so close, drop and explicit flushes
+			// cannot overtake us. Bursts can then share one durable prefix instead
+			// of syncing the first append separately. Later callers still queue
+			// their own cuts, including any suffix added during this write.
+			return this.enqueuePersistence(async () => {
+				await Promise.resolve();
+				return this.flushJournalInternal(backbone);
+			});
 		}
 		return this.flushJournal(backbone);
 	}
