@@ -13221,13 +13221,13 @@ export class SharedLog<
 					1,
 					fullReplicaRepairCandidates.size,
 				);
-				const nextFrontierByMode = new Map<
-					RepairDispatchMode,
-					Map<string, Map<string, RepairDispatchEntry<any>>>
-				>([
-					["join-authoritative", new Map()],
-					["churn", new Map()],
-				]);
+				// Join batches, including the tail, merge directly into the live
+				// frontier on flush. Replaying a whole join scan at the end would
+				// revive work confirmed while we awaited a later iterator page.
+				const churnFrontier = new Map<
+					string,
+					Map<string, RepairDispatchEntry<any>>
+				>();
 				const flushTarget = (mode: RepairDispatchMode, target: string) => {
 					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
 						return;
@@ -13289,12 +13289,11 @@ export class SharedLog<
 						}
 						return;
 					}
-					const sweepTargets = nextFrontierByMode.get(mode);
-					if (sweepTargets) {
-						let sweepSet = sweepTargets.get(target);
+					if (mode === "churn") {
+						let sweepSet = churnFrontier.get(target);
 						if (!sweepSet) {
 							sweepSet = new Map();
-							sweepTargets.set(target, sweepSet);
+							churnFrontier.set(target, sweepSet);
 						}
 						sweepSet.set(entry.hash, entry);
 					}
@@ -13450,17 +13449,14 @@ export class SharedLog<
 					}
 				}
 
-				for (const mode of pendingModes) {
+				if (pendingModes.has("churn")) {
 					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
 						return;
 					}
-					if (mode !== "join-authoritative" && mode !== "churn") {
-						continue;
-					}
-					const nextTargets = nextFrontierByMode.get(mode) ?? new Map();
+					const mode = "churn";
 					const frontierTargets = this._repairFrontierByMode.get(mode);
 					for (const target of pendingPeersByMode.get(mode) ?? []) {
-						const replacement = nextTargets.get(target);
+						const replacement = churnFrontier.get(target);
 						// These repairs are receipt-driven: a later sweep can have a narrower
 						// transient leader view, but it must not forget unconfirmed hashes
 						// that were already queued for this target.

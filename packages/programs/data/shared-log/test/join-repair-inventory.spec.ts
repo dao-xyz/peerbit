@@ -2,6 +2,7 @@ import { expect } from "chai";
 import pDefer from "p-defer";
 import sinon from "sinon";
 import { SharedLog } from "../src/index.js";
+import { AbsoluteReplicas, encodeReplicas } from "../src/replication.js";
 import {
 	ConfirmEntriesMessage,
 	type RequestEntryInventoryV1,
@@ -314,6 +315,55 @@ describe("entry inventory join repair", () => {
 			reply.resolve([]);
 			clock.restore();
 		}
+	});
+
+	it("does not restore a confirmed batch when the same join sweep finishes", async () => {
+		const h = harness();
+		const data = encodeReplicas(new AbsoluteReplicas(3));
+		const batch = (hashes: string[]) =>
+			hashes.map((hash) => ({ value: { hash, meta: { data } } }));
+		const first = h.hashes.slice(0, 8);
+		const tail = h.hashes.slice(8);
+		const runner = sinon.stub();
+		const next = sinon.stub();
+		next.onFirstCall().resolves(batch(first));
+		next.onSecondCall().callsFake(async () => {
+			// While the scan is between pages, the peer confirms all but
+			// one entry of the first batch. Keep that missing entry pending.
+			h.request.resolves(present(first.slice(1)));
+			await h.probe().settled;
+			return batch(tail);
+		});
+		const close = sinon.stub().resolves();
+		h.frontier.clear();
+		Object.assign(h.log, {
+			node: { identity: { publicKey: { hashcode: () => "self" } } },
+			_coordinates: {},
+			_entryCoordinatesIndex: {
+				iterate: () => ({ next, done: () => next.calledTwice, close }),
+			},
+			_repairSweepPendingModes: new Set([mode]),
+			_repairSweepPendingPeersByMode: new Map([[mode, new Set([peer])]]),
+			_repairSweepBypassKnownPeersByMode: new Map(),
+			_repairSweepOptimisticGidPeersPending: new Map(),
+			joinWarmup: { _repairSweepWarmupSessionByTarget: new Map() },
+			getFullReplicaRepairCandidates: async () => new Set([peer]),
+			planRepairDispatchBatch: async ({
+				entries,
+			}: {
+				entries: { hash: string }[];
+			}) =>
+				new Map([
+					[mode, new Map([[peer, entries.map((entry) => entry.hash)]])],
+				]),
+			repairSweepTargetBufferSize: first.length,
+			ensureRepairFrontierRunner: runner,
+		});
+		await h.log.runRepairSweep(h.controller);
+		expect(close.calledOnce).to.equal(true);
+		expect(h.request.calledOnce).to.equal(true);
+		expect(runner.calledTwice).to.equal(true);
+		expect([...h.targets.get(peer)!.keys()]).to.deep.equal([first[0], ...tail]);
 	});
 
 	it("does not retire replacement work for the same hash", async () => {
