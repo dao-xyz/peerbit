@@ -225,6 +225,45 @@ describe("entry inventory correlated presence", function () {
 		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
 	});
 
+	it("withholds an earlier hash if pruning starts while reading the rest of the page", async () => {
+		const store = await openStore();
+		const log = store.log as any;
+		const first = (await store.add("first", { meta: { next: [] } })).entry.hash;
+		const second = (await store.add("second", { meta: { next: [] } })).entry
+			.hash;
+		allowInventorySession(log);
+		const lower = log.log.entryIndex;
+		await waitForResolved(() =>
+			expect(lower.captureMutationGeneration()).to.not.equal(undefined),
+		);
+		const read = lower.getShallow.bind(lower);
+		const entered = gate();
+		const release = gate();
+		sandbox.stub(lower, "getShallow").callsFake(async (hash) => {
+			if (hash === second) {
+				entered.resolve();
+				await release.promise;
+			}
+			return read(hash);
+		});
+		const pruning = sandbox
+			.stub(log._checkedPrune, "hasActiveWork")
+			.returns(false);
+		const response = track(
+			log.handleRequestEntryInventoryV1(
+				request([first, second]),
+				context,
+				lane,
+			),
+		);
+		await entered.promise;
+		pruning.withArgs(first).returns(true);
+		release.resolve();
+		expect(((await response) as ConfirmEntriesMessage).hashes).to.deep.equal([
+			second,
+		]);
+	});
+
 	it("rejects empty, duplicate, malformed and oversized hashes before reads or locks", async () => {
 		const log = (await openStore()).log as any;
 		allowInventorySession(log);
@@ -460,7 +499,9 @@ describe("entry inventory correlated presence", function () {
 		const frontier = new Map();
 		for (const hash of hashes) {
 			const coordinate =
-				await log._coordinates.getAuthoritativeCoordinateEntryForInventory(hash);
+				await log._coordinates.getAuthoritativeCoordinateEntryForInventory(
+					hash,
+				);
 			expect(coordinate).to.exist;
 			frontier.set(hash, coordinate);
 		}
@@ -486,12 +527,15 @@ describe("entry inventory correlated presence", function () {
 			},
 			{ timeout: 15_000 },
 		);
-		expect(log._peerSessions.current(peer).hasPredecessor, "first session").to
-			.equal(false);
+		expect(
+			log._peerSessions.current(peer).hasPredecessor,
+			"first session",
+		).to.equal(false);
 		log.removeEntriesKnownByPeer(hashes, peer);
 		const mode = "join-authoritative";
-		expect(log._repairFrontierBypassKnownPeersByMode.get(mode).has(peer)).to
-			.equal(false);
+		expect(
+			log._repairFrontierBypassKnownPeersByMode.get(mode).has(peer),
+		).to.equal(false);
 		const churn = new Map(frontier);
 		log._repairFrontierByMode.get(mode).set(peer, frontier);
 		log._repairFrontierByMode.get("churn").set(peer, churn);

@@ -26048,7 +26048,13 @@ export class SharedLog<
 			this.throwIfNativeDurableCommitFailed();
 			// No barriers, fsync or durable acknowledgment: only a fresh presence
 			// answer to this exact RPC request. Never feed this into delivery receipts.
-			return new ConfirmEntriesMessage({ hashes: current() ? present : [] });
+			// A checked prune can start while later hashes are being read,
+			// without yet mutating the lower index.
+			return new ConfirmEntriesMessage({
+				hashes: current()
+					? present.filter((hash) => !this._checkedPrune.hasActiveWork(hash))
+					: [],
+			});
 		} finally {
 			const remaining =
 				(this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 1) - 1;
