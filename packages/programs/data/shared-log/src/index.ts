@@ -1703,6 +1703,9 @@ const REPAIR_CONFIRMATION_HASH_BATCH_SIZE = 1_024;
 const ENTRY_INVENTORY_CONFIRMED_LIMIT = 65_536;
 const JOIN_INVENTORY_MIN_ENTRIES = 8;
 const JOIN_INVENTORY_PAGES = 3;
+// Cap the extra final pass by keys visited, not just by eligible entries.
+const JOIN_INVENTORY_RECHECK_SCAN_LIMIT =
+	8 * ENTRY_INVENTORY_PAGE_SIZE * JOIN_INVENTORY_PAGES;
 const JOIN_INVENTORY_MAX_ACTIVE = 2;
 const JOIN_INVENTORY_TIMEOUT_MS = 500;
 
@@ -12376,7 +12379,7 @@ export class SharedLog<
 		target: string,
 		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
 		controller: AbortController,
-		recheckOnly = false,
+		phase: "initial" | "priority" | "continue" = "initial",
 	) {
 		const mode = "join-authoritative";
 		const targets = this._repairFrontierByMode.get(mode);
@@ -12441,14 +12444,28 @@ export class SharedLog<
 			const entry = frontier.get(hash);
 			if (entry) consider(hash, entry);
 		}
-		if (!recheckOnly) {
+		if (phase === "initial") {
 			for (const [hash, entry] of frontier) {
 				if (candidates.size === limit) break;
+				consider(hash, entry);
+			}
+		} else if (
+			phase === "continue" &&
+			frontier.size >= ENTRY_INVENTORY_PAGE_SIZE &&
+			limit - candidates.size >= ENTRY_INVENTORY_PAGE_SIZE
+		) {
+			// A full initial hit can leave more already-held entries behind
+			// the page cap. Keep requeued priorities first and bound the extra
+			// scan even if nearly all remaining entries are known.
+			let remaining = JOIN_INVENTORY_RECHECK_SCAN_LIMIT;
+			for (const [hash, entry] of frontier) {
+				if (candidates.size === limit || remaining-- === 0) break;
 				consider(hash, entry);
 			}
 		}
 		if (candidates.size < JOIN_INVENTORY_MIN_ENTRIES) return;
 
+		let retired = 0;
 		active.set(target, probe);
 		const timer = setTimeout(() => probe.abort(), JOIN_INVENTORY_TIMEOUT_MS);
 		const run = async () => {
@@ -12482,7 +12499,7 @@ export class SharedLog<
 				i += page.length;
 				// Don't let stale priorities fill every future probe. A busy
 				// initial check still gets its chance in the final window.
-				if (recheckOnly) {
+				if (phase !== "initial") {
 					for (const hash of page) recent.delete(hash);
 				}
 				// Retire only the exact join work confirmed by this reply. No
@@ -12490,6 +12507,7 @@ export class SharedLog<
 				for (const hash of present) {
 					if (frontier.get(hash) !== candidates.get(hash)) continue;
 					frontier.delete(hash);
+					retired++;
 					recent.delete(hash);
 					if (recent.size === limit)
 						recent.delete(recent.values().next().value!);
@@ -12512,7 +12530,13 @@ export class SharedLog<
 				clearTimeout(timer);
 				active.delete(target);
 			});
-		return { abort: () => probe.abort(), settled };
+		return {
+			abort: () => probe.abort(),
+			settled,
+			// Only retirements on the same live frontier can expand selection.
+			// Each new page still needs its own credit and fresh response.
+			canContinue: () => retired === limit && current(),
+		};
 	}
 
 	private async sendMaybeMissingEntriesNow(
@@ -12741,7 +12765,7 @@ export class SharedLog<
 										target,
 										live,
 										repairLifecycleController,
-										true,
+										probe?.canContinue() ? "continue" : "priority",
 									);
 								}
 							} catch (error) {
