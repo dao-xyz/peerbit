@@ -18158,6 +18158,7 @@ export class SharedLog<
 		return this._coordinates.withCoordinateMutationOwner(
 			entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
 			async (owner) => {
+				this.log.entryIndex.allowDisjointInventory(owner);
 				const retained: Entry<T>[] = [];
 				for (const entry of entries) {
 					if ((await this.log.entryIndex.getShallow(entry.hash))?.value.head) {
@@ -26145,21 +26146,29 @@ export class SharedLog<
 		try {
 			const lower = this.log.entryIndex;
 			const generation = lower.captureMutationGeneration();
+			// Bind the disjointness check and all subsequent reads to the same
+			// page. Any overlap keeps the whole page eligible for an empty retry.
+			const hashes = request.hashes.slice();
+			const disjoint =
+				generation === undefined
+					? lower.captureDisjointInventory(hashes)
+					: undefined;
 			const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
 			const current = () =>
-				generation !== undefined &&
 				lower === this.log.entryIndex &&
-				lower.isMutationGenerationCurrent(generation) &&
+				(generation === undefined
+					? disjoint?.()
+					: lower.isMutationGenerationCurrent(generation)) &&
 				this.isReceiveOwnershipSnapshotStable(revision) &&
 				this.isEntryPresenceRequestSessionCurrent(request, context, lane);
 			if (!current()) return new ConfirmEntriesMessage({ hashes: [] });
 			this.throwIfNativeDurableCommitFailed();
-			const blocks = await this.remoteBlocks.localStore.hasMany(request.hashes);
+			const blocks = await this.remoteBlocks.localStore.hasMany(hashes);
 			if (!current()) return new ConfirmEntriesMessage({ hashes: [] });
 			const present: string[] = [];
-			for (let i = 0; i < request.hashes.length; i++) {
+			for (let i = 0; i < hashes.length; i++) {
 				if (!blocks[i]) continue;
-				const hash = request.hashes[i]!;
+				const hash = hashes[i]!;
 				const [row, coordinate] = await Promise.all([
 					lower.hasShallowRow(hash),
 					this._coordinates.hasAuthoritativeCoordinateForInventory(hash),

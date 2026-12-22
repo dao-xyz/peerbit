@@ -5479,6 +5479,7 @@ export class Log<T> {
 		const owner = await this.entryIndex.acquireHashMutationLocks(
 			entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
 		);
+		this.entryIndex.allowDisjointInventory(owner);
 		if (valid) return owner;
 		try {
 			if (
@@ -5943,6 +5944,8 @@ export class Log<T> {
 				])
 			: undefined;
 		try {
+			if (hashMutationLockOwner)
+				this.entryIndex.allowDisjointInventory(hashMutationLockOwner);
 			await this._entryIndex.put(entry, {
 				unique: false,
 				isHead: options.isHead,
