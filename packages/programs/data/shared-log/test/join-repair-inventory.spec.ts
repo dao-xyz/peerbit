@@ -178,6 +178,144 @@ describe("entry inventory join repair", () => {
 		}
 	});
 
+	for (const replace of [false, true]) {
+		it(`rechecks a ${replace ? "replaced" : "refilled"} join frontier without delaying missing entries`, async () => {
+			const clock = sinon.useFakeTimers({
+				toFake: ["setTimeout", "clearTimeout"],
+			});
+			const h = harness();
+			try {
+				h.request.onFirstCall().resolves(present(h.hashes.slice(1)));
+				h.log.ensureRepairFrontierRunner(
+					mode,
+					peer,
+					[0, 1000, 3000],
+					h.controller,
+				);
+				await clock.tickAsync(1000);
+				expect([...h.send.secondCall.args[1].keys()]).to.deep.equal([
+					h.hashes[0],
+				]);
+				// A later sweep queues fresh work during the two-second wait.
+				// The peer has since lost a previously confirmed entry.
+				await clock.tickAsync(1000);
+				if (replace) h.targets.delete(peer);
+				const rebuilt = new Map(h.hashes.map((hash) => [hash, { hash }]));
+				h.log.queueRepairFrontierEntries(mode, peer, rebuilt, {}, h.controller);
+				h.request.resolves(present(h.hashes.slice(1, -1)));
+				await clock.tickAsync(999);
+				expect(h.send.calledTwice).to.equal(true);
+				await clock.tickAsync(1);
+				expect(h.request.secondCall.args[0].hashes).to.deep.equal(
+					h.hashes.slice(1),
+				);
+				expect([...h.send.thirdCall.args[1].keys()]).to.deep.equal([
+					h.hashes[0],
+					h.hashes.at(-1),
+				]);
+				expect(h.request.callCount).to.equal(2);
+			} finally {
+				h.controller.abort();
+				clock.restore();
+			}
+		});
+	}
+
+	it("prioritizes repeated work beyond the page cap only in the same peer session", async () => {
+		for (const reset of [false, true]) {
+			const h = harness();
+			await h.probe().settled;
+			expect(h.frontier.size).to.equal(0);
+			const backlog = Array.from({ length: 400 }, (_, i) => "new-" + i);
+			for (const hash of [...backlog, ...h.hashes])
+				h.frontier.set(hash, { hash });
+			h.targets.set(peer, h.frontier);
+			if (reset)
+				h.current.returns({
+					...h.session,
+					peerSession: { ...h.session.peerSession },
+				});
+			await h.probe().settled;
+			expect(h.request.callCount).to.equal(4);
+			const first = h.request.secondCall.args[0].hashes;
+			expect(first.slice(0, h.hashes.length)).to.deep.equal(
+				reset ? backlog.slice(0, h.hashes.length) : h.hashes,
+			);
+			expect(h.frontier.size).to.equal(28);
+			for (const hash of h.hashes) expect(h.frontier.has(hash)).to.equal(reset);
+		}
+	});
+
+	it("sends previously confirmed entries on schedule when the fresh reply is lost", async () => {
+		const clock = sinon.useFakeTimers({
+			toFake: ["setTimeout", "clearTimeout"],
+		});
+		const h = harness();
+		try {
+			h.start();
+			await clock.tickAsync(100);
+			expect(h.frontier.size).to.equal(0);
+			h.request.resolves([]);
+			const rebuilt = new Map(h.hashes.map((hash) => [hash, { hash }]));
+			h.log.queueRepairFrontierEntries(mode, peer, rebuilt, {}, h.controller);
+			await clock.tickAsync(899);
+			expect(h.request.calledTwice).to.equal(true);
+			expect(h.send.calledOnce).to.equal(true);
+			await clock.tickAsync(1);
+			expect([...h.send.secondCall.args[1].keys()]).to.deep.equal(h.hashes);
+		} finally {
+			h.controller.abort();
+			clock.restore();
+		}
+	});
+
+	it("falls back to FIFO priority when a recheck no longer confirms the old backlog", async () => {
+		const h = harness(384);
+		await h.probe().settled;
+		const backlog = Array.from({ length: 384 }, (_, i) => "new-" + i);
+		for (const hash of [...backlog, ...h.hashes])
+			h.frontier.set(hash, { hash });
+		h.targets.set(peer, h.frontier);
+		h.request.resolves(present([]));
+		await h.log.probeJoinRepairInventory(peer, h.frontier, h.controller, true)
+			.settled;
+		expect(h.request.callCount).to.equal(7);
+		expect(h.frontier.size).to.equal(768);
+		h.request.callsFake(async (page: RequestEntryInventoryV1) =>
+			present(page.hashes),
+		);
+		await h.probe().settled;
+		expect([...h.frontier.keys()]).to.deep.equal(h.hashes);
+	});
+
+	it("ignores a recheck that finishes after the retry deadline", async () => {
+		const clock = sinon.useFakeTimers({
+			toFake: ["setTimeout", "clearTimeout"],
+		});
+		const h = harness();
+		const reply = pDefer<ReturnType<typeof present>>();
+		try {
+			h.start();
+			await clock.tickAsync(100);
+			h.request.onSecondCall().returns(reply.promise);
+			const rebuilt = new Map(h.hashes.map((hash) => [hash, { hash }]));
+			h.log.queueRepairFrontierEntries(mode, peer, rebuilt, {}, h.controller);
+			await clock.tickAsync(899);
+			const signal = h.request.secondCall.args[1].signal;
+			expect(signal.aborted).to.equal(false);
+			await clock.tickAsync(1);
+			expect(signal.aborted).to.equal(true);
+			expect([...h.send.secondCall.args[1].keys()]).to.deep.equal(h.hashes);
+			reply.resolve(present(h.hashes));
+			await clock.tickAsync(0);
+			expect([...h.targets.get(peer)!.keys()]).to.deep.equal(h.hashes);
+		} finally {
+			h.controller.abort();
+			reply.resolve([]);
+			clock.restore();
+		}
+	});
+
 	it("does not retire replacement work for the same hash", async () => {
 		const h = harness();
 		const replacement = { hash: "entry-0" };
