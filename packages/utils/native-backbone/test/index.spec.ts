@@ -4735,6 +4735,164 @@ describe("native peerbit backbone", () => {
 		expect(source.coordinatePendingJournalLength).equal(0);
 	});
 
+	const openAppendCut = async (coalesceAppendFlush = true) => {
+		const source = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+		});
+		const memory = new NativeBackboneMemoryCoordinatePersistenceStore();
+		const synced: number[] = [];
+		let enter!: () => void;
+		const entered = new Promise<void>((resolve) => {
+			enter = resolve;
+		});
+		let release!: () => void;
+		let fail!: (error: Error) => void;
+		const gate = new Promise<void>((resolve, reject) => {
+			release = resolve;
+			fail = reject;
+		});
+		const store: NativeBackboneCoordinatePersistenceStore = {
+			read: (name) => memory.read(name),
+			write: (name, bytes) => memory.write(name, bytes),
+			append: (name, bytes) => memory.append(name, bytes),
+			remove: (name) => memory.remove(name),
+			durableBarrier: async (name) => {
+				if (name === "coordinates.wal") {
+					synced.push(source.coordinatePendingJournalLength);
+					enter();
+					await gate;
+				}
+				await memory.flush(name);
+			},
+		};
+		const persistence = new NativeBackboneCoordinatePersistence(store, {
+			coalesceAppendFlush,
+		});
+		await persistence.hydrate(source);
+		const put = (key: string) =>
+			source.putEntryCoordinates(key, key, [1n], false, 1, 1n);
+		const append = (key: string) => {
+			put(key);
+			return Promise.resolve(persistence.flushJournalOnAppend(source));
+		};
+		return {
+			source,
+			memory,
+			synced,
+			entered,
+			release,
+			fail,
+			persistence,
+			put,
+			append,
+		};
+	};
+
+	it("shares the first strict append cut but syncs a later suffix separately", async () => {
+		const f = await openAppendCut();
+		const first = f.append("a");
+		const second = f.append("b");
+		let settled = 0;
+		const pair = Promise.all(
+			[first, second].map(async (op) => {
+				const bytes = await op;
+				settled++;
+				return bytes;
+			}),
+		);
+		await f.entered;
+		expect(settled).equal(0);
+		expect(f.source.coordinatePendingJournalLength).equal(2);
+		f.put("c");
+		f.release();
+		const [bytes, suffix] = await pair;
+		expect(bytes).to.be.greaterThan(0);
+		expect(suffix).to.be.greaterThan(0);
+		expect(f.synced).to.deep.equal([2, 1]);
+		expect(f.source.coordinatePendingJournalLength).equal(0);
+		const restored = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+		});
+		expect(
+			await new NativeBackboneCoordinatePersistence(f.memory).hydrate(restored),
+		).equal(3);
+		expect(restored.getEntryCoordinateHashes()).deep.equal(["a", "b", "c"]);
+	});
+
+	it("rejects the whole strict append burst and queued flush if its sync fails", async () => {
+		const f = await openAppendCut();
+		const failure = new Error("failed append cut");
+		const results = Promise.allSettled([
+			f.append("a"),
+			f.append("b"),
+			f.persistence.flushJournal(f.source),
+		]);
+		await f.entered;
+		f.fail(failure);
+		for (const result of await results) {
+			expect(result).to.deep.equal({ status: "rejected", reason: failure });
+		}
+		expect(f.synced).to.deep.equal([2]);
+		expect(f.source.coordinatePendingJournalLength).equal(2);
+		expect(() => f.persistence.flushJournalOnAppend(f.source)).to.throw(
+			failure,
+		);
+	});
+
+	it("reserves the strict append turn before close and blocks later appends", async () => {
+		const f = await openAppendCut();
+		const first = f.append("a");
+		const second = f.append("b");
+		let closed = false;
+		const closing = f.persistence.close().then(() => {
+			closed = true;
+		});
+		await f.entered;
+		expect(closed).equal(false);
+		expect(() => f.persistence.flushJournalOnAppend(f.source)).to.throw();
+		f.release();
+		const [bytes, empty] = await Promise.all([first, second, closing]);
+		expect(bytes).to.be.greaterThan(0);
+		expect(empty).equal(0);
+		expect(f.synced).to.deep.equal([2]);
+		expect(closed).equal(true);
+	});
+
+	it("reserves the strict append turn before drop erases its journal", async () => {
+		const f = await openAppendCut();
+		const first = f.append("a");
+		const second = f.append("b");
+		const dropping = f.persistence.drop();
+		await f.entered;
+		expect(() => f.persistence.flushJournalOnAppend(f.source)).to.throw();
+		f.release();
+		const [bytes, empty] = await Promise.all([first, second, dropping]);
+		expect(bytes).to.be.greaterThan(0);
+		expect(empty).equal(0);
+		expect(f.synced).to.deep.equal([2]);
+		expect(f.memory.files.size).equal(0);
+	});
+
+	it("retains synchronous cuts for explicit flush and ungrouped strict append", async () => {
+		for (const explicit of [true, false]) {
+			const f = await openAppendCut(explicit);
+			f.put("a");
+			const first = explicit
+				? f.persistence.flushJournal(f.source)
+				: f.persistence.flushJournalOnAppend(f.source);
+			f.put("b");
+			await f.entered;
+			f.release();
+			await first;
+			expect(f.source.coordinatePendingJournalLength).equal(1);
+			await f.persistence.flushJournal(f.source);
+		}
+	});
+
 	it("poisons the adapter when the WAL durability barrier fails", async () => {
 		const source = await createNativePeerbitBackbone({
 			clockId: publicKey,
