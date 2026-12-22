@@ -5577,7 +5577,9 @@ export class Log<T> {
 				if (admissions && this._canAppend) {
 					throwIfJoinCancelled(signal);
 					const hash = entry.hash;
-					const bytes = entry.getStorageBytes();
+					// Raw entries may return a view of their backing block. An
+					// admission snapshot must not alias bytes visible to a hook.
+					const bytes = Uint8Array.from(entry.getStorageBytes());
 					try {
 						const allowed = await this._canAppend(entry);
 						admissions.set(entry, { hash, bytes, allowed });

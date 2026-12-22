@@ -166,6 +166,7 @@ import {
 	ResponseIPrune,
 	ResponseIPruneV2,
 	SYNC_CAPABILITY_ENTRY_INVENTORY,
+	SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
 	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
@@ -336,6 +337,13 @@ import {
 	createPersistedDeliveryProfile,
 } from "./sync/persisted-delivery-profile.js";
 import { PersistedReceiptBatcher } from "./sync/persisted-receipt-batcher.js";
+import {
+	GROUPED_ROOT_FRAME,
+	MAX_ROOT_BYTES,
+	PersistedRootTransfers,
+	type RootTransferLane,
+	checkPreparedRoots,
+} from "./sync/persisted-root-transfers.js";
 import { PersistedTransferHints } from "./sync/persisted-transfer-hints.js";
 import {
 	PERSISTED_TRANSFER_FRAME,
@@ -854,6 +862,7 @@ type PersistedDeliveryPlanningEntry<T, R extends "u32" | "u64"> =
 
 type PersistedDeliveryPlanningRecord<T, R extends "u32" | "u64"> = Readonly<{
 	canonicalHash: string;
+	rootTransferBytes?: number;
 	createDefaultPlanningSource: () => PersistedDeliveryPlanningEntry<T, R>;
 	createFullPlanningSource?: () => Entry<T>;
 }>;
@@ -4186,6 +4195,7 @@ export class SharedLog<
 	private _persistedReceiptRequestsInFlight!: Map<string, ReceiptSlots>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
+	private _persistedRootTransfers?: PersistedRootTransfers;
 	private _persistedTransferHints?: PersistedTransferHints;
 	private _persistedTransferReceives?: PersistedTransferReceives;
 	private _appendHistoryCredit?: HistoryWindowCredit;
@@ -4326,7 +4336,13 @@ export class SharedLog<
 			SYNC_CAPABILITY_ENTRY_INVENTORY |
 			(this._persistedReceiptStorage
 				? SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
-					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS
+					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS |
+					(this._logProperties?.sync?.rawExchangeHeads &&
+					this._logProperties.canGroupIndependentRoots &&
+					!this._logProperties.trim &&
+					this._nativeBackbone
+						? SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS
+						: 0)
 				: 0) |
 			(this._logProperties?.sync?.rawExchangeHeads === true
 				? SYNC_CAPABILITY_RAW_EXCHANGE_HEADS
@@ -5516,6 +5532,17 @@ export class SharedLog<
 			((this._peerSyncCapabilities.get(peerHash) ?? 0) &
 				SYNC_CAPABILITY_RAW_EXCHANGE_HEADS) !==
 			0
+		);
+	}
+
+	private canSendGroupedRoots(peer: string) {
+		return (
+			this._logProperties?.sync?.rawExchangeHeads === true &&
+			this.peerSupportsRawExchangeHeads(peer) &&
+			!!(
+				(this._peerSyncCapabilities.get(peer) ?? 0) &
+				SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS
+			)
 		);
 	}
 
@@ -6721,6 +6748,7 @@ export class SharedLog<
 		minReplicas: number,
 		revision: number,
 		controller: AbortController,
+		groupedSend = false,
 	) {
 		this.throwIfReplicationOwnershipLifecycleInactive(controller);
 		if (
@@ -6737,6 +6765,14 @@ export class SharedLog<
 			!proof.leaders.has(proof.options.selfHash)
 		)
 			return;
+		if (groupedSend) {
+			// Don't accelerate a burst into scalar receivers: this increases
+			// incomplete probes even if local planning finishes earlier.
+			for (const peer of proof.leaders.keys()) {
+				if (peer !== proof.options.selfHash && !this.canSendGroupedRoots(peer))
+					return;
+			}
+		}
 		return proof.options;
 	}
 
@@ -7278,15 +7314,42 @@ export class SharedLog<
 									(this._peerSyncCapabilities.get(peer) ?? 0) &
 									SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS
 								);
+							// Only the initial, negotiated raw send of a small standalone
+							// append can share a frame. Keep receipts and repairs per hash.
+							const rootBytes =
+								pipelineReceipt &&
+								input.length === 1 &&
+								!delivery.signal &&
+								input[0]!.rootTransferBytes &&
+								input[0]!.rootTransferBytes <= MAX_ROOT_BYTES &&
+								this._nativeBackbone &&
+								this.canSendGroupedRoots(peer) &&
+								this.canSharePersistedReceipt(input[0]!.canonicalHash)
+									? input[0]!.rootTransferBytes
+									: undefined;
 							let pipelined = false;
 							if (transferHashes.length > 0) {
 								try {
 									await this.pushEntryHashes(peer, transferHashes, {
 										pipelineReceipt,
+										rootTransfer: rootBytes
+											? {
+													lane: {
+														...captured,
+														peer,
+														ownershipRevision,
+														priority: delivery.priority,
+													},
+													bytes: rootBytes,
+												}
+											: undefined,
 										acknowledge: false,
 										chunkTimeout: getAttemptTimeout,
 										chunkSize: PERSISTED_TRANSFER_CHUNK_SIZE,
-										isStillCurrent: isPeerRoundCurrent,
+										isStillCurrent: rootBytes
+											? () =>
+													isPeerRoundCurrent() && Date.now() < deadline.deadline
+											: isPeerRoundCurrent,
 										onChunkAttempted: (chunk) => {
 											attemptedHashCount += chunk.length;
 											if (!transferAllOnRound) {
@@ -11995,6 +12058,7 @@ export class SharedLog<
 		target: string,
 		chunk: string[],
 		options: {
+			groupedRoots?: boolean;
 			acknowledge?: boolean;
 			priority?: number;
 			repairHint?: boolean;
@@ -12008,6 +12072,7 @@ export class SharedLog<
 			this._logProperties?.sync?.rawExchangeHeads === true &&
 			this.peerSupportsRawExchangeHeads(target);
 		const flags =
+			(options.groupedRoots ? GROUPED_ROOT_FRAME : 0) |
 			(options.repairHint ? EXCHANGE_HEADS_REPAIR_HINT : 0) |
 			(options.pipelineReceipt ? PERSISTED_TRANSFER_FRAME : 0);
 		if (useRaw) {
@@ -12061,6 +12126,24 @@ export class SharedLog<
 		);
 	}
 
+	private get persistedRootTransfers() {
+		return (this._persistedRootTransfers ??= new PersistedRootTransfers(
+			(lane, hashes, signal, current) =>
+				this.pushEntryHashChunk(
+					lane.peer,
+					hashes,
+					{
+						groupedRoots: hashes.length > 1,
+						pipelineReceipt: true,
+						acknowledge: false,
+						priority: lane.priority,
+						signal,
+					},
+					() => current() && this.canSendGroupedRoots(lane.peer),
+				),
+		));
+	}
+
 	private async pushEntryHashes(
 		target: string,
 		hashes: string[],
@@ -12072,6 +12155,7 @@ export class SharedLog<
 			onChunkAttempted?: (hashes: readonly string[]) => void;
 			onChunkSent?: (hashes: readonly string[]) => Promise<boolean>;
 			operationQueue?: PQueue;
+			rootTransfer?: { lane: RootTransferLane; bytes: number };
 			priority?: number;
 			repairHint?: boolean;
 			pipelineReceipt?: boolean;
@@ -12093,6 +12177,15 @@ export class SharedLog<
 								...(options.signal ? [options.signal] : []),
 								AbortSignal.timeout(Math.max(1, chunkTimeout)),
 							]);
+				if (options.rootTransfer && chunkSignal && chunk.length === 1) {
+					return this.persistedRootTransfers.push(
+						options.rootTransfer.lane,
+						chunk[0]!,
+						options.rootTransfer.bytes,
+						chunkSignal,
+						isStillCurrent,
+					);
+				}
 				return this.pushEntryHashChunk(
 					target,
 					chunk,
@@ -18402,18 +18495,54 @@ export class SharedLog<
 			return undefined;
 		}
 
-		const context = await this.createLeaderSelectionContext(
-			undefined,
-			ownershipLifecycleController,
-		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const fullReplicaDeliveryCandidates =
-			await this.getNativeFullReplicaDeliveryCandidates(
-				replicas,
-				context.selfHash,
+		// In zero-maturity logs a complete unfiltered proof also covers
+		// local append planning. Consume it synchronously, including the
+		// separate delivery candidate lookup. Settlement still replans.
+		const source = nativePlanner as NativeFullReplicaCandidateSource;
+		const immediate =
+			typeof deliveryArg === "object" &&
+			deliveryArg?.reliability === "persisted" &&
+			deliveryArg.timeout == null &&
+			!deliveryArg.signal &&
+			!appendFacts.next.length &&
+			appendFacts.type === EntryType.APPEND &&
+			appendFacts.payloadSize <= MAX_ROOT_BYTES &&
+			this._logProperties?.sync?.rawExchangeHeads === true &&
+			this._logProperties.canGroupIndependentRoots &&
+			nativePlanner === this._nativeBackbone &&
+			typeof source.fullReplicaCandidatesFor === "function" &&
+			this.timeUntilRoleMaturity <= 0 &&
+			this.getDefaultMinRoleAge === SharedLog.prototype.getDefaultMinRoleAge &&
+			this.findLeadersFromEntry === SharedLog.prototype.findLeadersFromEntry
+				? this.tryImmediateNativeLeaderOptions(
+						replicas,
+						this._instanceLifecycle?._receiveOwnershipRevision ?? 0,
+						ownershipLifecycleController,
+						true,
+					)
+				: undefined;
+		let leaderOptions;
+		let fullReplicaDeliveryCandidates: Set<string>;
+		if (immediate) {
+			leaderOptions = immediate;
+			fullReplicaDeliveryCandidates = new Set(
+				source.fullReplicaCandidatesFor!(replicas, immediate.selfHash),
 			);
+		} else {
+			const context = await this.createLeaderSelectionContext(
+				undefined,
+				ownershipLifecycleController,
+			);
+			this.throwIfReplicationOwnershipLifecycleInactive(
+				ownershipLifecycleController,
+			);
+			fullReplicaDeliveryCandidates =
+				await this.getNativeFullReplicaDeliveryCandidates(
+					replicas,
+					context.selfHash,
+				);
+			leaderOptions = this.createNativeLeaderOptions(context);
+		}
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
@@ -18432,13 +18561,13 @@ export class SharedLog<
 				nextHashes: appendFacts.next,
 				replicas,
 				fullReplicaCandidates: fullReplicaDeliveryCandidates,
-				selfHash: context.selfHash,
+				selfHash: leaderOptions.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
 				minAcks,
 				requireRecipients,
 			},
-			this.createNativeLeaderOptions(context),
+			leaderOptions,
 		);
 		const coordinates = plan.coordinate.coordinates as NumberFromType<R>[];
 		const hashNumberFromPlan = plan.coordinate.hashNumber as NumberFromType<R>;
@@ -19369,6 +19498,10 @@ export class SharedLog<
 			: undefined;
 		return Object.freeze({
 			canonicalHash,
+			rootTransferBytes:
+				appendCommit.type === EntryType.APPEND && !appendCommit.next.length
+					? storageBytes?.byteLength
+					: undefined,
 			createDefaultPlanningSource,
 			createFullPlanningSource,
 		});
@@ -24980,8 +25113,11 @@ export class SharedLog<
 						// entry views.
 						const programCanAppend = !!this._logProperties?.canAppend;
 						const programOnChange = !!this._logProperties?.onChange;
+						// A sender cannot establish program independence. Even after
+						// negotiation, opt-out or a failed proof forces scalar admission.
+						const groupedRoots = !!(msg.reserved[0] & GROUPED_ROOT_FRAME);
 						const groupRoots =
-							!rawMaterializedKnownMissing &&
+							(!rawMaterializedKnownMissing || groupedRoots) &&
 							this._nativeBackbone &&
 							!this._logProperties?.trim &&
 							this._logProperties?.canGroupIndependentRoots &&
@@ -25289,19 +25425,25 @@ export class SharedLog<
 										},
 									));
 								if (!joinedPreparedFacts) {
-									// Plain frames otherwise pay one durable journal sync per
-									// entry. Group only receiver-approved, signed, unlinked roots.
+									// Group only receiver-approved, signed, unlinked roots.
 									const independentRootAdmission =
 										!!groupRoots &&
-										receiveSignatureVerificationFacts?.length ===
-											allToMerge.length &&
-										receiveSignatureVerificationFacts.every(
-											({ entry }) =>
-												this.receiveSignatureVerificationResult(entry) === true &&
+										materializeAllToMergeEntries().every(
+											(entry) =>
+												!entry.createdLocally &&
+												((rawMaterializedKnownMissing &&
+													hasPreverifiedSignature(entry)) ||
+													this.receiveSignatureVerificationResult(entry) ===
+														true) &&
 												entry.meta.type === EntryType.APPEND &&
 												!entry.meta.next.length,
 										) &&
-										(await preparePlainHistory(allToMerge, groupRoots));
+										(rawMaterializedKnownMissing
+											? await checkPreparedRoots(
+													materializeAllToMergeEntries(),
+													groupRoots,
+												)
+											: await preparePlainHistory(allToMerge, groupRoots));
 									const joinOptions: TrustedLowerLogJoinOptions<T> = {
 										signal: releasePeerReceiveLease.signal,
 										__peerbitParentSource:
@@ -25329,7 +25471,7 @@ export class SharedLog<
 											),
 										__peerbitBatchIndependent: independentRootAdmission
 											? "roots"
-											: !groupRoots,
+											: !groupRoots && !groupedRoots,
 										__peerbitEntriesAlreadyMissing: true,
 										__peerbitCanAppendAlreadyValidated:
 											fallbackCanAppendAlreadyValidated,

@@ -48,6 +48,7 @@ describe("batched exchange of repeated file writes", () => {
 		hashes: string[],
 		raw: boolean,
 		retry = false,
+		groupedRoots = false,
 	) => {
 		const sender = source.docs.log;
 		const from = source.node.identity.publicKey;
@@ -73,7 +74,7 @@ describe("batched exchange of repeated file writes", () => {
 			await sender["pushEntryHashChunk"](
 				target.node.identity.publicKey.hashcode(),
 				hashes,
-				{},
+				{ groupedRoots, pipelineReceipt: groupedRoots },
 				() => true,
 			);
 			expect(frames).deep.equal([hashes]);
@@ -187,15 +188,9 @@ describe("batched exchange of repeated file writes", () => {
 		}
 	}
 
-	for (const scenario of [
-		"fresh",
-		"deny",
-		"throw",
-		"retry",
-		"opt-out",
-		"duplicate",
-	]) {
-		it(`handles independent plain PUTs on a native receiver (${scenario})`, async () => {
+	const checkIndependent = (scenario: string, raw: boolean) => {
+		const wire = raw ? "grouped raw" : "plain";
+		it(`handles independent ${wire} PUTs on a native receiver (${scenario})`, async () => {
 			const scalar = scenario === "opt-out" || scenario === "duplicate";
 			const calls: string[] = [];
 			const prefixes: number[] = [];
@@ -204,7 +199,7 @@ describe("batched exchange of repeated file writes", () => {
 			let observing: FsStore;
 			await withPair(
 				"native",
-				false,
+				raw,
 				{
 					batchIndependentPuts: scenario !== "opt-out",
 					canPerform: async ({ type, entry, value }) => {
@@ -254,7 +249,14 @@ describe("batched exchange of repeated file writes", () => {
 						[],
 					]);
 					const hashes = entries.map(({ hash }) => hash);
-					await transfer(source, target, hashes, false, scenario === "retry");
+					await transfer(
+						source,
+						target,
+						hashes,
+						raw,
+						scenario === "retry",
+						raw,
+					);
 					const admitted =
 						scenario === "throw"
 							? [0]
@@ -301,5 +303,17 @@ describe("batched exchange of repeated file writes", () => {
 				},
 			);
 		});
+	};
+
+	for (const scenario of [
+		"fresh",
+		"deny",
+		"throw",
+		"retry",
+		"opt-out",
+		"duplicate",
+	]) {
+		checkIndependent(scenario, false);
+		checkIndependent(scenario, true);
 	}
 });
