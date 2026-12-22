@@ -301,6 +301,54 @@ describe("current head coordinate repair", () => {
 		expect(await coordinate(shared, kept.hash)).to.exist;
 	});
 
+	it("rejects compact native metadata belonging to another gid", async () => {
+		const { store, shared, index } = await open(true);
+		const { entry } = await store.add("head", { target: "none" });
+		await index.flushPendingWrites();
+		await index.withExclusiveMutationRecovery(async (owner) => {
+			shared.hydrateNativeCoordinateStateFromBackbone(shared._nativeBackbone);
+			const rows = shared._residentEntryCoordinatesByHash;
+			const original = rows.get(entry.hash);
+			rows.set(entry.hash, { ...original, gid: "wrong-gid" });
+			try {
+				const error = await shared
+					.reconcileNativeCoordinatesWithLowerCommitMarkers(owner)
+					.catch((err: unknown) => err);
+				expect(error).to.be.instanceOf(Error);
+				expect(error.message).to.include("Inconsistent native coordinate");
+				expect(rows.get(entry.hash).metaBytes).to.have.length(0);
+			} finally {
+				rows.set(entry.hash, original);
+				await shared.reconcileNativeCoordinatesWithLowerCommitMarkers(owner);
+			}
+		});
+	});
+
+	it("does not revive a demoted parent from compact native coordinates", async () => {
+		const { store, shared, index } = await open(true);
+		const { entry: parent } = await store.add("parent", { target: "none" });
+		const { entry: child } = await store.add("child", {
+			target: "none",
+			meta: { next: [parent] },
+		});
+		await index.flushPendingWrites();
+		await persistStaleCoordinate(shared, parent);
+		await index.withExclusiveMutationRecovery(async (owner) => {
+			shared.hydrateNativeCoordinateStateFromBackbone(shared._nativeBackbone);
+			expect(shared._residentEntryCoordinatesByHash.get(parent.hash).metaBytes)
+				.to.have.length(0);
+			await shared.reconcileNativeCoordinatesWithLowerCommitMarkers(owner);
+		});
+		expect(await coordinate(shared, parent.hash)).to.equal(undefined);
+		expect(shared._nativeBackbone.getEntryCoordinateHashes()).to.deep.equal([
+			child.hash,
+		]);
+		expect((await coordinate(shared, child.hash)).meta.next).to.deep.equal([
+			parent.hash,
+		]);
+		expect((await index.getShallow(parent.hash))?.value.head).to.equal(false);
+	});
+
 	for (const blockPresent of [false, true]) {
 		const head = blockPresent
 			? "a graph-only promoted head whose block is present"

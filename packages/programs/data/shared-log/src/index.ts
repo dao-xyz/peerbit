@@ -3913,6 +3913,31 @@ export class SharedLog<
 						entries: new Map(),
 						generations: new Map(),
 					};
+					// Older writers could snapshot compact rows after reopening.
+					// Resolve them after lower replay and before taking any holds.
+					for (const { hash, value } of intent.coordinates) {
+						if (!value) continue;
+						const number = (raw: string) =>
+							(this.domain.resolution === "u32"
+								? Number(raw)
+								: BigInt(raw)) as NumberFromType<R>;
+						rollback.entries.set(hash, {
+							hash,
+							hashNumber: number(value.hashNumber),
+							gid: value.gid,
+							coordinates: value.coordinates.map(number),
+							wallTime: BigInt(value.wallTime),
+							assignedToRangeBoundary: value.assignedToRangeBoundary,
+							metaBytes: Uint8Array.from(value.metaBytes),
+						});
+					}
+					await this.restoreCompactCoordinateMetadata(rollback.entries);
+					for (const [hash, entry] of rollback.entries) {
+						rollback.entries.set(
+							hash,
+							this._coordinates.materializeResidentCoordinateEntry(entry),
+						);
+					}
 					for (const coordinate of intent.coordinates) {
 						rollback.hashes.add(coordinate.hash);
 						// Same hold-counted row shape the coordinator's own
@@ -3933,25 +3958,6 @@ export class SharedLog<
 							holds: (row?.holds ?? 0) + 1,
 						});
 						rollback.generations.set(coordinate.hash, generation);
-						if (coordinate.value) {
-							const number = (value: string) =>
-								(this.domain.resolution === "u32"
-									? Number(value)
-									: BigInt(value)) as NumberFromType<R>;
-							rollback.entries.set(
-								coordinate.hash,
-								new this.indexableDomain.constructorEntry({
-									hash: coordinate.hash,
-									hashNumber: number(coordinate.value.hashNumber),
-									gid: coordinate.value.gid,
-									coordinates: coordinate.value.coordinates.map(number),
-									wallTime: BigInt(coordinate.value.wallTime),
-									assignedToRangeBoundary:
-										coordinate.value.assignedToRangeBoundary,
-									metaBytes: Uint8Array.from(coordinate.value.metaBytes),
-								}),
-							);
-						}
 					}
 					await this._coordinates.rollbackNativeBackboneCoordinateAppendDurably(
 						"",
@@ -20893,6 +20899,9 @@ export class SharedLog<
 		}
 		this.log.entryIndex.assertHashMutationLocks(owner, hashes);
 		const committed = await this.log.entryIndex.hasMany(hashes);
+		const resident = this._coordinates._residentEntryCoordinatesByHash;
+		if (resident)
+			await this.restoreCompactCoordinateMetadata(resident, committed);
 		const orphaned = [...hashes].filter((hash) => !committed.has(hash));
 		if (orphaned.length === 0) {
 			return;
@@ -20925,6 +20934,78 @@ export class SharedLog<
 		if (isPromiseLike(flushed)) {
 			await flushed;
 		}
+	}
+
+	// Compact native journal records retain routing fields, but omit the
+	// shallow metadata used for replica planning and persisted receipts.
+	// Hydration precedes Log.open; only join these rows to the durable lower
+	// index here under exclusive recovery. Neither pending writes nor graph
+	// hints supply the original clock, parents and replica metadata.
+	private async restoreCompactCoordinateMetadata(
+		entries: Map<string, ResidentCoordinateEntry<R>>,
+		committed?: Set<string>,
+	) {
+		const lower = this.log.entryIndex.properties.index;
+		const pending = new Map<string, SharedLogCoordinateNativeFields<R>>();
+		const restore = async () => {
+			const query = [...pending.keys()].map(
+				(hash) => new StringMatch({ key: "hash", value: hash }),
+			);
+			const iterator = lower.iterate({
+				query: query.length === 1 ? query[0]! : new Or(query),
+			});
+			try {
+				for (const { value: row } of await iterator.all()) {
+					const coordinate = pending.get(row.hash);
+					if (
+						!coordinate ||
+						coordinate.hash !== row.hash ||
+						row.meta.gid !== coordinate.gid ||
+						coordinate.hashNumber !== this.getEntryHashNumber(row)
+					) {
+						throw new Error(
+							`Inconsistent native coordinate metadata for ${row.hash}`,
+						);
+					}
+					pending.delete(row.hash);
+					if (!row.head) {
+						// Mark a stale resident for the usual orphan cleanup. On
+						// rollback omit the before-image so it cannot revive a parent.
+						if (committed) committed.delete(row.hash);
+						else entries.delete(row.hash);
+						continue;
+					}
+					const wallTime = row.meta.clock.timestamp.wallTime;
+					entries.set(row.hash, {
+						...coordinate,
+						wallTime,
+						wallTimeString: wallTime.toString(),
+						metaBytes: serialize(new ShallowMeta(row.meta)),
+					});
+				}
+				// A restored marker must have a durable row. A rollback, however,
+				// can legitimately leave the before-image absent on disk.
+				if (pending.size && committed) {
+					throw new Error("Missing lower rows for native coordinates");
+				}
+				for (const hash of pending.keys()) entries.delete(hash);
+				pending.clear();
+			} finally {
+				await iterator.close();
+			}
+		};
+		for (const [hash, coordinate] of entries) {
+			if (
+				(committed && !committed.has(hash)) ||
+				isEntryReplicated(coordinate) ||
+				coordinate.wallTime !== 0n ||
+				coordinate.metaBytes.length !== 0
+			)
+				continue;
+			pending.set(hash, coordinate);
+			if (pending.size === 64) await restore();
+		}
+		if (pending.size) await restore();
 	}
 
 	private hydrateNativeCoordinateStateFromBackbone(
