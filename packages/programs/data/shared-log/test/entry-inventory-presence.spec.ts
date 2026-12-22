@@ -435,6 +435,100 @@ describe("entry inventory correlated presence", function () {
 		expectNoStorage(spies);
 	});
 
+	it("offers only missing join repairs after a correlated inventory reply", async () => {
+		const { writer, receiver } = await openPair();
+		const log = writer.log as any;
+		const remote = receiver.log as any;
+		const peer = receiver.node.identity.publicKey.hashcode();
+		// Keep reconnect inventory and scheduled sweeps from racing this dispatch.
+		log._entryInventoryRecovery.close();
+		sandbox.stub(log, "dispatchMaybeMissingEntries");
+		// Independent heads let the receiver join alternating entries without
+		// fetching any others.
+		const entries = [];
+		for (let i = 0; i < 12; i++) {
+			const { entry } = await writer.add(`join-inventory-${i}`, {
+				target: "none",
+				meta: { next: [] },
+			});
+			entries.push(entry);
+		}
+		const held = entries.filter((_, i) => i % 2 === 0);
+		await receiver.log.join(held);
+		const hashes = entries.map((entry) => entry.hash);
+		const missing = hashes.filter((_, i) => i % 2 === 1);
+		const frontier = new Map();
+		for (const hash of hashes) {
+			const coordinate =
+				await log._coordinates.getAuthoritativeCoordinateEntryForInventory(hash);
+			expect(coordinate).to.exist;
+			frontier.set(hash, coordinate);
+		}
+		await waitForResolved(
+			() => {
+				expect(
+					log.currentReplicationPeerSession(
+						peer,
+						SYNC_CAPABILITY_ENTRY_INVENTORY,
+					),
+					"writer has a current inventory-capable replicator",
+				).to.exist;
+				for (const host of [log, remote]) {
+					expect(
+						host.isReceiveOwnershipSnapshotStable(
+							host._instanceLifecycle._receiveOwnershipRevision ?? 0,
+						),
+					).to.equal(true);
+					expect(host.log.entryIndex.captureMutationGeneration()).to.not.equal(
+						undefined,
+					);
+				}
+			},
+			{ timeout: 15_000 },
+		);
+		expect(log._peerSessions.current(peer).hasPredecessor, "first session").to
+			.equal(false);
+		log.removeEntriesKnownByPeer(hashes, peer);
+		const mode = "join-authoritative";
+		expect(log._repairFrontierBypassKnownPeersByMode.get(mode).has(peer)).to
+			.equal(false);
+		const churn = new Map(frontier);
+		log._repairFrontierByMode.get(mode).set(peer, frontier);
+		log._repairFrontierByMode.get("churn").set(peer, churn);
+		const inventory = sandbox.spy(remote, "handleRequestEntryInventoryV1");
+		const receipts = sandbox.spy(remote, "handleRequestPersistedEntriesV1");
+		const push = sandbox.stub(log, "pushRepairEntries").resolves();
+
+		const controller = log.captureReplicationOwnershipLifecycle();
+		await log.probeJoinRepairInventory(peer, frontier, controller).settled;
+		await log.sendMaybeMissingEntriesNow(
+			peer,
+			frontier,
+			{ mode, transport: "simple", bypassRecentDedupe: true },
+			controller,
+		);
+
+		expect(inventory.callCount, "received inventory requests").to.equal(1);
+		const probe = inventory.firstCall.args[0] as RequestEntryInventoryV1;
+		expect(probe).to.be.instanceOf(RequestEntryInventoryV1);
+		expect(probe.hashes).to.deep.equal(hashes);
+		const reply = await inventory.firstCall.returnValue;
+		expect(reply).to.be.instanceOf(ConfirmEntriesMessage);
+		expect((reply as ConfirmEntriesMessage).hashes).to.deep.equal(
+			held.map((entry) => entry.hash),
+		);
+		expect(push.calledOnce).to.equal(true);
+		expect(push.firstCall.args[0]).to.equal(peer);
+		const offered = push.firstCall.args[1] as ReadonlyMap<string, unknown>;
+		expect([...offered.keys()]).to.deep.equal(missing);
+		expect([...frontier.keys()]).to.deep.equal(missing);
+		expect([...churn.keys()]).to.deep.equal(hashes);
+		expect(receipts.notCalled).to.equal(true);
+		for (const hash of hashes) {
+			expect(log.isEntryKnownByPeer(hash, peer)).to.equal(false);
+		}
+	});
+
 	it("correlates out-of-order RPC replies and ignores an uncorrelated confirmation", async () => {
 		const { writer, receiver } = await openPair();
 		const receiverLog = receiver.log as any;
