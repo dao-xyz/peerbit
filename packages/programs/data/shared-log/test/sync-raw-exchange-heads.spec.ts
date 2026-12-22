@@ -1138,6 +1138,164 @@ describe("raw exchange-head sync", () => {
 		}
 	});
 
+	describe("immediate native admission proof", () => {
+		const sandbox = sinon.createSandbox();
+		let session: TestSession;
+		let target: EventStore<string, any>;
+		let log: any;
+		let backbone: any;
+		const args = {
+			domain: createReplicationDomainHash("u32"),
+			replicas: { min: 1 },
+			nativeGraph: true,
+			nativeRangePlanner: false as const,
+			nativeBackbone: { optional: false },
+			strictFullReplicaFallback: false,
+			sync: { rawExchangeHeads: true },
+			timeUntilRoleMaturity: 0,
+		};
+
+		beforeEach(async () => {
+			session = await TestSession.disconnected(2, {
+				indexer: (directory) => createRustIndexer(directory),
+			});
+			target = await session.peers[0].open(new EventStore<string, any>(), {
+				args: { ...args, replicate: { factor: 1 } },
+			});
+			log = target.log;
+			backbone = log._nativeBackbone;
+		});
+
+		afterEach(async () => {
+			sandbox.restore();
+			await session?.stop();
+		});
+
+		for (const wire of ["plain", "raw"] as const) {
+			it(`preserves exact ${wire} coordinates and boundaries without subscriber discovery`, async () => {
+				const source = await session.peers[1].open(target.clone(), {
+					args: { ...args, replicate: false, keep: () => true },
+				});
+				// The larger group comes first. The proof must cover the
+				// smallest count, but only the larger group is under-replicated.
+				const entries = [];
+				for (const replicas of [3, 1]) {
+					const { entry } = await source.add(uuid(), {
+						meta: { next: [] },
+						replicas,
+						target: "none",
+					});
+					entries.push(entry);
+				}
+				const message =
+					wire === "raw"
+						? new RawExchangeHeadsMessage({
+								heads: await Promise.all(
+									entries.map(
+										async ({ hash }) =>
+											new RawEntryWithRefs({
+												hash,
+												bytes: (await source.log.log.blocks.get(hash))!,
+												gidRefrences: [],
+											}),
+									),
+								),
+							})
+						: new ExchangeHeadsMessage({
+								heads: entries.map(
+									(entry) =>
+										new EntryWithRefs({
+											entry,
+											gidRefrences: [],
+										}),
+								),
+							});
+				const proof = sandbox.spy(backbone, "getRoutingFullReplicaLeaders");
+				const batch = sandbox.spy(
+					backbone,
+					wire === "raw"
+						? "planPreparedRawReceiveGroupAssignments"
+						: "planLeadersForGidsBatch",
+				);
+				const discovery = sandbox.spy(log, "_getTopicSubscribers");
+				await target.log.onMessage(message, {
+					from: source.node.identity.publicKey,
+				} as any);
+				expect(proof.calledOnce).to.equal(true);
+				const [minimum, options] = proof.firstCall.args;
+				expect(minimum).to.equal(1);
+				expect(options).to.include({
+					roleAge: 0,
+					peerFilter: undefined,
+					expandPeerFilter: false,
+					includeStrictFullReplica: false,
+				});
+				expect(batch.firstCall.args[wire === "raw" ? 2 : 1]).to.equal(options);
+				expect(discovery.notCalled).to.equal(true);
+				for (const [i, entry] of entries.entries()) {
+					const row =
+						await log._coordinates.getAuthoritativeCoordinateEntryForReceipt(
+							entry.hash,
+						);
+					expect(row.coordinates).to.deep.equal(
+						backbone.getGidCoordinates(entry.meta.gid, i === 0 ? 3 : 1),
+					);
+					expect(row.assignedToRangeBoundary).to.equal(i === 0);
+				}
+			});
+		}
+
+		it("declines incomplete, unknown or strict-only owners and invalidates on ownership changes", () => {
+			const controller = log.captureReplicationOwnershipLifecycle();
+			const lifecycle = log._instanceLifecycle;
+			const revision = lifecycle._receiveOwnershipRevision;
+			const attempt = (min = 2) =>
+				log.tryImmediateNativeLeaderOptions(min, revision, controller);
+			expect(attempt()).to.exist;
+			for (const count of [0, -1, 1.5, 0x1_0000_0000, NaN]) {
+				expect(attempt(count)).to.equal(undefined);
+			}
+			expect(
+				log.tryImmediateNativeLeaderOptions(2, revision + 1, controller),
+			).to.equal(undefined);
+			lifecycle._receiveOwnershipMutationAdmissions++;
+			try {
+				expect(attempt()).to.equal(undefined);
+			} finally {
+				lifecycle._receiveOwnershipMutationAdmissions--;
+			}
+			const self = target.node.identity.publicKey.hashcode();
+			const peer = session.peers[1].identity.publicKey.hashcode();
+			const range = {
+				id: "second-owner",
+				hash: peer,
+				timestamp: 0,
+				start1: 0,
+				end1: 10,
+				start2: 0,
+				end2: 10,
+				width: 10,
+			};
+			const known = log.uniqueReplicators;
+			try {
+				backbone.putRange({ ...range, mode: 0 });
+				expect(attempt()).to.equal(undefined);
+				log.uniqueReplicators = new Set([peer]);
+				expect(attempt()).to.equal(undefined);
+				log.uniqueReplicators.add(self);
+				expect(attempt()).to.exist;
+				expect(attempt(1)).to.equal(undefined);
+				backbone.putRange({ ...range, mode: 0, timestamp: Date.now() + 60_000 });
+				expect(attempt()).to.equal(undefined);
+				backbone.putRange({ ...range, mode: 1 });
+				expect(attempt()).to.equal(undefined);
+			} finally {
+				log.uniqueReplicators = known;
+				backbone.deleteRange(range.id);
+			}
+		});
+	});
+
 	it("auto-defers replicating raw receive signature verification to native commit", async () => {
 		const session = await TestSession.disconnected(2, {
 			indexer: (directory) => createRustIndexer(directory),
