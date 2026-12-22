@@ -5737,7 +5737,11 @@ describe("append delivery options — persisted receipts", function () {
 	});
 
 	it("bounds pipelined frame waits and frees slots on abort and expiry", async () => {
-		const clock = sinon.useFakeTimers();
+		// Only frame expiry needs virtual time. Yielding to the event loop
+		// during a tick can also capture unrelated peers' background timers.
+		const clock = sinon.useFakeTimers({
+			toFake: ["setTimeout", "clearTimeout"],
+		});
 		const receives = new PersistedTransferReceives();
 		const peer = { peerHash: "peer" } as any;
 		const controller = new AbortController();
@@ -5748,6 +5752,7 @@ describe("append delivery options — persisted receipts", function () {
 		for (let i = 0; i < 32; i++)
 			expect(receives.begin(frame, peer, 1n)).to.exist;
 		expect(receives.begin(frame, peer, 1n)).to.equal(undefined);
+		expect(clock.countTimers()).to.equal(32);
 		const waits = Array.from({ length: 8 }, () =>
 			receives.wait(peer, 1n, ["a"], controller.signal),
 		);
@@ -5761,9 +5766,11 @@ describe("append delivery options — persisted receipts", function () {
 		const pending = wait()!.then(() => {
 			settled = true;
 		});
-		await clock.tickAsync(249);
+		clock.tick(249);
+		await Promise.resolve();
 		expect(settled).to.equal(false);
-		await clock.tickAsync(1);
+		clock.tick(1);
+		await Promise.resolve();
 		expect(settled).to.equal(true);
 		await pending;
 		expect(wait()).to.equal(undefined);
