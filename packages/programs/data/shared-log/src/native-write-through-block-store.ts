@@ -1,6 +1,7 @@
 import type { AnyBlockStore } from "@peerbit/blocks";
 import { logger as loggerFn } from "@peerbit/logger";
 import type { NativePeerbitBackbone } from "@peerbit/native-backbone";
+import pDefer, { type DeferredPromise } from "p-defer";
 import { NativeDurableCommitError } from "./errors.js";
 
 const warn = loggerFn("peerbit:shared-log").newScope("warn");
@@ -9,6 +10,17 @@ type MaybePromise<T> = T | Promise<T>;
 
 const isPromiseLike = <T>(value: MaybePromise<T>): value is Promise<T> =>
 	!!value && typeof (value as Promise<T>).then === "function";
+
+type ColumnarMirror = {
+	blocks: Array<readonly [string, Uint8Array]>;
+	cids: string[];
+	bytes: number;
+	done: DeferredPromise<unknown>;
+	tracked: Promise<void>;
+};
+
+const MAX_MIRROR_BLOCKS = 256;
+const MAX_MIRROR_BYTES = 4 * 1024 * 1024;
 
 /** The native backbone's in-wasm-memory block store. */
 type NativeBackboneBlocks = NativePeerbitBackbone["blocks"];
@@ -66,6 +78,8 @@ export class NativeBackboneWriteThroughBlockStore {
 	// vanishing and leaving the block out of durable while native/log report
 	// success. `.catch` also prevents unhandled-rejection noise.
 	private readonly pendingDurableWrites = new Set<Promise<unknown>>();
+	private activeColumnarMirror?: Promise<void>;
+	private nextColumnarMirror?: ColumnarMirror;
 	private nativeDurableCommitFailure?: NativeDurableCommitError;
 	private stopCompleted = false;
 	private readonly nativeDeleteTombstones = new Map<string, number>();
@@ -417,7 +431,10 @@ export class NativeBackboneWriteThroughBlockStore {
 		}
 	}
 
-	private trackDurable(result: unknown, cids: string[]): void {
+	private trackDurable(
+		result: unknown,
+		cids: string[],
+	): Promise<void> | undefined {
 		// The durable store may answer synchronously (an in-memory or already
 		// resolved store); only a real pending promise needs tracking. A sync
 		// success is already durable; a sync throw would have propagated already.
@@ -437,6 +454,7 @@ export class NativeBackboneWriteThroughBlockStore {
 			},
 		);
 		this.pendingDurableWrites.add(tracked);
+		return tracked;
 	}
 
 	// Awaited mirror writes surface their own rejection to the append that
@@ -819,6 +837,88 @@ export class NativeBackboneWriteThroughBlockStore {
 		return cids;
 	}
 
+	// Start an idle mirror immediately. While it syncs, collect
+	// just one bounded follow-up batch. It is tracked from its first write,
+	// so notifications, index publication and stop all wait for the real IO.
+	private watchColumnarMirror(active: Promise<void> | undefined) {
+		this.activeColumnarMirror = active;
+		if (!active) return;
+		void active.then(() => {
+			if (this.activeColumnarMirror !== active) return;
+			this.activeColumnarMirror = undefined;
+			this.flushColumnarMirror();
+		});
+	}
+
+	// Do not serialize a whole second disk sync behind a slow first one.
+	// If completion or overflow wins the race, the old wakeup cannot flush
+	// a newer batch. Capture only the settlement token, not the buffers.
+	private scheduleColumnarMirror(token: Promise<void>) {
+		const flush = () => {
+			if (this.nextColumnarMirror?.tracked === token)
+				this.flushColumnarMirror();
+		};
+		if (typeof setImmediate === "function") setImmediate(flush);
+		else setTimeout(flush, 0);
+	}
+
+	private flushColumnarMirror() {
+		const group = this.nextColumnarMirror;
+		if (!group) return;
+		this.nextColumnarMirror = undefined;
+		this.watchColumnarMirror(group.tracked);
+		try {
+			this.throwIfNativeDurableCommitFailed();
+			group.done.resolve(this.durable.putKnownMany(group.blocks));
+		} catch (error) {
+			// A synchronous failure must fence even an overflowing write
+			// on this stack, before the tracked rejection reaction runs.
+			group.done.reject(
+				this.recordNativeDurableCommitFailure(error, {
+					committedCids: group.cids,
+					failedCids: group.cids,
+				}),
+			);
+		}
+	}
+
+	private queueColumnarMirror(cids: string[], bytes: Uint8Array[]) {
+		if (!this.activeColumnarMirror) return false;
+		// Avoid accumulating copied groups in flight on repeated overflow.
+		if (!this.nextColumnarMirror && this.pendingDurableWrites.size > 1)
+			return false;
+		const size = bytes.reduce((sum, value) => sum + value.byteLength, 0);
+		let group = this.nextColumnarMirror;
+		if (
+			(group?.bytes ?? 0) + size > MAX_MIRROR_BYTES ||
+			(group?.blocks.length ?? 0) + cids.length > MAX_MIRROR_BLOCKS
+		) {
+			// Hand off all older bytes before taking the direct path.
+			this.flushColumnarMirror();
+			return false;
+		}
+		if (!group) {
+			const done = pDefer<unknown>();
+			const hashes: string[] = [];
+			group = this.nextColumnarMirror = {
+				cids: hashes,
+				blocks: [],
+				bytes: 0,
+				done,
+				tracked: this.trackDurable(done.promise, hashes)!,
+			};
+			this.scheduleColumnarMirror(group.tracked);
+		}
+		for (let i = 0; i < cids.length; i++) {
+			group.cids.push(cids[i]!);
+			// The native callback is synchronous: later dispatch cannot
+			// borrow mutable caller buffers, including Buffer subarrays.
+			group.blocks.push([cids[i]!, new Uint8Array(bytes[i]!)]);
+		}
+		group.bytes += size;
+		return true;
+	}
+
 	putKnownManyColumns(cids: string[], bytes: Uint8Array[]): string[] {
 		this.throwIfNativeDurableCommitFailed();
 		if (cids.length !== bytes.length) {
@@ -826,6 +926,7 @@ export class NativeBackboneWriteThroughBlockStore {
 		}
 		const cleanupBarrier = this.nativeDeleteCleanupRunning;
 		const stored = this.native.putKnownManyColumns(cids, bytes);
+		if (cids.length === 0) return stored;
 		this.noteNativeBlockWrite(cids);
 		// AnyBlockStore has no columnar method; mirror via putKnownMany, which
 		// takes [cid, bytes] tuples and hits the same batched store path.
@@ -833,13 +934,23 @@ export class NativeBackboneWriteThroughBlockStore {
 		// consumes the result synchronously), so the durable write cannot be awaited
 		// inline. Track it instead of `void`ing it so a durable rejection surfaces
 		// on the next awaited wrapper method / stop() rather than being swallowed.
-		const durableBlocks = cids.map(
-			(cid, index) => [cid, bytes[index]!] as const,
-		);
 		let durableResult: unknown;
 		try {
+			if (!cleanupBarrier && this.queueColumnarMirror(cids, bytes))
+				return stored;
+			this.throwIfNativeDurableCommitFailed();
+			const durableBlocks = cids.map(
+				(cid, index) =>
+					[
+						cid,
+						cleanupBarrier ? new Uint8Array(bytes[index]!) : bytes[index]!,
+					] as const,
+			);
 			durableResult = cleanupBarrier
-				? cleanupBarrier.then(() => this.durable.putKnownMany(durableBlocks))
+				? cleanupBarrier.then(() => {
+						this.throwIfNativeDurableCommitFailed();
+						return this.durable.putKnownMany(durableBlocks);
+					})
 				: this.durable.putKnownMany(durableBlocks);
 		} catch (error) {
 			throw this.recordNativeDurableCommitFailure(error, {
@@ -847,7 +958,8 @@ export class NativeBackboneWriteThroughBlockStore {
 				failedCids: cids,
 			});
 		}
-		this.trackDurable(durableResult, cids);
+		const active = this.trackDurable(durableResult, cids.slice());
+		if (!cleanupBarrier) this.watchColumnarMirror(active);
 		return stored;
 	}
 

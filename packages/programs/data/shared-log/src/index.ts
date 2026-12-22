@@ -6662,23 +6662,34 @@ export class SharedLog<
 		replicas: number,
 		controller: AbortController,
 	) {
-		const planner = this._nativeBackbone;
-		if (!planner?.getRoutingFullReplicaLeaders || this._nativeRangePlanner)
+		if (
+			!this._nativeBackbone?.getRoutingFullReplicaLeaders ||
+			this._nativeRangePlanner
+		)
 			return;
 		const roleAge = await this.getDefaultMinRoleAge();
 		this.throwIfReplicationOwnershipLifecycleInactive(controller);
+		return this.completeNativeReplicaPlan(replicas, roleAge)?.leaders;
+	}
+
+	private completeNativeReplicaPlan(replicas: number, roleAge: number) {
+		const planner = this._nativeBackbone;
+		if (!planner?.getRoutingFullReplicaLeaders || this._nativeRangePlanner)
+			return;
 		const selfHash = this.node.identity.publicKey.hashcode();
 		const selfReplicating = this.knownSelfReplicating(selfHash);
 		if (selfReplicating === undefined || !this.uniqueReplicators.size) return;
-		const leaders = planner.getRoutingFullReplicaLeaders(replicas, {
+		const options = {
 			...this.createNativeLeaderOptions({
 				roleAge,
 				selfHash,
 				selfReplicating,
 				peerFilter: undefined,
 			}),
+			peerFilter: undefined,
 			expandPeerFilter: false,
-		});
+		};
+		const leaders = planner.getRoutingFullReplicaLeaders(replicas, options);
 		if (!leaders?.size) return;
 		for (const hash of leaders.keys()) {
 			if (
@@ -6686,7 +6697,34 @@ export class SharedLog<
 			)
 				return;
 		}
-		return leaders;
+		return { leaders, options };
+	}
+
+	// Immediate admission uses age zero. A complete unfiltered plan for the
+	// smallest replica count covers every group, but the actual batch planner
+	// must still compute each gid's coordinates, boundary and sender flags.
+	// Consume the exact proved options synchronously; never cache them.
+	private tryImmediateNativeLeaderOptions(
+		minReplicas: number,
+		revision: number,
+		controller: AbortController,
+	) {
+		this.throwIfReplicationOwnershipLifecycleInactive(controller);
+		if (
+			this.domain.type !== "hash" ||
+			!Number.isInteger(minReplicas) ||
+			minReplicas < 1 ||
+			minReplicas > 0xffff_ffff ||
+			!this.isReceiveOwnershipSnapshotStable(revision)
+		)
+			return;
+		const proof = this.completeNativeReplicaPlan(minReplicas, 0);
+		if (
+			!proof?.options.selfReplicating ||
+			!proof.leaders.has(proof.options.selfHash)
+		)
+			return;
+		return proof.options;
 	}
 
 	private async planPersistedDeliveryLeaders(
@@ -23834,10 +23872,20 @@ export class SharedLog<
 								const leaderOptions = isReplicating
 									? ({ roleAge: 0 } as const)
 									: undefined;
-								const leaderContext =
-									await this.createLeaderSelectionContext(leaderOptions);
 								const nativeLeaderOptions =
-									this.createNativeLeaderOptions(leaderContext);
+									(isReplicating
+										? this.tryImmediateNativeLeaderOptions(
+												replicaOptions.minReplicas,
+												receiveOwnershipRevision,
+												receiveOwnershipLifecycleController,
+											)
+										: undefined) ??
+									this.createNativeLeaderOptions(
+										await this.createLeaderSelectionContext(
+											leaderOptions,
+											receiveOwnershipLifecycleController,
+										),
+									);
 								if (!this.keep && !traceLogger.enabled && !this.closed) {
 									nativeRawGroupAssignmentPlans =
 										this._nativeBackbone.planPreparedRawReceiveGroupAssignments?.(
@@ -24238,8 +24286,11 @@ export class SharedLog<
 							!immediateReplicatingLeaderPlans &&
 							this.canPlanNativeEntryLeaderBatch(immediateLeaderItems)
 						) {
-							immediateReplicatingLeaderPlans =
-								await this.planEntryLeaderBatch(immediateLeaderItems);
+							immediateReplicatingLeaderPlans = await this.planEntryLeaderBatch(
+								immediateLeaderItems,
+								receiveOwnershipLifecycleController,
+								receiveOwnershipRevision,
+							);
 						}
 						if (immediateReplicatingLeaderPlans) {
 							for (let i = 0; i < immediateReplicatingLeaderPlans.length; i++) {
@@ -28324,6 +28375,7 @@ export class SharedLog<
 	private async planEntryLeaderBatch(
 		items: Iterable<EntryLeaderBatchItem<R>>,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
+		immediateReceiveRevision?: number,
 	): Promise<EntryLeaderPlan<R>[]> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
@@ -28335,10 +28387,27 @@ export class SharedLog<
 		}
 
 		if (this.canPlanNativeEntryLeaderBatch(itemArray)) {
-			const context = await this.createLeaderSelectionContext(
-				firstItem.options,
-				ownershipLifecycleController,
-			);
+			const immediate =
+				immediateReceiveRevision !== undefined &&
+				itemArray.every(
+					(item) =>
+						item.options?.roleAge === 0 && item.options.persist === false,
+				)
+					? this.tryImmediateNativeLeaderOptions(
+							itemArray.reduce(
+								(min, item) => Math.min(min, item.replicas),
+								Infinity,
+							),
+							immediateReceiveRevision,
+							ownershipLifecycleController,
+						)
+					: undefined;
+			const context =
+				immediate ??
+				(await this.createLeaderSelectionContext(
+					firstItem.options,
+					ownershipLifecycleController,
+				));
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
@@ -28484,7 +28553,7 @@ export class SharedLog<
 					gid: this.getEntryGid(item.entry),
 					replicas: item.replicas,
 				})),
-				this.createNativeLeaderOptions(context, firstItem.options),
+				immediate ?? this.createNativeLeaderOptions(context, firstItem.options),
 			);
 			const selfHash = this.node.identity.publicKey.hashcode();
 			const plans: EntryLeaderPlan<R>[] = [];
