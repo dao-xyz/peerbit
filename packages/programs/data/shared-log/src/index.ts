@@ -2574,6 +2574,7 @@ export class SharedLog<
 	private _coordinates!: CoordinatePersistenceCoordinator<any>;
 	private _entryInventoryRecovery?: EntryInventoryRecovery<PeerSession>;
 	private _joinInventoryProbes?: Map<string, AbortController>;
+	private _joinInventoryPriority?: WeakMap<PeerSession, Set<string>>;
 	// Per peer, the hashes it confirmed in the current inventory scope. Created
 	// in open(), since deserialized instances skip field initializers, or by
 	// entryInventoryConfirmationsFor on an instance that never ran open().
@@ -12259,6 +12260,7 @@ export class SharedLog<
 		target: string,
 		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
 		controller: AbortController,
+		recheckOnly = false,
 	) {
 		const mode = "join-authoritative";
 		const targets = this._repairFrontierByMode.get(mode);
@@ -12303,8 +12305,14 @@ export class SharedLog<
 			this.isReceiveOwnershipSnapshotStable(revision) &&
 			!this._repairFrontierBypassKnownPeersByMode.get(mode)?.has(target);
 		if (!current()) return;
+		// A later sweep may requeue already confirmed entries behind a large
+		// backlog. Previous replies only prioritize a fresh check; they must
+		// never suppress repair on their own.
+		const limit = ENTRY_INVENTORY_PAGE_SIZE * JOIN_INVENTORY_PAGES;
+		const priority = (this._joinInventoryPriority ??= new WeakMap());
+		const recent = priority.get(session.peerSession) ?? new Set<string>();
 		const candidates = new Map<string, RepairDispatchEntry<R>>();
-		for (const [hash, entry] of frontier) {
+		const consider = (hash: string, entry: RepairDispatchEntry<R>) => {
 			// Canonical CID strings are ASCII. Fit even a full page in 16 KiB.
 			if (
 				hash.length <= 128 &&
@@ -12312,8 +12320,16 @@ export class SharedLog<
 				!this.isEntryKnownByPeer(hash, target)
 			)
 				candidates.set(hash, entry);
-			if (candidates.size === ENTRY_INVENTORY_PAGE_SIZE * JOIN_INVENTORY_PAGES)
-				break;
+		};
+		for (const hash of recent) {
+			const entry = frontier.get(hash);
+			if (entry) consider(hash, entry);
+		}
+		if (!recheckOnly) {
+			for (const [hash, entry] of frontier) {
+				if (candidates.size === limit) break;
+				consider(hash, entry);
+			}
 		}
 		if (candidates.size < JOIN_INVENTORY_MIN_ENTRIES) return;
 
@@ -12348,11 +12364,22 @@ export class SharedLog<
 					continue;
 				}
 				i += page.length;
+				// Don't let stale priorities fill every future probe. A busy
+				// initial check still gets its chance in the final window.
+				if (recheckOnly) {
+					for (const hash of page) recent.delete(hash);
+				}
 				// Retire only the exact join work confirmed by this reply. No
 				// knowledge marks, churn confirmations or durable delivery credit.
 				for (const hash of present) {
-					if (frontier.get(hash) === candidates.get(hash)) frontier.delete(hash);
+					if (frontier.get(hash) !== candidates.get(hash)) continue;
+					frontier.delete(hash);
+					recent.delete(hash);
+					if (recent.size === limit)
+						recent.delete(recent.values().next().value!);
+					recent.add(hash);
 				}
+				if (recent.size) priority.set(session.peerSession, recent);
 				if (!frontier.size) {
 					targets!.delete(target);
 					break;
@@ -12575,22 +12602,57 @@ export class SharedLog<
 									retrySchedule[attemptIndex + 1] - retrySchedule[attemptIndex],
 								)
 							: steadyStateDelay;
-					attemptIndex = Math.min(attemptIndex + 1, retrySchedule.length - 1);
-					// Use only the existing retry interval. Never wait for inventory
-					// at dispatch time, even if publishing the RPC is still blocked.
-					const probe =
+					if (
 						mode === "join-authoritative" &&
-						waitMs >= JOIN_INVENTORY_TIMEOUT_MS &&
-						remaining.size >= JOIN_INVENTORY_MIN_ENTRIES
-							? this.probeJoinRepairInventory(
-									target,
-									remaining,
-									repairLifecycleController,
-								)
-							: undefined;
-					const awake = await this.sleepTracked(waitMs, repairLifecycleController);
-					probe?.abort();
-					if (!awake) return;
+						waitMs >= JOIN_INVENTORY_TIMEOUT_MS
+					) {
+						const probe =
+							remaining.size >= JOIN_INVENTORY_MIN_ENTRIES
+								? this.probeJoinRepairInventory(
+										target,
+										remaining,
+										repairLifecycleController,
+									)
+								: undefined;
+						// A sweep can refill or replace the frontier before dispatch.
+						let late: { abort: () => void } | undefined;
+						const recheck = () => {
+							try {
+								if (!isCurrentRunner()) return;
+								const live = this._repairFrontierByMode.get(mode)?.get(target);
+								if (live && live.size >= JOIN_INVENTORY_MIN_ENTRIES) {
+									late = this.probeJoinRepairInventory(
+										target,
+										live,
+										repairLifecycleController,
+										true,
+									);
+								}
+							} catch (error) {
+								// The retry must still run if the optional check cannot start.
+								if (isCurrentRunner()) logger.error(error);
+							}
+						};
+						const timer =
+							waitMs >= 2 * JOIN_INVENTORY_TIMEOUT_MS
+								? setTimeout(recheck, waitMs - JOIN_INVENTORY_TIMEOUT_MS)
+								: undefined;
+						timer?.unref?.();
+						try {
+							// Never await the RPC or extend the original retry deadline.
+							if (!(await this.sleepTracked(waitMs, repairLifecycleController)))
+								return;
+						} finally {
+							clearTimeout(timer);
+							probe?.abort();
+							late?.abort();
+						}
+					} else if (
+						!(await this.sleepTracked(waitMs, repairLifecycleController))
+					) {
+						return;
+					}
+					attemptIndex = Math.min(attemptIndex + 1, retrySchedule.length - 1);
 				}
 			} finally {
 				if (activeTargets.get(target) === runnerToken) {
