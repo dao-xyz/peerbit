@@ -60,6 +60,26 @@ describe("entry inventory authoritative coordinate keys", () => {
 	};
 
 	for (const native of [false, true]) {
+		it(`checks inventory membership without loading full coordinates (${native ? "resident" : "generic"})`, async () => {
+			const hashes = await open(native);
+			const read = probes.spy(store.log.entryCoordinatesIndex, "get");
+			const materialize = probes.spy(
+				coordinator as any,
+				"materializeResidentCoordinateEntry",
+			);
+			for (const hash of hashes) {
+				expect(await coordinator.hasAuthoritativeCoordinateForInventory(hash))
+					.to.equal(true);
+			}
+			expect(await coordinator.hasAuthoritativeCoordinateForInventory("absent"))
+				.to.equal(false);
+			expect(materialize.notCalled).to.equal(true);
+			expect(read.callCount).to.equal(native ? 0 : hashes.length + 1);
+			for (const call of read.getCalls()) {
+				expect(call.args[1]).to.deep.equal({ shape: { hash: true } });
+			}
+		});
+
 		it(`pages exact canonical keys without query iteration (${native ? "native resident" : "generic"})`, async () => {
 			const hashes = await open(native);
 			const query = probes

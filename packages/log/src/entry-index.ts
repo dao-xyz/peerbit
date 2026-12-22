@@ -2872,13 +2872,21 @@ export class EntryIndex<T> {
 		if (this.properties.nativeGraph) {
 			return this.properties.nativeGraph.graph.has(k);
 		}
+		return this.hasShallowRow(k);
+	}
+
+	/**
+	 * Membership in the same pending or indexed rows as getShallow, without
+	 * materializing metadata. A native graph vertex alone is not a row.
+	 */
+	hasShallowRow(k: string): MaybePromise<boolean> {
 		if (this.pendingIndexWrites.has(k)) {
 			return true;
 		}
-		const result = await this.properties.index.get(toId(k), {
-			shape: { hash: true },
-		});
-		return result != null;
+		return mapMaybePromise(
+			this.properties.index.get(toId(k), { shape: { hash: true } }),
+			(row) => row != null,
+		);
 	}
 
 	async hasMany(hashes: Iterable<string>) {

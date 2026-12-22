@@ -1503,6 +1503,20 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		return (await this.deps.entryCoordinatesIndex().get(toId(hash)))?.value;
 	}
 
+	/** Same authority as the inventory getter, without materializing a coordinate. */
+	hasAuthoritativeCoordinateForInventory(hash: string): MaybePromise<boolean> {
+		this.deps.captureReplicationOwnershipLifecycle();
+		if (this.deps.canUseNativeBackboneResidentCoordinateState()) {
+			return this._residentEntryCoordinatesByHash?.has(hash) === true;
+		}
+		return mapMaybePromise(
+			this.deps.entryCoordinatesIndex().get(toId(hash), {
+				shape: { hash: true },
+			}),
+			(row) => row?.value != null,
+		);
+	}
+
 	/** Non-durable presence, including runtime-only native coordinate state. */
 	getAuthoritativeCoordinateEntryForInventory(
 		hash: string,

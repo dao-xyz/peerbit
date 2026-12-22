@@ -76,13 +76,22 @@ describe("entry inventory correlated presence", function () {
 			.stub(log, "isEntryPresenceRequestSessionCurrent")
 			.returns(true);
 	};
-	const storageSpies = (log: any) => [
-		sandbox.spy(log.remoteBlocks.localStore, "hasMany"),
+	const fullReadSpies = (log: any) => [
 		sandbox.spy(log.log.entryIndex, "getShallow"),
 		sandbox.spy(
 			log._coordinates,
 			"getAuthoritativeCoordinateEntryForInventory",
 		),
+		sandbox.spy(log._coordinates, "materializeResidentCoordinateEntry"),
+	];
+	const presenceSpies = (log: any) => [
+		...fullReadSpies(log),
+		sandbox.spy(log.log.entryIndex, "hasShallowRow"),
+		sandbox.spy(log._coordinates, "hasAuthoritativeCoordinateForInventory"),
+	];
+	const storageSpies = (log: any) => [
+		sandbox.spy(log.remoteBlocks.localStore, "hasMany"),
+		...presenceSpies(log),
 		sandbox.spy(log, "withReplicationRangeMutationQueue"),
 	];
 	const expectNoStorage = (spies: sinon.SinonSpy[]) => {
@@ -172,31 +181,39 @@ describe("entry inventory correlated presence", function () {
 		await waitForResolved(() =>
 			expect(lower.captureMutationGeneration()).to.not.equal(undefined),
 		);
-		const get = lower.getShallow.bind(lower);
-		const coordinate =
-			log._coordinates.getAuthoritativeCoordinateEntryForInventory.bind(
+		const hasRow = lower.hasShallowRow.bind(lower);
+		const hasCoordinate =
+			log._coordinates.hasAuthoritativeCoordinateForInventory.bind(
 				log._coordinates,
 			);
 		for (const hash of hashes) {
 			expect(await log.remoteBlocks.localStore.has(hash)).to.equal(true);
 			expect(await lower.properties.index.get(toId(hash))).to.equal(undefined);
 			expect(lower.pendingIndexWrites.has(hash)).to.equal(true);
-			expect(await get(hash)).to.exist;
-			expect(await coordinate(hash)).to.exist;
+			expect(await lower.getShallow(hash)).to.exist;
+			expect(
+				await log._coordinates.getAuthoritativeCoordinateEntryForInventory(
+					hash,
+				),
+			).to.exist;
+			expect(await hasRow(hash)).to.equal(true);
+			expect(await hasCoordinate(hash)).to.equal(true);
 		}
+		const absent = await newHash(0);
+		expect(await hasRow(absent)).to.equal(false);
+		expect(await hasCoordinate(absent)).to.equal(false);
 		expect(schedule.callCount).to.equal(5);
+		const fullReads = fullReadSpies(log);
 		const blocks = sandbox
 			.stub(log.remoteBlocks.localStore, "hasMany")
 			.resolves([true, false, true, true, true]);
 		const rows = sandbox
-			.stub(lower, "getShallow")
-			.callsFake((hash) =>
-				hash === hashes[2] ? Promise.resolve(undefined) : get(hash),
-			);
+			.stub(lower, "hasShallowRow")
+			.callsFake((hash) => (hash === hashes[2] ? false : hasRow(hash)));
 		const coordinates = sandbox
-			.stub(log._coordinates, "getAuthoritativeCoordinateEntryForInventory")
+			.stub(log._coordinates, "hasAuthoritativeCoordinateForInventory")
 			.callsFake((hash) =>
-				hash === hashes[3] ? Promise.resolve(undefined) : coordinate(hash),
+				hash === hashes[3] ? Promise.resolve(false) : hasCoordinate(hash),
 			);
 		sandbox
 			.stub(log._checkedPrune, "hasActiveWork")
@@ -218,8 +235,12 @@ describe("entry inventory correlated presence", function () {
 		expect(response).to.be.instanceOf(ConfirmEntriesMessage);
 		expect(response.hashes).to.deep.equal([hashes[0]]);
 		expect(blocks.calledOnceWithExactly(hashes)).to.equal(true);
-		expect(rows.callCount).to.equal(4);
-		expect(coordinates.callCount).to.equal(4);
+		const expectedReads = hashes
+			.filter((_, i) => i !== 1)
+			.map((hash) => [hash]);
+		expect(rows.args).to.deep.equal(expectedReads);
+		expect(coordinates.args).to.deep.equal(expectedReads);
+		expectNoStorage(fullReads);
 		for (const spy of [flush, journal, durable, mutation])
 			expect(spy.notCalled).to.equal(true);
 		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
@@ -236,10 +257,10 @@ describe("entry inventory correlated presence", function () {
 		await waitForResolved(() =>
 			expect(lower.captureMutationGeneration()).to.not.equal(undefined),
 		);
-		const read = lower.getShallow.bind(lower);
+		const read = lower.hasShallowRow.bind(lower);
 		const entered = gate();
 		const release = gate();
-		sandbox.stub(lower, "getShallow").callsFake(async (hash) => {
+		sandbox.stub(lower, "hasShallowRow").callsFake(async (hash) => {
 			if (hash === second) {
 				entered.resolve();
 				await release.promise;
@@ -299,11 +320,7 @@ describe("entry inventory correlated presence", function () {
 		const blocks = sandbox
 			.stub(log.remoteBlocks.localStore, "hasMany")
 			.resolves(hashes.map(() => false));
-		const rows = sandbox.spy(log.log.entryIndex, "getShallow");
-		const coordinates = sandbox.spy(
-			log._coordinates,
-			"getAuthoritativeCoordinateEntryForInventory",
-		);
+		const reads = presenceSpies(log);
 		const response = await log.handleRequestEntryInventoryV1(
 			request(hashes),
 			context,
@@ -311,7 +328,7 @@ describe("entry inventory correlated presence", function () {
 		);
 		expect(response.hashes).to.deep.equal([]);
 		expect(blocks.calledOnceWithExactly(hashes)).to.equal(true);
-		expect(rows.notCalled && coordinates.notCalled).to.equal(true);
+		expectNoStorage(reads);
 	});
 
 	it("does not admit work for a peer without the inventory capability", async () => {

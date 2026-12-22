@@ -26038,8 +26038,8 @@ export class SharedLog<
 				if (!blocks[i]) continue;
 				const hash = request.hashes[i]!;
 				const [row, coordinate] = await Promise.all([
-					lower.getShallow(hash),
-					this._coordinates.getAuthoritativeCoordinateEntryForInventory(hash),
+					lower.hasShallowRow(hash),
+					this._coordinates.hasAuthoritativeCoordinateForInventory(hash),
 				]);
 				if (!current()) return new ConfirmEntriesMessage({ hashes: [] });
 				if (row && coordinate && !this._checkedPrune.hasActiveWork(hash))
