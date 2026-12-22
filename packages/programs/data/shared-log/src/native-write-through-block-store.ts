@@ -553,13 +553,8 @@ export class NativeBackboneWriteThroughBlockStore {
 	// Native commit APIs must keep their block-store callback synchronous. The
 	// lower log calls this barrier after that callback reports committed blocks
 	// and before publishing index/head facts.
-	async waitForDurableWrites(): Promise<void> {
-		// The synchronous columnar write has already registered its mirror.
-		// Wait through that prefix, not every subsequent writer that happens
-		// to arrive while it syncs. Destructive operations, crash-safe barriers
-		// and shutdown still drain to quiescence through drainDurable().
-		await Promise.allSettled([...this.pendingDurableWrites]);
-		this.throwIfNativeDurableCommitFailed();
+	waitForDurableWrites(): Promise<void> {
+		return this.drainDurable();
 	}
 
 	// Mirror a single already-committed block (present in the wasm map) to the

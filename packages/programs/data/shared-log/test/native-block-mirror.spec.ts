@@ -30,7 +30,7 @@ describe("receive admission — native columnar block persistence", () => {
 		return { gates, starts, calls, durable, store, submit };
 	};
 
-	it("waits for the submitted prefix and drains later groups before a barrier or stop", async () => {
+	it("drains the follow-up group before publication, a crash-safe barrier or stop", async () => {
 		const { gates, starts, calls, durable, store, submit } = fixture();
 		const a = submit("a");
 		const bytes = Buffer.from([8, 9]).subarray(1);
@@ -43,7 +43,6 @@ describe("receive admission — native columnar block persistence", () => {
 		const stop = store.stop();
 		gates[0]!.resolve();
 		await starts[1]!.promise;
-		await a;
 		expect(calls[1]!.map(([cid, value]) => [cid, ...value])).to.deep.equal([
 			["b", 9],
 			["c", 7],
@@ -51,7 +50,7 @@ describe("receive admission — native columnar block persistence", () => {
 		expect(durable.stop.called).to.equal(false);
 		expect(durable.crashSafeDurability.barrier.called).to.equal(false);
 		gates[1]!.resolve();
-		await Promise.all([b, c, barrier, stop]);
+		await Promise.all([a, b, c, barrier, stop]);
 		expect(durable.stop.calledOnce).to.equal(true);
 		expect(durable.crashSafeDurability.barrier.calledOnce).to.equal(true);
 	});
@@ -78,19 +77,19 @@ describe("receive admission — native columnar block persistence", () => {
 
 	it("poisons every waiter on grouped failure, including close", async () => {
 		const { gates, starts, store, submit } = fixture();
-		const a = submit("a");
+		const a = submit("a").catch((e) => e);
 		const b = submit("b").catch((e) => e);
 		const c = submit("c").catch((e) => e);
 		const stop = store.stop().catch((e) => e);
 		gates[0]!.resolve();
 		await starts[1]!.promise;
-		await a;
 		const disk = new Error("sync failed");
 		gates[1]!.reject(disk);
 		const failure = await b;
 		expect(failure).to.be.instanceOf(NativeDurableCommitError);
 		expect(failure.cause).to.equal(disk);
 		expect(failure.failedCids).to.deep.equal(["b", "c"]);
+		expect(await a).to.equal(failure);
 		expect(await c).to.equal(failure);
 		expect(await stop).to.equal(failure);
 		expect(() =>
