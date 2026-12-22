@@ -1245,6 +1245,55 @@ describe("raw exchange-head sync", () => {
 			});
 		}
 
+		it("uses a complete native proof for persisted append planning, not settlement", async () => {
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			const proof = sandbox.spy(backbone, "getRoutingFullReplicaLeaders");
+			const plan = sandbox.spy(backbone, "planAppendForGid");
+			const candidates = sandbox.spy(backbone, "fullReplicaCandidatesFor");
+			const context = sandbox.spy(log, "createLeaderSelectionContext");
+			const settle = sandbox.stub(log, "settlePersistedDelivery").resolves();
+			const write = () =>
+				target.add(uuid(), {
+					meta: { next: [] },
+					replicas: 3,
+					target: "replicators",
+					delivery: { reliability: "persisted", minAcks: 1 },
+				});
+			const { entry } = await write();
+			expect(settle.calledOnce).to.equal(true);
+			expect(plan.calledOnce).to.equal(true);
+			expect(proof.firstCall.args[0]).to.equal(3);
+			expect(plan.firstCall.args[1]).to.equal(proof.firstCall.args[1]);
+			expect(context.notCalled).to.equal(true);
+			expect(plan.firstCall.args[0].fullReplicaCandidates).to.deep.equal(
+				new Set(candidates.firstCall.returnValue),
+			);
+			const row =
+				await log._coordinates.getAuthoritativeCoordinateEntryForReceipt(
+					entry.hash,
+				);
+			expect(row.coordinates).to.deep.equal(
+				backbone.getGidCoordinates(entry.meta.gid, 3),
+			);
+			expect(row.assignedToRangeBoundary).to.equal(true);
+
+			// A non-zero maturity policy or an incomplete proof must use
+			// normal discovery, even immediately after the successful proof.
+			log.timeUntilRoleMaturity = 5000;
+			await write();
+			expect(context.calledOnce).to.equal(true);
+			log.timeUntilRoleMaturity = 0;
+			log._logProperties.canGroupIndependentRoots = undefined;
+			await write();
+			expect(context.calledTwice).to.equal(true);
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			proof.restore();
+			sandbox.stub(backbone, "getRoutingFullReplicaLeaders").returns(undefined);
+			await write();
+			expect(context.calledThrice).to.equal(true);
+			expect(settle.callCount).to.equal(4);
+		});
+
 		it("declines incomplete, unknown or strict-only owners and invalidates on ownership changes", () => {
 			const controller = log.captureReplicationOwnershipLifecycle();
 			const lifecycle = log._instanceLifecycle;

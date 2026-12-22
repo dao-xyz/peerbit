@@ -32,8 +32,10 @@ import {
 	EXCHANGE_HEADS_REPAIR_HINT,
 	ExchangeHeadsMessage,
 	RawExchangeHeadsMessage,
+	SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
 	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
+	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM,
 	SyncCapabilitiesMessage,
@@ -44,6 +46,11 @@ import {
 	RequestReplicationInfoV2AppliedMessage,
 } from "../src/replication.js";
 import { PersistedReceiptBatcher } from "../src/sync/persisted-receipt-batcher.js";
+import {
+	GROUPED_ROOT_FRAME,
+	PersistedRootTransfers,
+	type RootTransferLane,
+} from "../src/sync/persisted-root-transfers.js";
 import {
 	PERSISTED_TRANSFER_FRAME,
 	PersistedTransferReceives,
@@ -5794,6 +5801,142 @@ describe("append delivery options — persisted receipts", function () {
 		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
 	});
 
+	const rootLane = (): RootTransferLane => ({
+		peer: "one",
+		peerSession: {} as RootTransferLane["peerSession"],
+		receiveEpoch: {},
+		capabilitySession: 1n,
+		ownershipRevision: 1,
+	});
+
+	it("groups live roots only within one peer, session, epoch, revision and priority", async () => {
+		const sent: string[][] = [];
+		const queue = new PersistedRootTransfers(async (_, hashes) => {
+			sent.push(hashes);
+			return true;
+		});
+		const lane = rootLane();
+		const push = (
+			hash: string,
+			change: Partial<RootTransferLane> = {},
+			signal = new AbortController().signal,
+			current = () => true,
+		) => queue.push({ ...lane, ...change }, hash, 10, signal, current);
+		let live = true;
+		const stop = new AbortController();
+		const pending = [
+			push("first"),
+			push("stale", {}, undefined, () => live),
+			push("cancelled", {}, stop.signal),
+			push("second"),
+		];
+		live = false;
+		stop.abort();
+		expect(await Promise.all(pending)).to.deep.equal([
+			true,
+			false,
+			false,
+			true,
+		]);
+		expect(sent).to.deep.equal([["first", "second"]]);
+		for (const change of [
+			{ peer: "two" },
+			{ peerSession: rootLane().peerSession },
+			{ receiveEpoch: {} },
+			{ capabilitySession: 2n },
+			{ ownershipRevision: 2 },
+			{ priority: 1 },
+		]) {
+			sent.length = 0;
+			await Promise.all([push("a"), push("b", change)]);
+			expect(sent).to.deep.equal([["a"], ["b"]]);
+		}
+	});
+
+	it("bounds root frames by count and signed bytes and splits duplicate hashes", async () => {
+		const sent: string[][] = [];
+		const queue = new PersistedRootTransfers(async (_, hashes) => {
+			sent.push(hashes);
+			return true;
+		});
+		const lane = rootLane();
+		const push = (hash: string, bytes = 100) =>
+			queue.push(lane, hash, bytes, new AbortController().signal, () => true);
+		const roots = Array.from({ length: 49 }, (_, i) => String(i));
+		await Promise.all(roots.map((hash) => push(hash)));
+		expect(sent).to.deep.equal([roots.slice(0, 48), ["48"]]);
+		sent.length = 0;
+		await Promise.all(roots.slice(0, 7).map((hash) => push(hash, 15 * 1024)));
+		expect(sent).to.deep.equal([roots.slice(0, 6), ["6"]]);
+		sent.length = 0;
+		await Promise.all([push("a"), push("b"), push("a")]);
+		expect(sent).to.deep.equal([["a", "b"], ["a"]]);
+	});
+
+	for (const cancelAll of [false, true]) {
+		it(`isolates in-flight root cancellation and holds the last slot (cancel all: ${cancelAll})`, async () => {
+			const started = pDefer<{
+				hashes: string[];
+				signal: AbortSignal;
+				current: () => boolean;
+			}>();
+			const hold = pDefer<boolean>();
+			const queue = new PersistedRootTransfers(
+				async (_, hashes, signal, current) => {
+					started.resolve({ hashes, signal, current });
+					return hold.promise;
+				},
+			);
+			const lane = rootLane();
+			const a = new AbortController();
+			const b = new AbortController();
+			const results: boolean[] = [];
+			const pending = Promise.all(
+				[a, b].map((controller, i) =>
+					queue
+						.push(lane, i ? "b" : "a", 100, controller.signal, () => true)
+						.then((sent) => results.push(sent)),
+				),
+			);
+			const { hashes, signal, current } = await started.promise;
+			try {
+				expect(hashes).to.deep.equal(["a", "b"]);
+				a.abort();
+				await Promise.resolve();
+				expect(results).to.deep.equal([false]);
+				expect(signal.aborted).to.equal(false);
+				expect(current()).to.equal(true);
+				if (cancelAll) {
+					b.abort();
+					await Promise.resolve();
+					expect(signal.aborted).to.equal(true);
+					expect(current()).to.equal(false);
+					expect(results).to.deep.equal([false]);
+				}
+			} finally {
+				hold.resolve(true);
+				await pending;
+			}
+			expect(results).to.deep.equal([false, !cancelAll]);
+		});
+	}
+
+	it("propagates a failed root publish to every member and releases the lane", async () => {
+		const failure = new Error("failed publish");
+		const send = sinon.stub().resolves(true);
+		send.onFirstCall().rejects(failure);
+		const queue = new PersistedRootTransfers(send);
+		const lane = rootLane();
+		const push = (hash: string) =>
+			queue.push(lane, hash, 10, new AbortController().signal, () => true);
+		expect(await Promise.allSettled([push("a"), push("b")])).to.deep.equal([
+			{ status: "rejected", reason: failure },
+			{ status: "rejected", reason: failure },
+		]);
+		expect(await push("a")).to.equal(true);
+		expect(send.callCount).to.equal(2);
+	});
+
 	const openPipelinedSender = async (capable = true) => {
 		const fixture = await openScriptedReceiptDelivery(true);
 		const { log, push } = fixture;
@@ -5892,6 +6035,95 @@ describe("append delivery options — persisted receipts", function () {
 			"admission",
 			"receipt",
 		]);
+	});
+
+	it("shares the initial raw root send but retries and repairs only the missing hash", async () => {
+		const { writer, log, entry, second, response, flags, transfers } =
+			await openPipelinedSender();
+		const { entry: root } = await writer.add("other-root", {
+			target: "none",
+			meta: { next: [] },
+		});
+		const { entry: large } = await writer.add("x".repeat(16 * 1024), {
+			target: "none",
+			meta: { next: [] },
+		});
+		const capabilities = log._peerSyncCapabilities.get("durable-peer");
+		const raw = capabilities | SYNC_CAPABILITY_RAW_EXCHANGE_HEADS;
+		const originalBackbone = log._nativeBackbone;
+		const originalSync = log._logProperties.sync;
+		const probes: string[][] = [];
+		sinon
+			.stub(log, "trySendFusedRawExchangeHeads")
+			.callsFake(async (...args: unknown[]) => {
+				transfers.push(args[0] as string[]);
+				flags.push((args[2] as { reserved?: Uint8Array }).reserved?.[0] ?? 0);
+				return 1;
+			});
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			probes.push([...hashes]);
+			return response(
+				probes.length <= 2
+					? hashes.filter((hash) => hash !== root.hash)
+					: hashes,
+			);
+		});
+		const deliver = (
+			value: typeof entry,
+			options?: { timeout?: number; signal?: AbortSignal },
+		) =>
+			writer.log.deliverPersistedEntries([value], {
+				target: "replicators",
+				delivery: { reliability: "persisted", minAcks: 1, ...options },
+			});
+		try {
+			log._nativeBackbone ??= {};
+			log._logProperties.sync = { ...originalSync, rawExchangeHeads: true };
+			log._peerSyncCapabilities.set(
+				"durable-peer",
+				raw | SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
+			);
+			const queued = sinon.spy(log.persistedRootTransfers, "push");
+			await Promise.all([deliver(entry), deliver(root)]);
+			expect(transfers[0]).to.have.members([entry.hash, root.hash]);
+			expect(transfers.slice(1)).to.deep.equal([[root.hash]]);
+			expect(flags).to.deep.equal([
+				PERSISTED_TRANSFER_FRAME | GROUPED_ROOT_FRAME,
+				EXCHANGE_HEADS_REPAIR_HINT,
+			]);
+			expect(probes[0]).to.have.members([entry.hash, root.hash]);
+			expect(probes.slice(1)).to.deep.equal([[root.hash], [root.hash]]);
+			expect(queued.callCount).to.equal(2);
+
+			// A linked append, oversized root, explicit deadline or caller
+			// cancellation must each bypass the shared data queue.
+			expect(second!.meta.next).not.to.be.empty;
+			await Promise.all([
+				deliver(second!),
+				deliver(large),
+				deliver(entry, { timeout: 5000 }),
+				deliver(root, { signal: new AbortController().signal }),
+			]);
+			// A pipelined raw peer may predate grouped root support.
+			log._peerSyncCapabilities.set("durable-peer", raw);
+			await Promise.all([deliver(entry), deliver(root)]);
+			expect(flags.slice(-2)).to.deep.equal([
+				PERSISTED_TRANSFER_FRAME,
+				PERSISTED_TRANSFER_FRAME,
+			]);
+			log._peerSyncCapabilities.set("durable-peer", capabilities);
+			await Promise.all([deliver(entry), deliver(root)]);
+			expect(queued.callCount).to.equal(2);
+			expect(transfers.slice(2)).to.have.length(8);
+			expect(
+				transfers.slice(2).every((hashes) => hashes.length === 1),
+			).to.equal(true);
+		} finally {
+			log._nativeBackbone = originalBackbone;
+			log._logProperties.sync = originalSync;
+			log._peerSyncCapabilities.set("durable-peer", capabilities);
+		}
 	});
 
 	const openConcurrentReceipts = async () => {

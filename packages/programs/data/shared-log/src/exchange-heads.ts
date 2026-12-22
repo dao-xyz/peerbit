@@ -398,6 +398,9 @@ export const SYNC_CAPABILITY_ENTRY_INVENTORY = 1 << 7;
 /** Can defer a V1 durability probe behind a matching in-flight transfer. */
 export const SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS = 1 << 8;
 
+/** Opt-in to checking independent roots on a grouped persisted data frame. */
+export const SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS = 1 << 9;
+
 /**
  * One-shot capability advertisement, sent to a peer when it (or we) subscribe
  * to the program topic. Peers that do not know this message drop it as an

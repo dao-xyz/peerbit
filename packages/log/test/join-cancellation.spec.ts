@@ -358,6 +358,24 @@ describe("join caller cancellation", () => {
 		expect(await target.has(root.hash)).to.equal(true);
 	});
 
+	it("snapshots raw backing bytes before consulting a root policy", async () => {
+		const entries = await prepareBatch();
+		const first = entries[0]!;
+		const block = first.getStorageBytes();
+		sinon.stub(first, "getStorageBytes").returns(block);
+		sinon.stub(target as any, "_canAppend").callsFake(async (entry) => {
+			if (entry === first) block[0] = block[0]! ^ 1;
+			return true;
+		});
+		const options = {
+			signal: new AbortController().signal,
+			__peerbitBatchIndependent: "roots" as const,
+		};
+		const { error } = await outcome(target.join(entries, options));
+		expect(String(error)).to.contain("changed during admission");
+		expect(target.length).equal(0);
+	});
+
 	for (const changed of [false, true]) {
 		it(`keeps decisions local to exact roots on late fallback (changed=${changed})`, async () => {
 			const entries = await prepareBatch();

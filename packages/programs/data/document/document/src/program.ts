@@ -1211,7 +1211,8 @@ export type SetupOptions<
 	canPerform?: CanPerform<T>;
 	/**
 	 * In auto mode with persistent native storage, opt into grouping plain
-	 * PUT roots by distinct id. Enable only if authorization and projection are
+	 * PUT roots and negotiated raw persisted sends by distinct id.
+	 * Enable only if authorization and projection are
 	 * independent of sibling writes: canPerform may run before earlier PUTs
 	 * are visible and one change event may contain the entire group. Use a
 	 * non-throwing transform: as with raw batches, a projection failure will
