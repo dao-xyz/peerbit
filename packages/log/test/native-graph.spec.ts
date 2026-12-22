@@ -455,6 +455,61 @@ describe("native graph", () => {
 		}
 	});
 
+	it("hasShallowRow checks only the indexed hash, not native graph membership", async () => {
+		const log = new Log<Uint8Array>();
+		await log.open(store, signKey, {
+			appendDurability: "strict",
+			indexer: new HashmapIndices(),
+			nativeGraph: true,
+		});
+		const { entry } = await log.append(new Uint8Array([1]));
+		const index = log.entryIndex;
+		await index.flushPendingWrites();
+		const rows = index.properties.index;
+		const get = sinon.spy(rows, "get");
+		try {
+			expect(await index.hasShallowRow(entry.hash)).to.equal(true);
+			expect(get.firstCall.args[1]).to.deep.equal({ shape: { hash: true } });
+			await rows.del({ query: { hash: entry.hash } });
+			expect(await index.has(entry.hash)).to.equal(true);
+			expect(await index.hasShallowRow(entry.hash)).to.equal(false);
+		} finally {
+			get.restore();
+			await log.close();
+		}
+	});
+
+	it("hasShallowRow sees lazy pending rows without materializing them", async () => {
+		const log = new Log<Uint8Array>();
+		await log.open(store, signKey, { nativeGraph: true });
+		const entry = await EntryV0.create({
+			store,
+			identity: signKey,
+			data: new Uint8Array([1]),
+			meta: { next: [] },
+		});
+		const index = log.entryIndex;
+		const getShallowEntry = sinon.spy(() => entry.toShallow(true));
+		const get = sinon.spy(index.properties.index, "get");
+		try {
+			await index.putNativeCommittedAppendFacts({
+				hash: entry.hash,
+				unique: true,
+				externalNextHashes: [],
+				getShallowEntry,
+			});
+			expect(index.hasShallowRow(entry.hash)).to.equal(true);
+			expect(getShallowEntry.notCalled).to.equal(true);
+			expect(get.notCalled).to.equal(true);
+			await index.flushPendingWrites();
+			expect(getShallowEntry.calledOnce).to.equal(true);
+			expect(await index.hasShallowRow(entry.hash)).to.equal(true);
+		} finally {
+			get.restore();
+			await log.close();
+		}
+	});
+
 	it("checks joined array membership in the native graph", async () => {
 		const source = new Log<Uint8Array>();
 		const target = new Log<Uint8Array>();
