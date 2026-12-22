@@ -488,6 +488,73 @@ describe("entry inventory correlated presence", function () {
 		expectNoStorage(spies);
 	});
 
+	it("answers a disjoint page during a join but never reads a page containing a locked parent", async () => {
+		const store = await openStore();
+		const log = store.log as any;
+		const hash = (await store.add("present")).entry.hash;
+		allowInventorySession(log);
+		const lower = log.log.entryIndex;
+		const entry = await newHash(1);
+		const parent = await newHash(2);
+		await waitForResolved(() =>
+			expect(lower.captureMutationGeneration()).to.not.equal(undefined),
+		);
+		const owner = await log.log.lockJoinBatch(
+			[{ hash: entry, meta: { next: [parent] } }],
+			new Set([entry]),
+			lower.captureMutationGeneration(),
+		);
+		try {
+			const read = (hashes: string[]) =>
+				log.handleRequestEntryInventoryV1(request(hashes), context, lane);
+			const spies = storageSpies(log);
+			for (const held of [parent, entry])
+				expect((await read([hash, held])).hashes).to.deep.equal([]);
+			expectNoStorage(spies);
+			expect((await read([hash])).hashes).to.deep.equal([hash]);
+			expect(spies[0]!.calledOnce).to.equal(true);
+			expect(lower.captureMutationGeneration()).to.equal(undefined);
+			expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+		} finally {
+			lower.releaseHashMutationLocks(owner);
+		}
+	});
+
+	it("invalidates a disjoint reply on a new admission even after both owners release", async () => {
+		const store = await openStore();
+		const log = store.log as any;
+		const hash = (await store.add("before-admission")).entry.hash;
+		allowInventorySession(log);
+		const lower = log.log.entryIndex;
+		await waitForResolved(() =>
+			expect(lower.captureMutationGeneration()).to.not.equal(undefined),
+		);
+		const owner = await lower.acquireHashMutationLocks([await newHash(1)]);
+		lower.allowDisjointInventory(owner);
+		const readGate = gate();
+		const blocks = sandbox
+			.stub(log.remoteBlocks.localStore, "hasMany")
+			.callsFake(async () => {
+				await readGate.promise;
+				return [true];
+			});
+		const response = track(
+			log.handleRequestEntryInventoryV1(request([hash]), context, lane),
+		);
+		try {
+			expect(blocks.calledOnce).to.equal(true);
+			const later = await lower.acquireHashMutationLocks([await newHash(2)]);
+			lower.releaseHashMutationLocks(later);
+		} finally {
+			lower.releaseHashMutationLocks(owner);
+			readGate.resolve();
+		}
+		expect(((await response) as ConfirmEntriesMessage).hashes).to.deep.equal(
+			[],
+		);
+		expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+	});
+
 	it("discards presence if a real lower mutation crosses the awaited block read", async () => {
 		const store = await openStore();
 		const log = store.log as any;
