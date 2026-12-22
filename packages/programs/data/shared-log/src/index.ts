@@ -2086,6 +2086,7 @@ const DEFAULT_PERSISTED_RECEIPT_TIMEOUT_MS = 10_000;
 const MAX_PERSISTED_DELIVERY_TIMEOUT_MS = 2_147_483_647;
 const PERSISTED_RECEIPT_RETRY_MS = 50;
 const MAX_PERSISTED_RECEIPT_ATTEMPT_MS = 2_000;
+const MAX_PERSISTED_RECEIPT_QUEUE_MS = MAX_PERSISTED_RECEIPT_ATTEMPT_MS;
 const MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL = 8;
 const MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER = 2;
 const RECEIPT_SLOT_WAIT_MS = 250;
@@ -6508,7 +6509,7 @@ export class SharedLog<
 			PERSISTED_RECEIPT_CHUNK_SIZE,
 			MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER,
 			PERSISTED_RECEIPT_RETRY_MS,
-			MAX_PERSISTED_RECEIPT_ATTEMPT_MS,
+			MAX_PERSISTED_RECEIPT_QUEUE_MS,
 			(probe, count, signal) =>
 				this.waitForPersistedReceiptEgressAdmission(
 					probe.peer,
@@ -7461,10 +7462,19 @@ export class SharedLog<
 									// One transfer chunk per candidate fits a single receipt
 									// probe. In a single wave all candidates together fit the
 									// operation limit. Keep larger sends on the paced queue.
+									// Explicit deadlines can share the initial probe if there
+									// is room for the queue, a retry delay and a full attempt.
+									// Keep short budgets and subsequent retries on their own
+									// schedule. Every waiter retains its original deadline.
 									if (
 										records.size <= PERSISTED_TRANSFER_CHUNK_SIZE &&
 										candidateWaves === 1 &&
-										delivery.timeout == null &&
+										(delivery.timeout == null ||
+											(transferAllOnRound &&
+												deadline.deadline - Date.now() >=
+													MAX_PERSISTED_RECEIPT_QUEUE_MS +
+														PERSISTED_RECEIPT_RETRY_MS +
+														maxReceiptResponseAttemptMs)) &&
 										requestedHashes.every((hash) =>
 											this.canSharePersistedReceipt(hash),
 										)
