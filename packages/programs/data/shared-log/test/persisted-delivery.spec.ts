@@ -4055,6 +4055,18 @@ describe("append delivery options — persisted receipts", function () {
 		).to.equal(undefined);
 		expect(reopenedLog._residentEntryCoordinatesByHash.get(entry.hash)).to
 			.exist;
+		// A restored hash alone is not enough. Receipt validation and leader
+		// planning need the retained coordinate's original shallow metadata.
+		const rows = await reopenedLog.readPersistedReceiptRows([entry.hash]);
+		expect(rows).to.have.length(1);
+		const { coordinate } = rows[0];
+		expect(coordinate.meta.gid).to.equal(entry.meta.gid);
+		expect(coordinate.meta.next).to.deep.equal(entry.meta.next);
+		expect(coordinate.meta.data).to.deep.equal(entry.meta.data);
+		expect(coordinate.wallTime).to.equal(entry.meta.clock.timestamp.wallTime);
+		expect(coordinate.getMetaBytes()).to.deep.equal(
+			authoritativeCoordinate.getMetaBytes(),
+		);
 	});
 
 	it("does not count a receipt signed by a peer other than the requested leader", async () => {

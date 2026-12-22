@@ -24,6 +24,7 @@ describe("native recovery before-image provenance", function () {
 	const prepare = async (
 		beforePendingOnly: true | undefined,
 		conflictingCurrent = false,
+		compactCoordinate = false,
 	) => {
 		directory = await fs.mkdtemp(
 			path.join(os.tmpdir(), "peerbit-native-recovery-provenance-"),
@@ -40,6 +41,11 @@ describe("native recovery before-image provenance", function () {
 		await entryIndex.flushPendingWrites();
 		const index = entryIndex.properties.index;
 		const original = (await index.get(toId(entry.hash)))!.value;
+		const coordinate = compactCoordinate
+			? await shared._coordinates.getAuthoritativeCoordinateEntryForReceipt(
+					entry.hash,
+				)
+			: undefined;
 		const before = deserialize(serialize(original), ShallowEntry);
 		before.head = true;
 		const after = deserialize(serialize(before), ShallowEntry);
@@ -73,7 +79,21 @@ describe("native recovery before-image provenance", function () {
 						after: [...serialize(after)],
 					},
 				],
-				coordinates: [],
+				coordinates: compactCoordinate
+					? [
+							{
+								hash: entry.hash,
+								value: {
+									hashNumber: String(coordinate.hashNumber),
+									gid: coordinate.gid,
+									coordinates: coordinate.coordinates.map(String),
+									wallTime: "0",
+									assignedToRangeBoundary: coordinate.assignedToRangeBoundary,
+									metaBytes: [],
+								},
+							},
+						]
+					: [],
 				documents: [],
 			});
 		});
@@ -111,6 +131,19 @@ describe("native recovery before-image provenance", function () {
 			"successful replay retires the durable intent",
 		).to.equal(undefined);
 	};
+
+	it("rehydrates a compact native before-image after restoring its lower marker", async () => {
+		const { shared, before } = await prepare(true, false, true);
+		await recover(shared);
+		const rows = await shared.readPersistedReceiptRows([before.hash]);
+		expect(rows).to.have.length(1);
+		expect(rows[0].coordinate.getMetaBytes()).to.deep.equal(
+			serialize(before.meta),
+		);
+		expect(rows[0].coordinate.wallTime).to.equal(
+			before.meta.clock.timestamp.wallTime,
+		);
+	});
 
 	it("restores an absent before-image only with captured pending-only provenance", async () => {
 		const { shared, entryIndex, before, read } = await prepare(true);

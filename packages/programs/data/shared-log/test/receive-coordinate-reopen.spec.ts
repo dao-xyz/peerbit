@@ -186,13 +186,14 @@ describe("receive admission coordinate recovery", function () {
 				expect(await restored.log.log.has(first.hash)).to.equal(true);
 				expect(await restored.log.log.blocks.has(first.hash)).to.equal(true);
 				const coordinates = (restored.log as any)._coordinates;
-				expect(
-					(
-						await coordinates.getAuthoritativeCoordinateEntryForReceipt(
-							first.hash,
-						)
-					)?.hash,
-				).to.equal(first.hash);
+				const retained =
+					await coordinates.getAuthoritativeCoordinateEntryForReceipt(
+						first.hash,
+					);
+				expect(retained?.hash).to.equal(first.hash);
+				expect(retained.meta.gid).to.equal(first.meta.gid);
+				expect(retained.meta.next).to.deep.equal(first.meta.next);
+				expect(retained.wallTime).to.equal(first.meta.clock.timestamp.wallTime);
 				expect(await restored.log.log.has(second.hash)).to.equal(false);
 				expect(await restored.log.log.blocks.has(second.hash)).to.equal(false);
 				expect(
