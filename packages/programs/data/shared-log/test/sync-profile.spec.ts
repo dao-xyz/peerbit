@@ -505,6 +505,7 @@ describe("advisory sync profiling", () => {
 				pushRepairEntries: methods.pushRepairEntries,
 				pushEntryHashes: methods.pushEntryHashes,
 				pushEntryHashChunk: methods.pushEntryHashChunk,
+				usesRawTransfer: methods.usesRawTransfer,
 				peerSupportsRawExchangeHeads: () => true,
 				trySendFusedRawExchangeHeads: sinon.stub().callsFake(async () => {
 					await Promise.resolve();

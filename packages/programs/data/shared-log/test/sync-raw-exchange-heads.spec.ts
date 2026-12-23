@@ -1315,12 +1315,13 @@ describe("raw exchange-head sync", () => {
 			};
 			const known = log.uniqueReplicators;
 			const controller = log.captureReplicationOwnershipLifecycle();
-			const attempt = () =>
+			const attempt = (allowPlain = true) =>
 				log.tryImmediateNativeLeaderOptions(
 					2,
 					log._instanceLifecycle._receiveOwnershipRevision,
 					controller,
 					true,
+					allowPlain,
 				);
 			try {
 				backbone.putRange(range);
@@ -1345,6 +1346,10 @@ describe("raw exchange-head sync", () => {
 					peer,
 					prior | SYNC_CAPABILITY_PLAIN_SINGLETONS,
 				);
+				expect(attempt()).to.exist;
+				// Raw writers still need a small signed block for a plain-only owner.
+				log._logProperties.sync = { rawExchangeHeads: true };
+				expect(attempt(false)).to.equal(undefined);
 				expect(attempt()).to.exist;
 				log._peerSyncCapabilityTimestamps.delete(peer);
 				expect(attempt()).to.equal(undefined);
