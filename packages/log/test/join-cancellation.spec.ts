@@ -376,6 +376,41 @@ describe("join caller cancellation", () => {
 		expect(target.length).equal(0);
 	});
 
+	for (const change of ["outside", "middle", "last", "shorter"]) {
+		it(`rechecks the exact root storage view after policy calls (${change})`, async () => {
+			const entries = await prepareBatch();
+			const first = entries[0]!;
+			const original = first.getStorageBytes();
+			const backing = new Uint8Array(original.length + 8);
+			let view = backing.subarray(3, 3 + original.length);
+			view.set(original);
+			sinon.stub(first, "getStorageBytes").callsFake(() => view);
+			sinon.stub(target as any, "_canAppend").callsFake(async (entry) => {
+				if (entry === entries[1]) {
+					if (change === "outside") backing[0] = 1;
+					if (change === "shorter") view = view.subarray(0, -1);
+					if (change === "middle" || change === "last") {
+						const i = change === "middle" ? view.length >> 1 : view.length - 1;
+						view[i] = view[i]! ^ 1;
+					}
+				}
+				return true;
+			});
+			const options = {
+				signal: new AbortController().signal,
+				__peerbitBatchIndependent: "roots" as const,
+			};
+			const { error } = await outcome(target.join(entries, options));
+			if (change === "outside") {
+				expect(error).to.equal(undefined);
+				expect(target.length).to.equal(2);
+			} else {
+				expect(String(error)).to.contain("changed during admission");
+				expect(target.length).to.equal(0);
+			}
+		});
+	}
+
 	for (const changed of [false, true]) {
 		it(`keeps decisions local to exact roots on late fallback (changed=${changed})`, async () => {
 			const entries = await prepareBatch();
