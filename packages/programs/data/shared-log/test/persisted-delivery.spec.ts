@@ -6181,7 +6181,7 @@ describe("append delivery options — persisted receipts", function () {
 		}
 	});
 
-	it("groups negotiated plain singletons separately from pairs and repairs only the missing root", async () => {
+	const exercisePlainSingletons = async (rawExchangeHeads: boolean) => {
 		const { writer, log, entry, second, response, flags, transfers } =
 			await openPipelinedSender();
 		const roots = [entry];
@@ -6236,7 +6236,7 @@ describe("append delivery options — persisted receipts", function () {
 			log._nativeBackbone ??= {};
 			log._logProperties = {
 				...originalProperties,
-				sync: { rawExchangeHeads: false },
+				sync: { rawExchangeHeads },
 				canGroupIndependentRoots: async () => true,
 			};
 			// Exercise the real capability mask and signed session gate.
@@ -6312,6 +6312,34 @@ describe("append delivery options — persisted receipts", function () {
 			expect(flags.every((flag) => !(flag & PLAIN_SINGLETON_FRAME))).to.equal(
 				true,
 			);
+
+			if (rawExchangeHeads) {
+				// Capability bits can grow within a live session. Discard an
+				// in-progress plain frame if its lane switches to grouped raw.
+				log._peerSyncCapabilities.set(peer, capable);
+				const lane = queued.firstCall.args[0];
+				expect(lane.plainSingletons).to.equal(true);
+				const index = log.log.entryIndex;
+				const get = index.getMany.bind(index);
+				const upgrade = sinon.stub(index, "getMany").callsFake(async (...args) => {
+					const rows = await get(...args);
+					log._peerSyncCapabilities.set(
+						peer,
+						capable |
+							SYNC_CAPABILITY_RAW_EXCHANGE_HEADS |
+							SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
+					);
+					return rows;
+				});
+				const signal = new AbortController().signal;
+				const before = transfers.length;
+				const sent = await Promise.all(
+					roots.map((root) => push(lane, root.hash, root.size, signal, () => true)),
+				);
+				expect(upgrade.calledOnce).to.equal(true);
+				expect(sent).to.deep.equal([false, false, false, false]);
+				expect(transfers).to.have.length(before);
+			}
 		} finally {
 			log._nativeBackbone = originalBackbone;
 			log._logProperties = originalProperties;
@@ -6320,7 +6348,12 @@ describe("append delivery options — persisted receipts", function () {
 			log._peerSyncCapabilityTimestamps.delete(peer);
 			log._peerSyncCapabilities.delete(peer);
 		}
-	});
+	};
+
+	it("groups negotiated plain singletons separately from pairs and repairs only the missing root", () =>
+		exercisePlainSingletons(false));
+	it("groups negotiated plain singletons on raw fallback and drops stale frames on upgrade", () =>
+		exercisePlainSingletons(true));
 
 	it("shares the initial raw root send but retries and repairs only the missing hash", async () => {
 		const { writer, log, entry, second, response, flags, transfers } =

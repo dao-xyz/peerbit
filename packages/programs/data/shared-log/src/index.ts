@@ -5563,9 +5563,23 @@ export class SharedLog<
 		);
 	}
 
-	private canSendPlainSingletons(peer: string) {
+	private usesRawTransfer(peer: string) {
+		return (
+			this._logProperties?.sync?.rawExchangeHeads === true &&
+			this.peerSupportsRawExchangeHeads(peer)
+		);
+	}
+
+	private canSendGroupedRoots(peer: string, allowPlain = true) {
+		// Select the grouping protocol for the actual destination. A
+		// raw-enabled writer still sends plain data to a plain-only owner.
+		if (this.usesRawTransfer(peer))
+			return !!(
+				(this._peerSyncCapabilities.get(peer) ?? 0) &
+				SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS
+			);
 		return !!(
-			!this._logProperties?.sync?.rawExchangeHeads &&
+			allowPlain &&
 			this._logProperties?.canGroupIndependentRoots &&
 			!this._logProperties.trim &&
 			this._nativeBackbone &&
@@ -5574,19 +5588,6 @@ export class SharedLog<
 				SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
 					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS |
 					SYNC_CAPABILITY_PLAIN_SINGLETONS,
-			)
-		);
-	}
-
-	private canSendGroupedRoots(peer: string) {
-		if (!this._logProperties?.sync?.rawExchangeHeads)
-			return this.canSendPlainSingletons(peer);
-		return (
-			this._logProperties?.sync?.rawExchangeHeads === true &&
-			this.peerSupportsRawExchangeHeads(peer) &&
-			!!(
-				(this._peerSyncCapabilities.get(peer) ?? 0) &
-				SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS
 			)
 		);
 	}
@@ -6794,6 +6795,7 @@ export class SharedLog<
 		revision: number,
 		controller: AbortController,
 		groupedSend = false,
+		allowPlain = false,
 	) {
 		this.throwIfReplicationOwnershipLifecycleInactive(controller);
 		if (
@@ -6814,7 +6816,10 @@ export class SharedLog<
 			// Don't accelerate a burst into scalar receivers: this increases
 			// incomplete probes even if local planning finishes earlier.
 			for (const peer of proof.leaders.keys()) {
-				if (peer !== proof.options.selfHash && !this.canSendGroupedRoots(peer))
+				if (
+					peer !== proof.options.selfHash &&
+					!this.canSendGroupedRoots(peer, allowPlain)
+				)
 					return;
 			}
 		}
@@ -7394,7 +7399,7 @@ export class SharedLog<
 													lane: {
 														...captured,
 														plainSingletons:
-															!this._logProperties?.sync?.rawExchangeHeads,
+															!this.usesRawTransfer(peer),
 														peer,
 														ownershipRevision,
 														priority: delivery.priority,
@@ -12154,9 +12159,7 @@ export class SharedLog<
 				);
 			}
 		}
-		const useRaw =
-			this._logProperties?.sync?.rawExchangeHeads === true &&
-			this.peerSupportsRawExchangeHeads(target);
+		const useRaw = this.usesRawTransfer(target);
 		const flags =
 			(options.groupedRoots ? GROUPED_ROOT_FRAME : 0) |
 			(options.plainSingletons ? PLAIN_SINGLETON_FRAME : 0) |
@@ -12284,8 +12287,7 @@ export class SharedLog<
 					},
 					() =>
 						current() &&
-						!!lane.plainSingletons ===
-							!this._logProperties?.sync?.rawExchangeHeads &&
+						!!lane.plainSingletons === !this.usesRawTransfer(lane.peer) &&
 						this.canSendGroupedRoots(lane.peer),
 				),
 		));
@@ -18669,6 +18671,9 @@ export class SharedLog<
 		// local append planning. Consume it synchronously, including the
 		// separate delivery candidate lookup. Settlement still replans.
 		const source = nativePlanner as NativeFullReplicaCandidateSource;
+		const allowPlain =
+			!!appendFacts.storageBytes?.length &&
+			appendFacts.storageBytes.length <= MAX_ROOT_BYTES;
 		const immediate =
 			typeof deliveryArg === "object" &&
 			deliveryArg?.reliability === "persisted" &&
@@ -18677,9 +18682,7 @@ export class SharedLog<
 			!appendFacts.next.length &&
 			appendFacts.type === EntryType.APPEND &&
 			appendFacts.payloadSize <= MAX_ROOT_BYTES &&
-			(this._logProperties?.sync?.rawExchangeHeads === true ||
-				(!!appendFacts.storageBytes?.length &&
-					appendFacts.storageBytes.length <= MAX_ROOT_BYTES)) &&
+			(this._logProperties?.sync?.rawExchangeHeads === true || allowPlain) &&
 			this._logProperties?.canGroupIndependentRoots &&
 			nativePlanner === this._nativeBackbone &&
 			typeof source.fullReplicaCandidatesFor === "function" &&
@@ -18691,6 +18694,7 @@ export class SharedLog<
 						this._instanceLifecycle?._receiveOwnershipRevision ?? 0,
 						ownershipLifecycleController,
 						true,
+						allowPlain,
 					)
 				: undefined;
 		let leaderOptions;
