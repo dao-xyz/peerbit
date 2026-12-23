@@ -104,13 +104,20 @@ const batchProfileEvents = (fixture: Fixture) =>
 describe("receive admission batch signatures with canAppend", function () {
 	this.timeout(120_000);
 
+	// Use aliased Buffer views on Node and ordinary views in the browser.
+	const offsetView = (...bytes: number[]) =>
+		(typeof Buffer === "undefined"
+			? Uint8Array.of(0, ...bytes, 0)
+			: Buffer.from([0, ...bytes, 0])
+		).subarray(1, -1);
+
 	it("copies every native verifier input before the receive await", async () => {
 		const fixture = await createFixture(1, () => true);
 		const sharedLog = fixture.target.log as any;
 		const aliases = {
-			signature: new Uint8Array([1, 2, 3]),
-			publicKey: new Uint8Array([4, 5, 6]),
-			message: new Uint8Array([7, 8, 9]),
+			signature: offsetView(1, 2, 3),
+			publicKey: offsetView(4, 5, 6),
+			message: offsetView(7, 8, 9),
 		};
 		const prepare = sinon
 			.stub(sharedLog, "prepareNativeEd25519VerificationBatch")
@@ -120,13 +127,34 @@ describe("receive admission batch signatures with canAppend", function () {
 				fixture.entries,
 			);
 			for (const field of ["signature", "publicKey", "message"] as const) {
-				expect(input[field]).to.deep.equal(aliases[field]);
+				expect([...input[field]]).to.deep.equal([...aliases[field]]);
 				expect(input[field]).to.not.equal(aliases[field]);
 				aliases[field][0]! ^= 0xff;
 				expect(input[field][0]).to.not.equal(aliases[field][0]);
 			}
 		} finally {
 			prepare.restore();
+			await fixture.session.stop();
+		}
+	});
+
+	it("snapshots a nonzero-offset storage view before verifying a receive", async () => {
+		const fixture = await createFixture(1, () => true);
+		const sharedLog = fixture.target.log as any;
+		const entry = fixture.entries[0]!;
+		const bytes = offsetView(1, 2, 3);
+		const getter = sinon.stub(entry, "getStorageBytes").returns(bytes);
+		try {
+			const pending = sharedLog.preverifyReceiveSignaturesBatch(
+				[entry],
+				undefined,
+				1,
+			);
+			bytes[1] = 4;
+			const [fact] = await pending;
+			expect([...fact.storageBytes]).to.deep.equal([1, 2, 3]);
+		} finally {
+			getter.restore();
 			await fixture.session.stop();
 		}
 	});
