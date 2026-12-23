@@ -2759,6 +2759,10 @@ export class SharedLog<
 
 	private _logProperties?: Args<T, D, R>;
 	private _appendProfiles?: WeakMap<object, SyncProfileFn>;
+	// A batched join passes the same Change to its per-call callback and
+	// then the log observer. Scope the pair boundary to that exact change,
+	// never a hash or entry that a concurrent join might also use.
+	private _plainRootPairs?: WeakMap<Change<T>, ReadonlySet<string>>;
 	// A successful native signature batch is only an authorization input for the
 	// receive operation that requested it. Facts retain the exact verified bytes
 	// and are leased around the lower-log join; byte comparison prevents an
@@ -25644,6 +25648,22 @@ export class SharedLog<
 												));
 									const joinOptions: TrustedLowerLogJoinOptions<T> = {
 										signal: releasePeerReceiveLease.signal,
+										onChange:
+											independentRootAdmission &&
+											plainRootPairs &&
+											programOnChange
+												? (change) => {
+														if (
+															change.added.length > 1 &&
+															!change.removed.length
+														) {
+															(this._plainRootPairs ??= new WeakMap()).set(
+																change,
+																new Set(headHashes.slice(0, 2)),
+															);
+														}
+													}
+												: undefined,
 										__peerbitParentSource:
 											heads.length === 1 &&
 											receiveGroups.length === 1 &&
@@ -30553,10 +30573,43 @@ export class SharedLog<
 		}
 	}
 
+	private async projectPlainRootPairs(
+		change: Change<T>,
+		firstPair: ReadonlySet<string>,
+		onChange: NonNullable<Args<T, D, R>["onChange"]>,
+	) {
+		// Storage and SharedLog already processed the whole change. A thrown
+		// projection cannot be replayed by sending already-present hashes.
+		// Preserve both original callbacks, even after filtering known roots.
+		const left: Change<T>["added"] = [];
+		const right: Change<T>["added"] = [];
+		for (const item of change.added) {
+			(firstPair.has(item.entry.hash) ? left : right).push(item);
+		}
+		const errors: unknown[] = [];
+		for (const added of [left, right]) {
+			if (!added.length) continue;
+			try {
+				await onChange({ added, removed: [] });
+			} catch (error) {
+				if (error instanceof NativeDurableCommitError) throw error;
+				errors.push(error);
+			}
+		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length)
+			throw new AggregateError(errors, "Both plain root pair callbacks failed");
+	}
+
 	private invokeProgramOnChange(change: Change<T>) {
 		const onChange = this._logProperties?.onChange;
 		if (!onChange) {
 			return;
+		}
+		const firstPair = this._plainRootPairs?.get(change);
+		if (firstPair) {
+			this._plainRootPairs!.delete(change);
+			return this.projectPlainRootPairs(change, firstPair, onChange);
 		}
 		if (
 			change.removed.length === 0 ||

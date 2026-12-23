@@ -49,6 +49,7 @@ describe("batched exchange of repeated file writes", () => {
 		raw: boolean,
 		retry = false,
 		groupedRoots = false,
+		pipelineReceipt = groupedRoots,
 	) => {
 		const sender = source.docs.log;
 		const from = source.node.identity.publicKey;
@@ -74,7 +75,7 @@ describe("batched exchange of repeated file writes", () => {
 			await sender["pushEntryHashChunk"](
 				target.node.identity.publicKey.hashcode(),
 				hashes,
-				{ groupedRoots, pipelineReceipt: groupedRoots },
+				{ groupedRoots, pipelineReceipt },
 				() => true,
 			);
 			expect(frames).deep.equal([hashes]);
@@ -186,6 +187,62 @@ describe("batched exchange of repeated file writes", () => {
 				);
 			});
 		}
+	}
+
+	for (const firstStored of [false, true]) {
+		it(`isolates a throwing projection across plain pairs (first stored: ${firstStored})`, async () => {
+			const projected: string[] = [];
+			await withPair(
+				"persisted",
+				false,
+				{
+					batchIndependentPuts: true,
+					appendDurability: "strict",
+					index: {
+						type: FsProjection,
+						transform: async (doc) => {
+							projected.push(doc.id);
+							if (doc.bytes[0] === 2)
+								throw new Error("second projection failed");
+							return projectFsDocument(doc);
+						},
+					},
+				},
+				async (source, target, reopen) => {
+					const docs = [1, 2, 3, 4].map(
+						(n) =>
+							new FsDocument({
+								id: "chunk:" + n,
+								kind: "chunk",
+								bytes: new Uint8Array(64 * 1024).fill(n),
+							}),
+					);
+					const { entries } = await source.docs.putMany(docs, {
+						meta: { next: [] },
+						target: "none",
+						replicate: false,
+					});
+					const hashes = entries.map(({ hash }) => hash);
+					const sender = source.docs.log;
+					sender["_peerSyncCapabilities"].set(
+						target.node.identity.publicKey.hashcode(),
+						target.docs.log["replicationInfoV2ReceiveCapabilities"](),
+					);
+					if (firstStored)
+						await transfer(source, target, hashes.slice(0, 1), false);
+					await transfer(source, target, hashes, false, true, false, true);
+					expect(projected).deep.equal(docs.map((doc) => doc.id));
+					const offline = await reopen();
+					expect(offline.docs.log.log.length).to.equal(4);
+					for (const i of [0, 2, 3]) {
+						expect(
+							(await offline.docs.get(docs[i]!.id, local))?.bytes,
+						).to.deep.equal(docs[i]!.bytes);
+					}
+					expect(await offline.docs.get(docs[1]!.id, local)).to.be.undefined;
+				},
+			);
+		});
 	}
 
 	it("keeps the second plain pair reachable after a throwing root policy", async () => {
