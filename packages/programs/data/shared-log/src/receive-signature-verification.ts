@@ -1,5 +1,5 @@
 import type { Entry } from "@peerbit/log";
-import { equals as bytesEqual } from "uint8arrays";
+import { compare } from "uint8arrays";
 
 export type ReceiveSignatureVerificationFact<T> = {
 	entry: Entry<T>;
@@ -23,7 +23,10 @@ export const receiveSignatureVerificationResult = <T>(
 	}
 	for (let i = facts.length - 1; i >= 0; i--) {
 		const fact = facts[i]!;
-		if (bytesEqual(storageBytes, fact.storageBytes)) {
+		if (
+			storageBytes.byteLength === fact.storageBytes.byteLength &&
+			compare(storageBytes, fact.storageBytes) === 0
+		) {
 			return fact.verified;
 		}
 	}

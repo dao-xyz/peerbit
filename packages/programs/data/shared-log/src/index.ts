@@ -22463,7 +22463,10 @@ export class SharedLog<
 		try {
 			// Capture the callback-visible storage state and native signable inputs
 			// before the first await so the result is bound to one entry state.
-			storageBytes = candidates.map((entry) => entry.getStorageBytes().slice());
+			// A Node Buffer's slice aliases the entry across the verification await.
+			storageBytes = candidates.map((entry) =>
+				Uint8Array.from(entry.getStorageBytes()),
+			);
 			signableInputs =
 				this.prepareReceiveNativeEd25519VerificationBatch(candidates);
 		} catch {
@@ -22508,9 +22511,9 @@ export class SharedLog<
 	): Ed25519VerifyBatchInput[] | undefined {
 		const inputs = this.prepareNativeEd25519VerificationBatch(entries);
 		return inputs?.map((input) => ({
-			signature: input.signature.slice(),
-			publicKey: input.publicKey.slice(),
-			message: input.message.slice(),
+			signature: Uint8Array.from(input.signature),
+			publicKey: Uint8Array.from(input.publicKey),
+			message: Uint8Array.from(input.message),
 		}));
 	}
 

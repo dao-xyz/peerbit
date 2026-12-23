@@ -1,6 +1,6 @@
 import { AnyBlockStore } from "@peerbit/blocks";
 import { Ed25519Keypair } from "@peerbit/crypto";
-import { Log } from "@peerbit/log";
+import { Entry, Log } from "@peerbit/log";
 import { expect } from "chai";
 import type { PeerSession } from "../src/peer-session.js";
 import {
@@ -184,6 +184,26 @@ describe("append predecessor bounds", function () {
 		expect(credit.takeSuccessor(next, 7, [target])).to.equal(settled);
 		expect(credit.takeSuccessor(next, 7, [target])).to.be.undefined;
 		credit.cancel();
+	});
+
+	it("keeps prepared history bytes private after a grouping hook retains its input", async () => {
+		const chain = captureAppendChain(await append());
+		const blocks = await store.getMany([...chain.hashes]);
+		const { message } = (await prepareAppendPredecessors(
+			chain,
+			blocks,
+			current,
+		))!;
+		let retained!: Uint8Array;
+		const prepared = await preparePlainHistory(message.heads, async (input) => {
+			retained = input[0]!;
+			return true;
+		});
+		expect(prepared).to.be.true;
+		const expected = Uint8Array.from(retained);
+		retained[0] ^= 1;
+		const stored = Entry.getPreparedStorageBytes(message.heads[0]!.entry)!;
+		expect(Uint8Array.from(stored)).to.deep.equal(expected);
 	});
 
 	it("waits only for matching in-flight parents and releases waiters on abort or completion", async () => {

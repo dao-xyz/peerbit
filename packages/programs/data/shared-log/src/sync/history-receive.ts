@@ -1,5 +1,5 @@
 import { Entry, calculateRawCidV1Batch } from "@peerbit/log";
-import { equals as bytesEqual } from "uint8arrays";
+import { compare } from "uint8arrays";
 import {
 	ExchangeHeadsMessage,
 	RawExchangeHeadsMessage,
@@ -51,14 +51,20 @@ export async function preparePlainHistory<T>(
 	// Eligibility is not admission. Leave scalar candidates completely
 	// unprepared, and never expose the actual commit buffers to a hook.
 	if (canGroup) {
-		if (!(await canGroup(blocks.map((block) => block.slice())))) return;
+		// Buffer.slice() is a view, so copy explicitly even on Node.
+		if (!(await canGroup(blocks.map((block) => Uint8Array.from(block)))))
+			return;
 		for (const [i, { entry }] of heads.entries()) {
 			const hash = entry.hash;
 			try {
 				entry.hash = undefined!;
+				const current =
+					hash === hashes[i] ? entry.getStorageBytes() : undefined;
+				const expected = blocks[i]!;
 				if (
-					hash !== hashes[i] ||
-					!bytesEqual(entry.getStorageBytes(), blocks[i]!)
+					!current ||
+					current.byteLength !== expected.byteLength ||
+					compare(current, expected) !== 0
 				)
 					throw new Error("Independent root changed during preparation");
 			} finally {

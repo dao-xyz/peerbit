@@ -15,6 +15,24 @@ const deferred = () => {
 };
 
 describe("receive admission signature verification leases", () => {
+	it("matches only the exact byte range of a signature snapshot", () => {
+		const snapshot = Uint8Array.of(9, 1, 2, 3, 9).subarray(1, 4);
+		const backing = Uint8Array.of(0, 0, 1, 2, 3, 0);
+		let view = backing.subarray(2, 5);
+		const entry = { getStorageBytes: () => view } as Entry<unknown>;
+		const facts = new WeakMap([
+			[entry, [{ entry, storageBytes: snapshot, verified: true }]],
+		]);
+		const result = () => receiveSignatureVerificationResult(facts, entry);
+		expect(result()).to.be.true;
+		backing[1] = 4;
+		expect(result()).to.be.true;
+		backing[4] = 5;
+		expect(result()).to.be.undefined;
+		view = backing.subarray(2, 4);
+		expect(result()).to.be.undefined;
+	});
+
 	it("binds exact bytes and retains an overlapping same-entry lease", async () => {
 		const factsByEntry = new WeakMap<
 			Entry<unknown>,
