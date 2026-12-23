@@ -401,6 +401,9 @@ export const SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS = 1 << 8;
 /** Opt-in to checking independent roots on a grouped persisted data frame. */
 export const SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS = 1 << 9;
 
+/** Can prepare two pairs of independent plain roots as one persisted frame. */
+export const SYNC_CAPABILITY_PLAIN_ROOT_PAIRS = 1 << 10;
+
 /**
  * One-shot capability advertisement, sent to a peer when it (or we) subscribe
  * to the program topic. Peers that do not know this message drop it as an
@@ -1355,6 +1358,37 @@ export const createExchangeHeadsMessages = async function* (
 ): AsyncGenerator<ExchangeHeadsMessage<any>, void, void> {
 	yield* createExchangeHeadsMessagesWithVisited(log, heads, new Set<string>());
 };
+
+// Four 64 KiB documents plus signed entry and document metadata. This is
+// a storage-block budget, not an increase to the predecessor history limit.
+export const MAX_PLAIN_ROOT_PAIR_BYTES = 272 * 1024;
+
+export function combinePlainRootPairs<T>(
+	first: ExchangeHeadsMessage<T>,
+	second: ExchangeHeadsMessage<T>,
+) {
+	if (first.heads.length !== 2 || second.heads.length !== 2) return;
+	const heads = [...first.heads, ...second.heads];
+	let bytes = 0;
+	for (const { entry, gidRefrences } of heads) {
+		try {
+			const size = entry.size;
+			if (
+				gidRefrences.length ||
+				!Number.isSafeInteger(size) ||
+				size <= 0 ||
+				(bytes += size) > MAX_PLAIN_ROOT_PAIR_BYTES ||
+				entry.meta.type !== EntryType.APPEND ||
+				entry.meta.next.length
+			)
+				return;
+		} catch {
+			// Metadata may be encrypted. Preserve the ordinary split.
+			return;
+		}
+	}
+	return new ExchangeHeadsMessage({ heads });
+}
 
 /** Targeted inventory repair already planned the exact recipient as a leader.
  * Omit optional cross-GID routing hints: deriving them traverses the whole

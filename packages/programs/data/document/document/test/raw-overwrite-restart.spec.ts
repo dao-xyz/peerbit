@@ -84,7 +84,7 @@ describe("batched exchange of repeated file writes", () => {
 	};
 
 	const withPair = async (
-		receiver: "JS" | "native",
+		receiver: "JS" | "native" | "persisted",
 		raw: boolean,
 		options: NonNullable<Parameters<FsStore["open"]>[0]>,
 		run: (
@@ -99,7 +99,7 @@ describe("batched exchange of repeated file writes", () => {
 				...args,
 				sync,
 				nativeBackbone:
-					receiver === "native" ? { optional: false } : (false as const),
+					receiver !== "JS" ? { optional: false } : (false as const),
 				...options,
 			},
 		};
@@ -115,10 +115,10 @@ describe("batched exchange of repeated file writes", () => {
 			writer = await Peerbit.create();
 			reader = await createReader();
 			const source = await writer.open(new FsStore(), {
-				args: { ...args, sync },
+				args: { ...args, sync, batchIndependentPuts: receiver === "persisted" },
 			});
 			const target = await reader.open(source.clone(), replica);
-			expect(!!target.docs.log["_nativeBackbone"]).equal(receiver === "native");
+			expect(!!target.docs.log["_nativeBackbone"]).equal(receiver !== "JS");
 			const clone = source.clone();
 			await run(source, target, async () => {
 				await writer!.stop();
@@ -187,6 +187,104 @@ describe("batched exchange of repeated file writes", () => {
 			});
 		}
 	}
+
+	it("keeps the second plain pair reachable after a throwing root policy", async () => {
+		await withPair(
+			"persisted",
+			false,
+			{
+				batchIndependentPuts: true,
+				appendDurability: "strict",
+				canPerform: async ({ type, value }) => {
+					if (type !== "put") return false;
+					if (value.bytes[0] === 2) throw new Error("second PUT failed");
+					return true;
+				},
+			},
+			async (source, target, reopen) => {
+				const docs = [1, 2, 3, 4].map(
+					(n) =>
+						new FsDocument({
+							id: "chunk:" + n,
+							kind: "chunk",
+							bytes: new Uint8Array(64 * 1024).fill(n),
+						}),
+				);
+				const { entries } = await source.docs.putMany(docs, {
+					meta: { next: [] },
+					target: "none",
+					replicate: false,
+				});
+				const hashes = entries.map(({ hash }) => hash);
+				const sender = source.docs.log;
+				const peer = target.node.identity.publicKey.hashcode();
+				const capabilities =
+					target.docs.log["replicationInfoV2ReceiveCapabilities"]();
+				expect(
+					!!sender["_logProperties"]?.canGroupIndependentRoots,
+					"sender grouping",
+				).to.equal(true);
+				expect(
+					!!target.docs.log["_persistedReceiptStorage"],
+					"receipt storage",
+				).to.equal(true);
+				expect(
+					!!target.docs.log["_logProperties"]?.canGroupIndependentRoots,
+					"receiver grouping",
+				).to.equal(true);
+				expect(
+					target.docs.log[
+						"_coordinates"
+					].canUseBackboneOnlyCoordinatePersistence(),
+					"coordinates",
+				).to.equal(true);
+				sender["_peerSyncCapabilities"].set(peer, capabilities);
+				const sent: string[][] = [];
+				const stub = sinon
+					.stub(sender.rpc, "send")
+					.callsFake(async (message) => {
+						const decoded = deserialize(
+							serialize(message),
+							ExchangeHeadsMessage,
+						);
+						sent.push(decoded.heads.map(({ entry }) => entry.hash));
+						await target.docs.log.onMessage(decoded, {
+							from: source.node.identity.publicKey,
+						} as any);
+					});
+				try {
+					await sender["pushEntryHashChunk"](
+						peer,
+						hashes,
+						{ pipelineReceipt: true },
+						() => true,
+					);
+					expect(sent).to.deep.equal([hashes]);
+					expect(target.docs.log.log.length).to.equal(1);
+					await sender["pushEntryHashChunk"](
+						peer,
+						hashes.slice(1),
+						{
+							repairHint: true,
+							repairFirstPair: new Set(hashes.slice(0, 2)),
+						},
+						() => true,
+					);
+					expect(sent).to.deep.equal([hashes, [hashes[1]], hashes.slice(2)]);
+				} finally {
+					stub.restore();
+				}
+				const offline = await reopen();
+				expect(offline.docs.log.log.length).to.equal(3);
+				for (const i of [0, 2, 3]) {
+					expect(
+						(await offline.docs.get(docs[i]!.id, local))?.bytes,
+					).to.deep.equal(docs[i]!.bytes);
+				}
+				expect(await offline.docs.get(docs[1]!.id, local)).to.be.undefined;
+			},
+		);
+	});
 
 	const checkIndependent = (scenario: string, raw: boolean) => {
 		const wire = raw ? "grouped raw" : "plain";

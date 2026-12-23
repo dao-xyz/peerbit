@@ -2,6 +2,7 @@ import { Entry, calculateRawCidV1Batch } from "@peerbit/log";
 import { compare } from "uint8arrays";
 import {
 	ExchangeHeadsMessage,
+	MAX_PLAIN_ROOT_PAIR_BYTES,
 	RawExchangeHeadsMessage,
 	getExchangeHeadHash,
 } from "../exchange-heads.js";
@@ -25,8 +26,13 @@ const WAIT_MS = 850;
 export async function preparePlainHistory<T>(
 	heads: ExchangeHeadsMessage<T>["heads"],
 	canGroup?: (blocks: readonly Uint8Array[]) => Promise<boolean>,
+	plainRootPairs = false,
 ) {
 	if (heads.length < 2 || heads.length > MAX_APPEND_PREDECESSORS) return;
+	const maxBytes =
+		plainRootPairs && canGroup && heads.length === 4
+			? MAX_PLAIN_ROOT_PAIR_BYTES
+			: MAX_APPEND_PREDECESSOR_BYTES;
 	const blocks: Uint8Array[] = [];
 	const hashes: string[] = [];
 	let size = 0;
@@ -37,7 +43,7 @@ export async function preparePlainHistory<T>(
 		try {
 			entry.hash = undefined!;
 			const block = entry.getStorageBytes();
-			if ((size += block.length) > MAX_APPEND_PREDECESSOR_BYTES) return;
+			if ((size += block.length) > maxBytes) return;
 			blocks.push(block);
 		} finally {
 			entry.hash = hash;
