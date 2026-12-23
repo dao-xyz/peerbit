@@ -3,8 +3,10 @@ import type { PeerSession } from "../peer-session.js";
 
 // Advisory: never substitutes for the receiver's own independence proof.
 export const GROUPED_ROOT_FRAME = 8;
-const MAX_ROOTS = 48;
-const MAX_BYTES = 96 * 1024;
+// Four separate sends are not a pair of pairs. Never reuse GROUPED_ROOT_FRAME.
+export const PLAIN_SINGLETON_FRAME = 16;
+export const MAX_ROOTS = 48;
+export const MAX_BYTES = 96 * 1024;
 export const MAX_ROOT_BYTES = 16 * 1024;
 
 export async function checkPreparedRoots<T>(
@@ -29,6 +31,7 @@ export async function checkPreparedRoots<T>(
 
 export type RootTransferLane = {
 	peer: string;
+	plainSingletons?: boolean;
 	peerSession: PeerSession;
 	receiveEpoch: object | null;
 	capabilitySession: bigint;
@@ -77,6 +80,7 @@ export class PersistedRootTransfers {
 		if (
 			group &&
 			(group.lane.peerSession !== lane.peerSession ||
+				group.lane.plainSingletons !== lane.plainSingletons ||
 				group.lane.receiveEpoch !== lane.receiveEpoch ||
 				group.lane.capabilitySession !== lane.capabilitySession ||
 				group.lane.ownershipRevision !== lane.ownershipRevision ||

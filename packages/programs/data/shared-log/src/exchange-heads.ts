@@ -404,6 +404,9 @@ export const SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS = 1 << 9;
 /** Can prepare two pairs of independent plain roots as one persisted frame. */
 export const SYNC_CAPABILITY_PLAIN_ROOT_PAIRS = 1 << 10;
 
+/** Preserve each independent plain send's application callback on a shared frame. */
+export const SYNC_CAPABILITY_PLAIN_SINGLETONS = 1 << 11;
+
 /**
  * One-shot capability advertisement, sent to a peer when it (or we) subscribe
  * to the program topic. Peers that do not know this message drop it as an

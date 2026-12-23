@@ -49,7 +49,7 @@ describe("batched exchange of repeated file writes", () => {
 		raw: boolean,
 		retry = false,
 		groupedRoots = false,
-		pipelineReceipt = groupedRoots,
+		plainFrame?: "pairs" | "singletons",
 	) => {
 		const sender = source.docs.log;
 		const from = source.node.identity.publicKey;
@@ -61,6 +61,13 @@ describe("batched exchange of repeated file writes", () => {
 				expect(message).instanceOf(
 					raw ? RawExchangeHeadsMessage : ExchangeHeadsMessage,
 				);
+				if (
+					plainFrame === "singletons" &&
+					message instanceof ExchangeHeadsMessage
+				) {
+					// Inject the negotiated marker without depending on sender coalescing.
+					message.reserved[0] = 4 | 16;
+				}
 				const decoded = raw
 					? deserialize(serialize(message), RawExchangeHeadsMessage)
 					: deserialize(serialize(message), ExchangeHeadsMessage);
@@ -70,12 +77,16 @@ describe("batched exchange of repeated file writes", () => {
 					),
 				);
 				await target.docs.log.onMessage(decoded, { from } as any);
+				if (plainFrame === "singletons" && hashes.length === 4) {
+					// Replay must not be what admits the suffix after the throw.
+					expect(target.docs.log.log.length).to.equal(hashes.length);
+				}
 				if (retry) await target.docs.log.onMessage(decoded, { from } as any);
 			});
 			await sender["pushEntryHashChunk"](
 				target.node.identity.publicKey.hashcode(),
 				hashes,
-				{ groupedRoots, pipelineReceipt },
+				{ groupedRoots, pipelineReceipt: groupedRoots || !!plainFrame },
 				() => true,
 			);
 			expect(frames).deep.equal([hashes]);
@@ -189,8 +200,14 @@ describe("batched exchange of repeated file writes", () => {
 		}
 	}
 
-	for (const firstStored of [false, true]) {
-		it(`isolates a throwing projection across plain pairs (first stored: ${firstStored})`, async () => {
+	for (const { frame, firstStored, fail } of [
+		{ frame: "pairs", firstStored: false, fail: 2 },
+		{ frame: "pairs", firstStored: true, fail: 2 },
+		{ frame: "singletons", firstStored: false, fail: 2 },
+		{ frame: "singletons", firstStored: false, fail: 1 },
+		{ frame: "singletons", firstStored: true, fail: 2 },
+	] as const) {
+		it(`isolates a throwing projection across plain ${frame} (first stored: ${firstStored}, failure: ${fail})`, async () => {
 			const projected: string[] = [];
 			await withPair(
 				"persisted",
@@ -202,8 +219,7 @@ describe("batched exchange of repeated file writes", () => {
 						type: FsProjection,
 						transform: async (doc) => {
 							projected.push(doc.id);
-							if (doc.bytes[0] === 2)
-								throw new Error("second projection failed");
+							if (doc.bytes[0] === fail) throw new Error("projection failed");
 							return projectFsDocument(doc);
 						},
 					},
@@ -214,7 +230,9 @@ describe("batched exchange of repeated file writes", () => {
 							new FsDocument({
 								id: "chunk:" + n,
 								kind: "chunk",
-								bytes: new Uint8Array(64 * 1024).fill(n),
+								bytes: new Uint8Array(
+									frame === "pairs" ? 64 * 1024 : 1024,
+								).fill(n),
 							}),
 					);
 					const { entries } = await source.docs.putMany(docs, {
@@ -224,22 +242,41 @@ describe("batched exchange of repeated file writes", () => {
 					});
 					const hashes = entries.map(({ hash }) => hash);
 					const sender = source.docs.log;
+					const capabilities =
+						target.docs.log["replicationInfoV2ReceiveCapabilities"]();
 					sender["_peerSyncCapabilities"].set(
 						target.node.identity.publicKey.hashcode(),
-						target.docs.log["replicationInfoV2ReceiveCapabilities"](),
+						capabilities,
 					);
+					const changes: string[][] = [];
+					if (frame === "singletons") {
+						expect(
+							capabilities & (1 << 11),
+							"plain singleton capability",
+						).not.to.equal(0);
+						target.docs.events.addEventListener("change", ({ detail }) => {
+							changes.push(detail.added.map((doc) => doc.__context.head));
+						});
+					}
 					if (firstStored)
 						await transfer(source, target, hashes.slice(0, 1), false);
-					await transfer(source, target, hashes, false, true, false, true);
+					await transfer(source, target, hashes, false, true, false, frame);
 					expect(projected).deep.equal(docs.map((doc) => doc.id));
-					const offline = await reopen();
-					expect(offline.docs.log.log.length).to.equal(4);
-					for (const i of [0, 2, 3]) {
-						expect(
-							(await offline.docs.get(docs[i]!.id, local))?.bytes,
-						).to.deep.equal(docs[i]!.bytes);
+					if (frame === "singletons") {
+						expect(changes).deep.equal(
+							hashes.filter((_, i) => i !== fail - 1).map((hash) => [hash]),
+						);
 					}
-					expect(await offline.docs.get(docs[1]!.id, local)).to.be.undefined;
+					const verify = async (store: FsStore) => {
+						expect(store.docs.log.log.length).to.equal(4);
+						for (const [i, doc] of docs.entries()) {
+							const actual = await store.docs.get(doc.id, local);
+							if (i === fail - 1) expect(actual).to.be.undefined;
+							else expect(actual?.bytes).to.deep.equal(doc.bytes);
+						}
+					};
+					await verify(target);
+					await verify(await reopen());
 				},
 			);
 		});
@@ -343,8 +380,12 @@ describe("batched exchange of repeated file writes", () => {
 		);
 	});
 
-	const checkIndependent = (scenario: string, raw: boolean) => {
-		const wire = raw ? "grouped raw" : "plain";
+	const checkIndependent = (
+		scenario: string,
+		raw: boolean,
+		singletons = false,
+	) => {
+		const wire = raw ? "grouped raw" : singletons ? "plain singletons" : "plain";
 		it(`handles independent ${wire} PUTs on a native receiver (${scenario})`, async () => {
 			const scalar = scenario === "opt-out" || scenario === "duplicate";
 			const calls: string[] = [];
@@ -353,9 +394,10 @@ describe("batched exchange of repeated file writes", () => {
 			const changes: string[][] = [];
 			let observing: FsStore;
 			await withPair(
-				"native",
+				singletons ? "persisted" : "native",
 				raw,
 				{
+					...(singletons ? { appendDurability: "strict" as const } : {}),
 					batchIndependentPuts: scenario !== "opt-out",
 					canPerform: async ({ type, entry, value }) => {
 						if (type !== "put") return false;
@@ -411,6 +453,7 @@ describe("batched exchange of repeated file writes", () => {
 						raw,
 						scenario === "retry",
 						raw,
+						singletons ? "singletons" : undefined,
 					);
 					const admitted =
 						scenario === "throw"
@@ -431,7 +474,7 @@ describe("batched exchange of repeated file writes", () => {
 					if (scalar || scenario === "fresh") {
 						expect(prefixes).deep.equal(scalar ? [0, 1, 2] : [0, 0, 0]);
 						expect(changes).deep.equal(
-							scalar ? hashes.map((hash) => [hash]) : [hashes],
+							scalar || singletons ? hashes.map((hash) => [hash]) : [hashes],
 						);
 					}
 					const verify = async ({ docs }: FsStore) => {
@@ -470,5 +513,6 @@ describe("batched exchange of repeated file writes", () => {
 	]) {
 		checkIndependent(scenario, false);
 		checkIndependent(scenario, true);
+		checkIndependent(scenario, false, true);
 	}
 });

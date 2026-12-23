@@ -11,6 +11,11 @@ import {
 	MAX_APPEND_PREDECESSORS,
 	MAX_APPEND_PREDECESSOR_BYTES,
 } from "./append-predecessors.js";
+import {
+	MAX_BYTES as MAX_GROUP_BYTES,
+	MAX_ROOTS,
+	MAX_ROOT_BYTES,
+} from "./persisted-root-transfers.js";
 
 // An advisory bit of the existing reserved field. Peers that don't implement
 // pacing still see ordinary exchange-heads entries and the authoritative tip.
@@ -26,13 +31,16 @@ const WAIT_MS = 850;
 export async function preparePlainHistory<T>(
 	heads: ExchangeHeadsMessage<T>["heads"],
 	canGroup?: (blocks: readonly Uint8Array[]) => Promise<boolean>,
-	plainRootPairs = false,
+	frame?: "pairs" | "singletons",
 ) {
 	if (heads.length < 2 || heads.length > MAX_APPEND_PREDECESSORS) return;
+	if (frame === "singletons" && (!canGroup || heads.length > MAX_ROOTS)) return;
 	const maxBytes =
-		plainRootPairs && canGroup && heads.length === 4
-			? MAX_PLAIN_ROOT_PAIR_BYTES
-			: MAX_APPEND_PREDECESSOR_BYTES;
+		frame === "singletons"
+			? MAX_GROUP_BYTES
+			: frame === "pairs" && canGroup && heads.length === 4
+				? MAX_PLAIN_ROOT_PAIR_BYTES
+				: MAX_APPEND_PREDECESSOR_BYTES;
 	const blocks: Uint8Array[] = [];
 	const hashes: string[] = [];
 	let size = 0;
@@ -43,6 +51,7 @@ export async function preparePlainHistory<T>(
 		try {
 			entry.hash = undefined!;
 			const block = entry.getStorageBytes();
+			if (frame === "singletons" && block.length > MAX_ROOT_BYTES) return;
 			if ((size += block.length) > maxBytes) return;
 			blocks.push(block);
 		} finally {

@@ -189,9 +189,9 @@ describe("append predecessor bounds", function () {
 	});
 
 	it("reserves the plain root pair budget for four grouped entries, never history", async () => {
-		const makeHeads = async (size: number) => {
+		const makeHeads = async (size: number, count = 4) => {
 			const heads = [];
-			for (let i = 0; i < 4; i++) {
+			for (let i = 0; i < count; i++) {
 				const { entry } = await log.append(new Uint8Array(size).fill(i), {
 					meta: { next: [] },
 				});
@@ -212,15 +212,27 @@ describe("append predecessor bounds", function () {
 		};
 		expect(await preparePlainHistory(heads)).to.be.undefined;
 		expect(await preparePlainHistory(heads, accept)).to.be.undefined;
-		expect(await preparePlainHistory(heads, undefined, true)).to.be.undefined;
-		expect(await preparePlainHistory(await makeHeads(68 * 1024), accept, true))
-			.to.be.undefined;
+		expect(await preparePlainHistory(heads, undefined, "pairs")).to.be
+			.undefined;
+		expect(
+			await preparePlainHistory(await makeHeads(68 * 1024), accept, "pairs"),
+		).to.be.undefined;
+		for (const batch of [
+			await makeHeads(16 * 1024),
+			await makeHeads(14 * 1024, 7),
+			await makeHeads(256, 49),
+		]) {
+			expect(await preparePlainHistory(batch, accept, "singletons")).to.be
+				.undefined;
+			expect(batch.some(({ entry }) => Entry.hasPreparedBlock(entry))).to.be
+				.false;
+		}
 		expect(calls).to.equal(0);
-		expect(await preparePlainHistory(heads, async () => false, true)).to.be
+		expect(await preparePlainHistory(heads, async () => false, "pairs")).to.be
 			.undefined;
 		expect(heads.some(({ entry }) => Entry.hasPreparedBlock(entry))).to.be
 			.false;
-		expect(await preparePlainHistory(heads, accept, true)).to.be.true;
+		expect(await preparePlainHistory(heads, accept, "pairs")).to.be.true;
 		expect(calls).to.equal(1);
 		expect(heads.every(({ entry }) => Entry.hasPreparedBlock(entry))).to.be
 			.true;
