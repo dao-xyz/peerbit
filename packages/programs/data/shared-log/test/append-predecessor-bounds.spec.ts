@@ -1,7 +1,9 @@
+import { deserialize, serialize } from "@dao-xyz/borsh";
 import { AnyBlockStore } from "@peerbit/blocks";
 import { Ed25519Keypair } from "@peerbit/crypto";
 import { Entry, Log } from "@peerbit/log";
 import { expect } from "chai";
+import { EntryWithRefs } from "../src/exchange-heads.js";
 import type { PeerSession } from "../src/peer-session.js";
 import {
 	HistoryWindowCredit,
@@ -184,6 +186,44 @@ describe("append predecessor bounds", function () {
 		expect(credit.takeSuccessor(next, 7, [target])).to.equal(settled);
 		expect(credit.takeSuccessor(next, 7, [target])).to.be.undefined;
 		credit.cancel();
+	});
+
+	it("reserves the plain root pair budget for four grouped entries, never history", async () => {
+		const makeHeads = async (size: number) => {
+			const heads = [];
+			for (let i = 0; i < 4; i++) {
+				const { entry } = await log.append(new Uint8Array(size).fill(i), {
+					meta: { next: [] },
+				});
+				heads.push(
+					new EntryWithRefs({
+						entry: deserialize(serialize(entry), Entry),
+						gidRefrences: [],
+					}),
+				);
+			}
+			return heads;
+		};
+		const heads = await makeHeads(64 * 1024);
+		let calls = 0;
+		const accept = async () => {
+			calls++;
+			return true;
+		};
+		expect(await preparePlainHistory(heads)).to.be.undefined;
+		expect(await preparePlainHistory(heads, accept)).to.be.undefined;
+		expect(await preparePlainHistory(heads, undefined, true)).to.be.undefined;
+		expect(await preparePlainHistory(await makeHeads(68 * 1024), accept, true))
+			.to.be.undefined;
+		expect(calls).to.equal(0);
+		expect(await preparePlainHistory(heads, async () => false, true)).to.be
+			.undefined;
+		expect(heads.some(({ entry }) => Entry.hasPreparedBlock(entry))).to.be
+			.false;
+		expect(await preparePlainHistory(heads, accept, true)).to.be.true;
+		expect(calls).to.equal(1);
+		expect(heads.every(({ entry }) => Entry.hasPreparedBlock(entry))).to.be
+			.true;
 	});
 
 	it("keeps prepared history bytes private after a grouping hook retains its input", async () => {

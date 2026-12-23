@@ -35,6 +35,7 @@ import {
 	SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
 	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
+	SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM,
@@ -6054,6 +6055,126 @@ describe("append delivery options — persisted receipts", function () {
 			"admission",
 			"receipt",
 		]);
+	});
+
+	it("advertises the plain root pair budget only with eligible coordinates", async () => {
+		const { log } = await openScriptedReceiptDelivery();
+		const prior = log._logProperties.canGroupIndependentRoots;
+		const backbone = log._nativeBackbone;
+		const storage = log._persistedReceiptStorage;
+		const coordinates = sinon.stub(
+			log._coordinates,
+			"canUseBackboneOnlyCoordinatePersistence",
+		);
+		const advertised = () =>
+			!!(
+				log.replicationInfoV2ReceiveCapabilities() &
+				SYNC_CAPABILITY_PLAIN_ROOT_PAIRS
+			);
+		try {
+			log._persistedReceiptStorage = {};
+			log._nativeBackbone = {};
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			coordinates.returns(false);
+			expect(advertised()).to.be.false;
+			coordinates.returns(true);
+			expect(advertised()).to.be.true;
+			log._logProperties.canGroupIndependentRoots = undefined;
+			expect(advertised()).to.be.false;
+		} finally {
+			coordinates.restore();
+			log._persistedReceiptStorage = storage;
+			log._nativeBackbone = backbone;
+			log._logProperties.canGroupIndependentRoots = prior;
+		}
+	});
+
+	it("pairs only opted-in plain roots and repairs just the missing hash", async () => {
+		const { writer, log, response, flags, transfers } =
+			await openPipelinedSender();
+		const roots: Array<Awaited<ReturnType<typeof writer.add>>["entry"]> = [];
+		for (let i = 0; i < 4; i++) {
+			const { entry } = await writer.add(i + "x".repeat(64 * 1024), {
+				target: "none",
+				meta: { next: [] },
+			});
+			roots.push(entry);
+		}
+		const hashes = roots.map((entry) => entry.hash);
+		const missing = hashes[1]!;
+		const prior = log._logProperties.canGroupIndependentRoots;
+		const capabilities = log._peerSyncCapabilities.get("durable-peer");
+		let partial = 0;
+		let prefixOnly = false;
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const request = args[0] as RequestPersistedEntriesV1;
+			if (partial > 0) {
+				partial--;
+				if (prefixOnly)
+					return response(request.hashes.filter((hash) => hash === hashes[0]));
+				return response(request.hashes.filter((hash) => hash !== missing));
+			}
+			return response(request.hashes);
+		});
+		const deliver = () =>
+			writer.log.deliverPersistedEntries(roots, {
+				target: "replicators",
+				delivery: { reliability: "persisted", minAcks: 1 },
+			});
+		try {
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			await deliver();
+			expect(transfers.splice(0)).to.deep.equal([
+				hashes.slice(0, 2),
+				hashes.slice(2),
+			]);
+			log._peerSyncCapabilities.set(
+				"durable-peer",
+				capabilities | SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
+			);
+			log._logProperties.canGroupIndependentRoots = undefined;
+			await deliver();
+			expect(transfers.splice(0)).to.deep.equal([
+				hashes.slice(0, 2),
+				hashes.slice(2),
+			]);
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			const { entry: child } = await writer.add("y".repeat(64 * 1024), {
+				target: "none",
+				meta: { next: [roots[0]!] },
+			});
+			const parent = roots[3]!;
+			roots[3] = child;
+			await deliver();
+			expect(transfers.splice(0)).to.deep.equal([
+				hashes.slice(0, 2),
+				[hashes[2], child.hash],
+			]);
+			roots[3] = parent;
+			partial = 2;
+			flags.length = 0;
+			await deliver();
+			expect(transfers).to.deep.equal([hashes, [missing]]);
+			expect(flags).to.deep.equal([
+				PERSISTED_TRANSFER_FRAME | GROUPED_ROOT_FRAME,
+				EXCHANGE_HEADS_REPAIR_HINT,
+			]);
+			// A throwing second hook leaves a committed prefix. A partial
+			// retry must not pair the third root with the failing second.
+			transfers.length = flags.length = 0;
+			prefixOnly = true;
+			partial = 2;
+			await deliver();
+			expect(transfers).to.deep.equal([hashes, [missing], hashes.slice(2)]);
+			expect(flags).to.deep.equal([
+				PERSISTED_TRANSFER_FRAME | GROUPED_ROOT_FRAME,
+				EXCHANGE_HEADS_REPAIR_HINT,
+				EXCHANGE_HEADS_REPAIR_HINT,
+			]);
+		} finally {
+			log._logProperties.canGroupIndependentRoots = prior;
+			log._peerSyncCapabilities.set("durable-peer", capabilities);
+		}
 	});
 
 	it("shares the initial raw root send but retries and repairs only the missing hash", async () => {
