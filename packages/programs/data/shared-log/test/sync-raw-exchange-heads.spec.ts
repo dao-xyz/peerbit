@@ -23,6 +23,11 @@ import {
 	RawExchangeHeadsMessage,
 	RequestIPruneV2,
 	ResponseIPruneV2,
+	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
+	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
+	SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
+	SYNC_CAPABILITY_PLAIN_SINGLETONS,
+	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	collectRawExchangeHeadSendPlan,
 	createRawExchangeHeadsMessages,
 } from "../src/exchange-heads.js";
@@ -1292,6 +1297,61 @@ describe("raw exchange-head sync", () => {
 			await write();
 			expect(context.calledThrice).to.equal(true);
 			expect(settle.callCount).to.equal(4);
+		});
+
+		it("uses plain singleton planning only with a current session on every owner", async () => {
+			const peer = session.peers[1].identity.publicKey.hashcode();
+			const self = session.peers[0].identity.publicKey.hashcode();
+			const range = {
+				id: "plain-owner",
+				hash: peer,
+				timestamp: 0,
+				start1: 0,
+				end1: 10,
+				start2: 0,
+				end2: 10,
+				width: 10,
+				mode: 0,
+			};
+			const known = log.uniqueReplicators;
+			const controller = log.captureReplicationOwnershipLifecycle();
+			const attempt = () =>
+				log.tryImmediateNativeLeaderOptions(
+					2,
+					log._instanceLifecycle._receiveOwnershipRevision,
+					controller,
+					true,
+				);
+			try {
+				backbone.putRange(range);
+				log.uniqueReplicators = new Set([self, peer]);
+				log._logProperties.sync = { rawExchangeHeads: false };
+				log._logProperties.canGroupIndependentRoots = async () => true;
+				const prior =
+					SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
+					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS |
+					SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM |
+					SYNC_CAPABILITY_PLAIN_ROOT_PAIRS;
+				log._peerSyncCapabilitySessions.set(peer, 1n);
+				log._peerSyncCapabilityTimestamps.set(peer, 1n);
+				sandbox.stub(log._peerSessions, "current").withArgs(peer).returns({
+					phase: "open",
+					isActive: () => true,
+				});
+				sandbox.stub(log._v2Receive, "isCurrentActive").returns(true);
+				log._peerSyncCapabilities.set(peer, prior);
+				expect(attempt()).to.equal(undefined);
+				log._peerSyncCapabilities.set(
+					peer,
+					prior | SYNC_CAPABILITY_PLAIN_SINGLETONS,
+				);
+				expect(attempt()).to.exist;
+				log._peerSyncCapabilityTimestamps.delete(peer);
+				expect(attempt()).to.equal(undefined);
+			} finally {
+				log.uniqueReplicators = known;
+				backbone.deleteRange(range.id);
+			}
 		});
 
 		it("declines incomplete, unknown or strict-only owners and invalidates on ownership changes", () => {

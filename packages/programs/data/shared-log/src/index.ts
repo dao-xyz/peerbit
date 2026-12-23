@@ -167,9 +167,10 @@ import {
 	ResponseIPruneV2,
 	SYNC_CAPABILITY_ENTRY_INVENTORY,
 	SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
-	SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
 	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
+	SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
+	SYNC_CAPABILITY_PLAIN_SINGLETONS,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
@@ -341,7 +342,10 @@ import {
 import { PersistedReceiptBatcher } from "./sync/persisted-receipt-batcher.js";
 import {
 	GROUPED_ROOT_FRAME,
+	MAX_BYTES as MAX_GROUP_BYTES,
+	MAX_ROOTS,
 	MAX_ROOT_BYTES,
+	PLAIN_SINGLETON_FRAME,
 	PersistedRootTransfers,
 	type RootTransferLane,
 	checkPreparedRoots,
@@ -2760,9 +2764,12 @@ export class SharedLog<
 	private _logProperties?: Args<T, D, R>;
 	private _appendProfiles?: WeakMap<object, SyncProfileFn>;
 	// A batched join passes the same Change to its per-call callback and
-	// then the log observer. Scope the pair boundary to that exact change,
+	// then the log observer. Scope the projection boundary to that exact change,
 	// never a hash or entry that a concurrent join might also use.
-	private _plainRootPairs?: WeakMap<Change<T>, ReadonlySet<string>>;
+	private _plainRootGroups?: WeakMap<
+		Change<T>,
+		ReadonlySet<string> | "singletons"
+	>;
 	// A successful native signature batch is only an authorization input for the
 	// receive operation that requested it. Facts retain the exact verified bytes
 	// and are leased around the lower-log join; byte comparison prevents an
@@ -4357,7 +4364,8 @@ export class SharedLog<
 					!this._logProperties.trim &&
 					this._nativeBackbone
 						? (this._coordinates.canUseBackboneOnlyCoordinatePersistence()
-								? SYNC_CAPABILITY_PLAIN_ROOT_PAIRS
+								? SYNC_CAPABILITY_PLAIN_ROOT_PAIRS |
+									SYNC_CAPABILITY_PLAIN_SINGLETONS
 								: 0) |
 							(this._logProperties.sync?.rawExchangeHeads
 								? SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS
@@ -5555,7 +5563,24 @@ export class SharedLog<
 		);
 	}
 
+	private canSendPlainSingletons(peer: string) {
+		return !!(
+			!this._logProperties?.sync?.rawExchangeHeads &&
+			this._logProperties?.canGroupIndependentRoots &&
+			!this._logProperties.trim &&
+			this._nativeBackbone &&
+			this.currentReplicationPeerSession(
+				peer,
+				SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
+					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS |
+					SYNC_CAPABILITY_PLAIN_SINGLETONS,
+			)
+		);
+	}
+
 	private canSendGroupedRoots(peer: string) {
+		if (!this._logProperties?.sync?.rawExchangeHeads)
+			return this.canSendPlainSingletons(peer);
 		return (
 			this._logProperties?.sync?.rawExchangeHeads === true &&
 			this.peerSupportsRawExchangeHeads(peer) &&
@@ -7335,7 +7360,7 @@ export class SharedLog<
 									(this._peerSyncCapabilities.get(peer) ?? 0) &
 									SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS
 								);
-							// Only the initial, negotiated raw send of a small standalone
+							// Only the initial, negotiated send of a small standalone
 							// append can share a frame. Keep receipts and repairs per hash.
 							const rootBytes =
 								pipelineReceipt &&
@@ -7368,6 +7393,8 @@ export class SharedLog<
 											? {
 													lane: {
 														...captured,
+														plainSingletons:
+															!this._logProperties?.sync?.rawExchangeHeads,
 														peer,
 														ownershipRevision,
 														priority: delivery.priority,
@@ -12100,6 +12127,7 @@ export class SharedLog<
 		chunk: string[],
 		options: {
 			groupedRoots?: boolean;
+			plainSingletons?: boolean;
 			onPaired?: () => void;
 			repairFirstPair?: ReadonlySet<string>;
 			acknowledge?: boolean;
@@ -12131,6 +12159,7 @@ export class SharedLog<
 			this.peerSupportsRawExchangeHeads(target);
 		const flags =
 			(options.groupedRoots ? GROUPED_ROOT_FRAME : 0) |
+			(options.plainSingletons ? PLAIN_SINGLETON_FRAME : 0) |
 			(options.repairHint ? EXCHANGE_HEADS_REPAIR_HINT : 0) |
 			(options.pipelineReceipt ? PERSISTED_TRANSFER_FRAME : 0);
 		if (useRaw) {
@@ -12172,7 +12201,30 @@ export class SharedLog<
 				((this._peerSyncCapabilities.get(target) ?? 0) & pairCapabilities) ===
 				pairCapabilities;
 			let frames: typeof messages | ExchangeHeadsMessage<any>[] = messages;
-			if (
+			if (options.plainSingletons) {
+				// Resolution may omit a concurrently deleted entry. Do not mark
+				// that caller as sent or silently fold another frame into this one.
+				const { value: frame } = await messages.next();
+				if (!frame || frame.heads.length !== chunk.length) return false;
+				// Queue estimates can come from caller-owned delivery entries.
+				// Recheck signed block sizes on the actual resolved entries.
+				let bytes = 0;
+				for (const [i, { entry, gidRefrences }] of frame.heads.entries()) {
+					const size = entry.size;
+					if (
+						entry.hash !== chunk[i] ||
+						!Number.isSafeInteger(size) ||
+						size <= 0 ||
+						size > MAX_ROOT_BYTES ||
+						(bytes += size) > MAX_GROUP_BYTES ||
+						entry.meta.type !== EntryType.APPEND ||
+						entry.meta.next.length ||
+						gidRefrences.length
+					)
+						return false;
+				}
+				frames = [frame];
+			} else if (
 				flags === PERSISTED_TRANSFER_FRAME &&
 				chunk.length === 4 &&
 				this._logProperties?.canGroupIndependentRoots &&
@@ -12223,13 +12275,18 @@ export class SharedLog<
 					lane.peer,
 					hashes,
 					{
-						groupedRoots: hashes.length > 1,
+						groupedRoots: !lane.plainSingletons && hashes.length > 1,
+						plainSingletons: lane.plainSingletons && hashes.length > 1,
 						pipelineReceipt: true,
 						acknowledge: false,
 						priority: lane.priority,
 						signal,
 					},
-					() => current() && this.canSendGroupedRoots(lane.peer),
+					() =>
+						current() &&
+						!!lane.plainSingletons ===
+							!this._logProperties?.sync?.rawExchangeHeads &&
+						this.canSendGroupedRoots(lane.peer),
 				),
 		));
 	}
@@ -18594,7 +18651,7 @@ export class SharedLog<
 	}
 
 	private async planNativeAppendFacts(
-		appendFacts: PreparedAppendFacts,
+		appendFacts: PreparedAppendFacts & { storageBytes?: Uint8Array },
 		replicas: number,
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
@@ -18620,8 +18677,10 @@ export class SharedLog<
 			!appendFacts.next.length &&
 			appendFacts.type === EntryType.APPEND &&
 			appendFacts.payloadSize <= MAX_ROOT_BYTES &&
-			this._logProperties?.sync?.rawExchangeHeads === true &&
-			this._logProperties.canGroupIndependentRoots &&
+			(this._logProperties?.sync?.rawExchangeHeads === true ||
+				(!!appendFacts.storageBytes?.length &&
+					appendFacts.storageBytes.length <= MAX_ROOT_BYTES)) &&
+			this._logProperties?.canGroupIndependentRoots &&
 			nativePlanner === this._nativeBackbone &&
 			typeof source.fullReplicaCandidatesFor === "function" &&
 			this.timeUntilRoleMaturity <= 0 &&
@@ -25308,6 +25367,15 @@ export class SharedLog<
 						// A sender cannot establish program independence. Even after
 						// negotiation, opt-out or a failed proof forces scalar admission.
 						const groupedRoots = !!(msg.reserved[0] & GROUPED_ROOT_FRAME);
+						const singletonFlag = !!(msg.reserved[0] & PLAIN_SINGLETON_FRAME);
+						const plainSingletons =
+							!rawMaterializedKnownMissing &&
+							!!this._persistedReceiptStorage &&
+							msg.reserved[0] ===
+								(PERSISTED_TRANSFER_FRAME | PLAIN_SINGLETON_FRAME) &&
+							heads.length >= 2 &&
+							heads.length <= MAX_ROOTS &&
+							heads.every((h) => !h.gidRefrences.length);
 						const plainRootPairs =
 							!rawMaterializedKnownMissing &&
 							!!this._persistedReceiptStorage &&
@@ -25315,6 +25383,7 @@ export class SharedLog<
 							msg.reserved[0] ===
 								(PERSISTED_TRANSFER_FRAME | GROUPED_ROOT_FRAME);
 						const groupRoots =
+							(!singletonFlag || plainSingletons) &&
 							(!rawMaterializedKnownMissing || groupedRoots) &&
 							this._nativeBackbone &&
 							!this._logProperties?.trim &&
@@ -25644,22 +25713,28 @@ export class SharedLog<
 											: await preparePlainHistory(
 													allToMerge,
 													groupRoots,
-													plainRootPairs,
+													plainSingletons
+														? "singletons"
+														: plainRootPairs
+															? "pairs"
+															: undefined,
 												));
 									const joinOptions: TrustedLowerLogJoinOptions<T> = {
 										signal: releasePeerReceiveLease.signal,
 										onChange:
 											independentRootAdmission &&
-											plainRootPairs &&
+											(plainRootPairs || plainSingletons) &&
 											programOnChange
 												? (change) => {
 														if (
 															change.added.length > 1 &&
 															!change.removed.length
 														) {
-															(this._plainRootPairs ??= new WeakMap()).set(
+															(this._plainRootGroups ??= new WeakMap()).set(
 																change,
-																new Set(headHashes.slice(0, 2)),
+																plainSingletons
+																	? "singletons"
+																	: new Set(headHashes.slice(0, 2)),
 															);
 														}
 													}
@@ -25689,7 +25764,7 @@ export class SharedLog<
 											),
 										__peerbitBatchIndependent: independentRootAdmission
 											? "roots"
-											: !groupRoots && !groupedRoots,
+											: !groupRoots && !groupedRoots && !singletonFlag,
 										__peerbitEntriesAlreadyMissing: true,
 										__peerbitCanAppendAlreadyValidated:
 											fallbackCanAppendAlreadyValidated,
@@ -30573,21 +30648,23 @@ export class SharedLog<
 		}
 	}
 
-	private async projectPlainRootPairs(
+	private async projectPlainRootGroups(
 		change: Change<T>,
-		firstPair: ReadonlySet<string>,
+		group: ReadonlySet<string> | "singletons",
 		onChange: NonNullable<Args<T, D, R>["onChange"]>,
 	) {
 		// Storage and SharedLog already processed the whole change. A thrown
 		// projection cannot be replayed by sending already-present hashes.
-		// Preserve both original callbacks, even after filtering known roots.
-		const left: Change<T>["added"] = [];
-		const right: Change<T>["added"] = [];
-		for (const item of change.added) {
-			(firstPair.has(item.entry.hash) ? left : right).push(item);
-		}
+		// Preserve original callbacks, even after filtering known roots.
+		const groups =
+			group === "singletons"
+				? change.added.map((item) => [item])
+				: [
+						change.added.filter((item) => group.has(item.entry.hash)),
+						change.added.filter((item) => !group.has(item.entry.hash)),
+					];
 		const errors: unknown[] = [];
-		for (const added of [left, right]) {
+		for (const added of groups) {
 			if (!added.length) continue;
 			try {
 				await onChange({ added, removed: [] });
@@ -30598,7 +30675,7 @@ export class SharedLog<
 		}
 		if (errors.length === 1) throw errors[0];
 		if (errors.length)
-			throw new AggregateError(errors, "Both plain root pair callbacks failed");
+			throw new AggregateError(errors, "Multiple plain root callbacks failed");
 	}
 
 	private invokeProgramOnChange(change: Change<T>) {
@@ -30606,10 +30683,10 @@ export class SharedLog<
 		if (!onChange) {
 			return;
 		}
-		const firstPair = this._plainRootPairs?.get(change);
-		if (firstPair) {
-			this._plainRootPairs!.delete(change);
-			return this.projectPlainRootPairs(change, firstPair, onChange);
+		const group = this._plainRootGroups?.get(change);
+		if (group) {
+			this._plainRootGroups!.delete(change);
+			return this.projectPlainRootGroups(change, group, onChange);
 		}
 		if (
 			change.removed.length === 0 ||

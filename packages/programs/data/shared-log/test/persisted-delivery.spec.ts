@@ -36,6 +36,7 @@ import {
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
 	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
 	SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
+	SYNC_CAPABILITY_PLAIN_SINGLETONS,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM,
@@ -49,6 +50,7 @@ import {
 import { PersistedReceiptBatcher } from "../src/sync/persisted-receipt-batcher.js";
 import {
 	GROUPED_ROOT_FRAME,
+	PLAIN_SINGLETON_FRAME,
 	PersistedRootTransfers,
 	type RootTransferLane,
 } from "../src/sync/persisted-root-transfers.js";
@@ -5865,6 +5867,7 @@ describe("append delivery options — persisted receipts", function () {
 			{ receiveEpoch: {} },
 			{ capabilitySession: 2n },
 			{ ownershipRevision: 2 },
+			{ plainSingletons: true },
 			{ priority: 1 },
 		]) {
 			sent.length = 0;
@@ -6066,11 +6069,12 @@ describe("append delivery options — persisted receipts", function () {
 			log._coordinates,
 			"canUseBackboneOnlyCoordinatePersistence",
 		);
-		const advertised = () =>
-			!!(
-				log.replicationInfoV2ReceiveCapabilities() &
-				SYNC_CAPABILITY_PLAIN_ROOT_PAIRS
-			);
+		const advertised = () => {
+			const capabilities = log.replicationInfoV2ReceiveCapabilities();
+			const pairs = !!(capabilities & SYNC_CAPABILITY_PLAIN_ROOT_PAIRS);
+			expect(!!(capabilities & SYNC_CAPABILITY_PLAIN_SINGLETONS)).to.equal(pairs);
+			return pairs;
+		};
 		try {
 			log._persistedReceiptStorage = {};
 			log._nativeBackbone = {};
@@ -6174,6 +6178,147 @@ describe("append delivery options — persisted receipts", function () {
 		} finally {
 			log._logProperties.canGroupIndependentRoots = prior;
 			log._peerSyncCapabilities.set("durable-peer", capabilities);
+		}
+	});
+
+	it("groups negotiated plain singletons separately from pairs and repairs only the missing root", async () => {
+		const { writer, log, entry, second, response, flags, transfers } =
+			await openPipelinedSender();
+		const roots = [entry];
+		for (let i = 1; i < 4; i++) {
+			roots.push(
+				(
+					await writer.add("plain-" + i, {
+						target: "none",
+						meta: { next: [] },
+					})
+				).entry,
+			);
+		}
+		const hashes = roots.map((root) => root.hash);
+		const missing = hashes[1]!;
+		const peer = "durable-peer";
+		const missingHash = (await calculateRawCid(randomBytes(32))).cid;
+		const large = await writer.add("x".repeat(16 * 1024), {
+			target: "none",
+			meta: { next: [] },
+		});
+		const overBudget = [];
+		for (let i = 0; i < 7; i++) {
+			const result = await writer.add(i + "x".repeat(14 * 1024), {
+				target: "none",
+				meta: { next: [] },
+			});
+			overBudget.push(result.entry.hash);
+		}
+		const pairs =
+			log._peerSyncCapabilities.get(peer) | SYNC_CAPABILITY_PLAIN_ROOT_PAIRS;
+		const capable = pairs | SYNC_CAPABILITY_PLAIN_SINGLETONS;
+		const originalBackbone = log._nativeBackbone;
+		const originalProperties = log._logProperties;
+		const probes: string[][] = [];
+		sinon.stub(log.rpc, "request").callsFake(async (...args: unknown[]) => {
+			const { hashes } = args[0] as RequestPersistedEntriesV1;
+			probes.push([...hashes]);
+			return response(
+				probes.length <= 2 ? hashes.filter((hash) => hash !== missing) : hashes,
+			);
+		});
+		const deliver = (
+			value: typeof entry,
+			options?: { timeout?: number; signal?: AbortSignal },
+		) =>
+			writer.log.deliverPersistedEntries([value], {
+				target: "replicators",
+				delivery: { reliability: "persisted", minAcks: 1, ...options },
+			});
+		try {
+			log._nativeBackbone ??= {};
+			log._logProperties = {
+				...originalProperties,
+				sync: { rawExchangeHeads: false },
+				canGroupIndependentRoots: async () => true,
+			};
+			// Exercise the real capability mask and signed session gate.
+			log.persistedReceiptPeerSession.restore();
+			log.uniqueReplicators.add(peer);
+			log._peerSyncCapabilities.set(peer, capable);
+			log._peerSyncCapabilitySessions.set(peer, 1n);
+			log._peerSyncCapabilityTimestamps.set(peer, 1n);
+			sinon
+				.stub(log._peerSessions, "current")
+				.withArgs(peer)
+				.returns({
+					phase: "open",
+					isActive: () => true,
+				});
+			sinon.stub(log._v2Receive, "isCurrentActive").returns(true);
+			const queue = log.persistedRootTransfers;
+			const push = queue.push.bind(queue);
+			let revokeAfter = 0;
+			const queued = sinon.stub(queue, "push").callsFake((...args: any[]) => {
+				const result = push(...args);
+				if (revokeAfter && --revokeAfter === 0)
+					log._peerSyncCapabilities.set(peer, pairs);
+				return result;
+			});
+			await Promise.all(roots.map((root) => deliver(root)));
+			expect(transfers[0]).to.have.members(hashes);
+			expect(transfers.slice(1)).to.deep.equal([[missing]]);
+			expect(flags).to.deep.equal([
+				PERSISTED_TRANSFER_FRAME | PLAIN_SINGLETON_FRAME,
+				EXCHANGE_HEADS_REPAIR_HINT,
+			]);
+			expect(probes[0]).to.have.members(hashes);
+			expect(probes.slice(1)).to.deep.equal([[missing], [missing]]);
+
+			// A deleted entry can disappear between enqueue and resolution.
+			// Never publish a partial group as a complete initial transfer.
+			for (const chunk of [
+				[entry.hash, missingHash],
+				[entry.hash, large.entry.hash],
+				overBudget,
+			]) {
+				expect(
+					await log.pushEntryHashChunk(
+						peer,
+						chunk,
+						{ pipelineReceipt: true, plainSingletons: true },
+						() => true,
+					),
+				).to.equal(false);
+			}
+			expect(transfers).to.have.length(2);
+
+			expect(second!.meta.next).not.to.be.empty;
+			await Promise.all([
+				deliver(second!),
+				deliver(entry, { timeout: 5000 }),
+				deliver(roots[1]!, { signal: new AbortController().signal }),
+			]);
+			log._peerSyncCapabilities.set(peer, pairs);
+			await Promise.all([deliver(entry), deliver(roots[1]!)]);
+			expect(queued.callCount).to.equal(4);
+			expect(transfers.slice(2).map((batch) => batch.length)).to.deep.equal([
+				1, 1, 1, 1, 1,
+			]);
+
+			// The peer loses just the singleton bit between enqueue and dispatch.
+			log._peerSyncCapabilities.set(peer, capable);
+			revokeAfter = 2;
+			flags.length = 0;
+			await Promise.all([deliver(entry), deliver(roots[1]!)]);
+			expect(queued.callCount).to.equal(6);
+			expect(flags.every((flag) => !(flag & PLAIN_SINGLETON_FRAME))).to.equal(
+				true,
+			);
+		} finally {
+			log._nativeBackbone = originalBackbone;
+			log._logProperties = originalProperties;
+			log.uniqueReplicators.delete(peer);
+			log._peerSyncCapabilitySessions.delete(peer);
+			log._peerSyncCapabilityTimestamps.delete(peer);
+			log._peerSyncCapabilities.delete(peer);
 		}
 	});
 
