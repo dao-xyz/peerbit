@@ -9,6 +9,8 @@ node packages/programs/data/document/document/benchmark/three-host/run.mjs
 node packages/programs/data/document/document/benchmark/three-host/run.mjs /absolute/path/to/config.json
 ```
 
+The standalone Node scripts import the built JavaScript directly. They are excluded from TypeScript emit so a repeat build never treats its own declarations as input.
+
 By default one machine runs three Node workers with separate temporary stores and an emulated 50 ms loopback TCP RTT. No SSH or external listen address. Each worker simultaneously writes 768 different 64 KiB chunks, four outstanding calls of four documents each. Write success requires two persisted acknowledgements for each signed hash. Default delivery deadlines apply. Nothing is retried at application level.
 
 A small local example:
@@ -43,8 +45,8 @@ The operator must verify physical separation and build provenance. Duplicate ali
 
 ## Reading the result
 
-- A successful run prints one JSON object. A refused write, timeout, corrupt response set, connection change, missing entry, mismatched signer, byte, projection, tip or edge fails the run. Keep failed launches in the experiment record. Repeat each case in alternating order; do not infer steady state from a short smoke.
+- A successful run prints one JSON object. A refused write, timeout, incorrect final confirmation set, connection change, missing entry, mismatched signer, byte, projection head or length, tip or edge fails the run. Keep failed launches in the experiment record. Repeat each case in alternating order; do not infer steady state from a short smoke.
 - `rttMs` samples eight one-byte round trips per direction on the existing data streams after warmup. `info[].syncMs` is a preflight sample of 24 local 64 KiB writes + file sync, **not** per-operation journal latency or proof of media durability. `verified[].diskBytes` counts allocated storage after stop and before reopen. Only local emulated links report `tcpBytes`, both directions during the write/stats interval including background traffic.
 - Clocks use the best of seven controller round trips to estimate offsets and scheduling uncertainty. Require >80% overlap of the shortest writer interval after accounting for those bounds. This assumes clocks remain stable. Compare `result.makespanRate` (aggregate success count / estimated first start to last finish) with `writesPerSecond` (same count / slowest writer duration, for older fixtures).
 - `result.receiverMs`: nearest-rank percentiles across first observed heads or receipt request to first positive handler response for each source and hash, measured **entirely on the receiving peer**. Includes waiting between transfer and request. Not network round-trip or caller latency. `callerMs` measures each successful call, not per-item time inside a batch; `updateMs` excludes linked roots.
-- Confirmations are checked by exact writer, hash and destination after the sender's normal session-aware validator. `stats` counts probe validations, not all RPC attempts. Incomplete probes are allowed; a missing final confirmation is not. Full signed history and projected tips are independently verified on every offline reopen. Do not equate signed ancestry with an acknowledged ancestor.
+- Confirmations are checked by exact writer, hash and destination after the sender's normal session-aware validator. `stats` counts probe validations, not all RPC attempts. Incomplete probes are allowed; a missing final confirmation is not. Full signed history, resolved documents and projected tip hashes and lengths are independently verified on every offline reopen. Do not equate signed ancestry with an acknowledged ancestor.

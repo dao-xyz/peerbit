@@ -6,5 +6,6 @@
 
 		"outDir": "dist"
 	},
-	"include": ["src", "test", "benchmark"]
+	"include": ["src", "test", "benchmark"],
+	"exclude": ["benchmark/three-host"]
 }
