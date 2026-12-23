@@ -551,12 +551,15 @@ type RootAdmission =
 function checkRootAdmission<T>(entry: Entry<T>, decision: RootAdmission) {
 	if ("error" in decision) throw decision.error;
 	const bytes = entry.getStorageBytes();
-	if (
-		entry.hash !== decision.hash ||
-		bytes.length !== decision.bytes.length ||
-		bytes.some((byte, i) => byte !== decision.bytes[i])
-	) {
+	const snapshot = decision.bytes;
+	if (entry.hash !== decision.hash || bytes.length !== snapshot.length) {
 		throw new Error("Independent root changed during admission");
+	}
+	// Compare the entire view without a callback per byte on large roots.
+	for (let i = 0; i < snapshot.length; i++) {
+		if (bytes[i] !== snapshot[i]) {
+			throw new Error("Independent root changed during admission");
+		}
 	}
 	return decision.allowed;
 }
