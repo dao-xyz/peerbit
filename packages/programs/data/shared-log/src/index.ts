@@ -18667,9 +18667,9 @@ export class SharedLog<
 			return undefined;
 		}
 
-		// In zero-maturity logs a complete unfiltered proof also covers
-		// local append planning. Consume it synchronously, including the
-		// separate delivery candidate lookup. Settlement still replans.
+		// The complete unfiltered proof covers local planning for roots and
+		// single-parent updates. Keep the parent in the locked mutation below;
+		// only roots can share a transfer. Settlement still replans per hash.
 		const source = nativePlanner as NativeFullReplicaCandidateSource;
 		const allowPlain =
 			!!appendFacts.storageBytes?.length &&
@@ -18679,7 +18679,7 @@ export class SharedLog<
 			deliveryArg?.reliability === "persisted" &&
 			deliveryArg.timeout == null &&
 			!deliveryArg.signal &&
-			!appendFacts.next.length &&
+			appendFacts.next.length <= 1 &&
 			appendFacts.type === EntryType.APPEND &&
 			appendFacts.payloadSize <= MAX_ROOT_BYTES &&
 			(this._logProperties?.sync?.rawExchangeHeads === true || allowPlain) &&

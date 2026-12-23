@@ -1299,6 +1299,82 @@ describe("raw exchange-head sync", () => {
 			expect(settle.callCount).to.equal(4);
 		});
 
+		it("plans a single linked append without treating it as an independent root", async () => {
+			const { entry: parent } = await target.add(uuid(), {
+				meta: { next: [] },
+				target: "none",
+			});
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			const proof = sandbox.spy(backbone, "getRoutingFullReplicaLeaders");
+			const plan = sandbox.spy(backbone, "planAppendForGid");
+			const context = sandbox.spy(log, "createLeaderSelectionContext");
+			const settle = sandbox.stub(log, "settlePersistedDelivery").resolves();
+			const { entry: child } = await target.add(uuid(), {
+				meta: { next: [parent] },
+				replicas: 3,
+				target: "replicators",
+				delivery: { reliability: "persisted", minAcks: 1 },
+			});
+			expect(context.notCalled).to.equal(true);
+			expect(plan.calledOnce).to.equal(true);
+			expect(plan.firstCall.args[1]).to.equal(proof.firstCall.args[1]);
+			expect(plan.firstCall.args[0].nextHashes).to.deep.equal([parent.hash]);
+			expect(settle.calledOnce).to.equal(true);
+			const [record] = settle.firstCall.args[0];
+			expect(record.canonicalHash).to.equal(child.hash);
+			expect(record.rootTransferBytes).to.equal(undefined);
+			const row =
+				await log._coordinates.getAuthoritativeCoordinateEntryForReceipt(
+					child.hash,
+				);
+			expect(row.coordinates).to.deep.equal(
+				backbone.getGidCoordinates(child.meta.gid, 3),
+			);
+			expect(row.assignedToRangeBoundary).to.equal(true);
+			expect(
+				await log._coordinates.getAuthoritativeCoordinateEntryForReceipt(
+					parent.hash,
+				),
+			).to.equal(undefined);
+			expect(await log.log.has(parent.hash)).to.equal(true);
+		});
+
+		it("keeps ordinary planning for merges and unproven or deadline-bound children", async () => {
+			const root = async () =>
+				(await target.add(uuid(), { meta: { next: [] }, target: "none" }))
+					.entry;
+			const a = await root();
+			const b = await root();
+			log._logProperties.canGroupIndependentRoots = async () => true;
+			const context = sandbox.spy(log, "createLeaderSelectionContext");
+			const settle = sandbox.stub(log, "settlePersistedDelivery").resolves();
+			const write = async (
+				next: (typeof a)[],
+				options?: { timeout?: number; signal?: AbortSignal },
+			) => {
+				context.resetHistory();
+				const { entry } = await target.add(uuid(), {
+					meta: { next },
+					replicas: 3,
+					target: "replicators",
+					delivery: { reliability: "persisted", minAcks: 1, ...options },
+				});
+				expect(context.calledOnce).to.equal(true);
+				return entry;
+			};
+			const merged = await write([a, b]);
+			const timed = await write([merged], { timeout: 5000 });
+			const cancellable = await write([timed], {
+				signal: new AbortController().signal,
+			});
+			log.timeUntilRoleMaturity = 5000;
+			const mature = await write([cancellable]);
+			log.timeUntilRoleMaturity = 0;
+			sandbox.stub(backbone, "getRoutingFullReplicaLeaders").returns(undefined);
+			await write([mature]);
+			expect(settle.callCount).to.equal(5);
+		});
+
 		it("uses plain singleton planning only with a current session on every owner", async () => {
 			const peer = session.peers[1].identity.publicKey.hashcode();
 			const self = session.peers[0].identity.publicKey.hashcode();
