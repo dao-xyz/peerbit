@@ -278,8 +278,12 @@ describe("entry inventory join repair", () => {
 			h.frontier.set(hash, { hash });
 		h.targets.set(peer, h.frontier);
 		h.request.resolves(present([]));
-		await h.log.probeJoinRepairInventory(peer, h.frontier, h.controller, true)
-			.settled;
+		await h.log.probeJoinRepairInventory(
+			peer,
+			h.frontier,
+			h.controller,
+			"priority",
+		).settled;
 		expect(h.request.callCount).to.equal(7);
 		expect(h.frontier.size).to.equal(768);
 		h.request.callsFake(async (page: RequestEntryInventoryV1) =>
@@ -399,6 +403,111 @@ describe("entry inventory join repair", () => {
 				h.controller.abort();
 				clock.restore();
 			}
+		}
+	});
+
+	for (const scenario of [
+		"hit",
+		"late",
+		"partial",
+		"session",
+		"replaced",
+		"busy",
+		"changed",
+	]) {
+		it(`continues only a full, current join probe within the original retry window (${scenario})`, async () => {
+			const clock = sinon.useFakeTimers({
+				toFake: ["setTimeout", "clearTimeout"],
+			});
+			const h = harness(512);
+			const reply = pDefer<ReturnType<typeof present>>();
+			const hold = pDefer<void>();
+			const suffix = h.hashes.slice(384);
+			const missing = suffix.slice(64);
+			// Isolate the first simple offer from the next wait and probe.
+			h.send.onSecondCall().returns(hold.promise);
+			if (scenario === "partial")
+				h.request.onThirdCall().resolves(present(h.hashes.slice(256, 383)));
+			if (scenario === "changed")
+				h.request
+					.onThirdCall()
+					.callsFake(async (page: RequestEntryInventoryV1) => {
+						const hash = h.hashes[383]!;
+						h.frontier.set(hash, { hash });
+						return present(page.hashes);
+					});
+			h.request.onCall(3).callsFake((_page, options) => {
+				options.onPhysicalSettlement(Promise.resolve());
+				return reply.promise;
+			});
+			try {
+				h.start();
+				await clock.tickAsync(499);
+				expect(h.request.callCount).to.equal(3);
+				if (scenario === "session")
+					h.current.returns({ ...h.session, receiveEpoch: {} });
+				if (scenario === "replaced") h.targets.set(peer, new Map(h.frontier));
+				if (scenario === "busy") h.reserve.returns(100);
+				await clock.tickAsync(1);
+				const continued = scenario === "hit" || scenario === "late";
+				expect(h.request.callCount).to.equal(continued ? 4 : 3);
+				expect(h.reserve.callCount).to.equal(
+					continued || scenario === "busy" ? 4 : 3,
+				);
+				if (continued)
+					expect(h.request.getCall(3).args[0].hashes).to.deep.equal(suffix);
+				if (scenario === "hit") reply.resolve(present(suffix.slice(0, 64)));
+				await clock.tickAsync(499);
+				expect(h.send.calledOnce).to.equal(true);
+				await clock.tickAsync(1);
+				expect(h.send.secondCall.args[2]).to.equal("simple");
+				const expected =
+					scenario === "hit"
+						? missing
+						: scenario === "partial" || scenario === "changed"
+							? h.hashes.slice(383)
+							: suffix;
+				expect([...h.send.secondCall.args[1].keys()]).to.deep.equal(expected);
+				if (scenario === "late") {
+					expect(h.request.getCall(3).args[1].signal.aborted).to.equal(true);
+					reply.resolve(present(suffix));
+					await clock.tickAsync(0);
+					expect([...h.frontier.keys()]).to.deep.equal(suffix);
+				}
+			} finally {
+				h.controller.abort();
+				reply.resolve([]);
+				hold.resolve();
+				await clock.tickAsync(0);
+				clock.restore();
+			}
+		});
+	}
+
+	it("keeps requeued hashes first and bounds the scan behind them", async () => {
+		const clock = sinon.useFakeTimers({
+			toFake: ["setTimeout", "clearTimeout"],
+		});
+		const h = harness(4_000);
+		try {
+			h.start();
+			await clock.tickAsync(499);
+			const first = h.hashes[0]!;
+			h.frontier.set(first, { hash: first });
+			const unknown = new Set([first, ...h.hashes.slice(384, 400)]);
+			h.log.isEntryKnownByPeer = sinon.spy(
+				(hash: string) => !unknown.has(hash),
+			);
+			await clock.tickAsync(1);
+			expect(h.request.callCount).to.equal(4);
+			expect(h.request.getCall(3).args[0].hashes).to.deep.equal([
+				first,
+				...h.hashes.slice(384, 400),
+			]);
+			expect(h.log.isEntryKnownByPeer.callCount).to.equal(1 + 8 * 384);
+		} finally {
+			h.controller.abort();
+			clock.restore();
 		}
 	});
 

@@ -74,28 +74,33 @@ describe("append delivery options — persisted profiling", function () {
 			);
 		const results: boolean[] = [];
 		const first = wait([entry.hash, "next"]).then((ok) => results.push(ok));
+		// Each matching hint wakes the probe in a microtask. Stay in this
+		// turn so background I/O cannot register unrelated fake timers.
+		expect(clock.countTimers()).to.equal(1);
 		log.markEntriesKnownByPeer([entry.hash], peers[1]);
 		log.markEntriesKnownByPeer(["other"], peer);
-		await clock.tickAsync(0);
+		await Promise.resolve();
 		expect(sessionFor.callCount).to.equal(1);
 		log.markEntriesKnownByPeer([entry.hash], peer);
-		await clock.tickAsync(0);
+		await Promise.resolve();
 		expect(sessionFor.callCount).to.equal(2);
 		log.removeEntriesKnownByPeer([entry.hash], peer);
 		log.markEntriesKnownByPeer(["next"], peer);
-		await clock.tickAsync(0);
+		await Promise.resolve();
+		expect(sessionFor.callCount).to.equal(3);
+		expect(clock.countTimers()).to.equal(1);
 		expect(results).deep.equal([]);
 		log.markEntriesKnownByPeer([entry.hash], peer);
-		await clock.tickAsync(0);
-		expect(results).deep.equal([true]);
+		expect(clock.countTimers()).to.equal(0);
 		await first;
+		expect(results).deep.equal([true]);
 
 		const replacement = wait(["stale"]).then((ok) => results.push(ok));
 		sessionFor.returns({ ...captured, peerSession: { peer } });
 		log.markEntriesKnownByPeer(["stale"], peer);
-		await clock.tickAsync(0);
-		expect(results).deep.equal([true, false]);
+		expect(clock.countTimers()).to.equal(0);
 		await replacement;
+		expect(results).deep.equal([true, false]);
 		expect(clock.countTimers()).to.equal(0);
 	});
 
