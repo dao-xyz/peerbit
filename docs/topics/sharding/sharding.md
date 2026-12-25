@@ -125,18 +125,18 @@ For clarity these iterations on what happens when you update your width over tim
 </p>
 
 
-The iterative solver for this could take many forms. Assume this problem is of a convex nature, in that there is always a known direction we can update our width to get closer to what we want, then this means we can efficiently use gradient descent to reach the goal.
+In each step, everyone moves halfway from their current width towards a target:
 
-In practice, a special form of it that comes in the form of something that is called a [PID controller](https://en.wikipedia.org/wiki/Proportional%E2%80%93integral%E2%80%93derivative_controller) will be used. A PID controller has similar properties as an adaptive gradient optimizer like the Adam optimizer that uses first and second-order moments to more quickly iterate towards a solution. PID controllers are very common in heat-regulating systems that allow you to maintain a constant temperature in a house even if the outside temperature is changing, by regulating the power the radiators use. Very simplified, the PID controller equivalence here for the memory constraint is that the house temperature is the memory usage, the outside temperature is the total amount of data that exists, and the radiator power is the range width.
+```
+target = (1 - total width of everyone narrower than me) / (count of everyone else + 1)
+```
 
-A simplified mathematical representation of the iterator looks like this:
+Everyone else here means those who are not narrower. Someone narrow might be at their limit, so the others divide what is left equally. If nobody has reached a limit, this gives everyone the same width, `1 / peer count`.
 
-<p align="center">
-<img width="800" src="./p14.png" alt="p14">
-</p>
+Two things can make the target smaller:
 
-
-Simplified, we use [Lagrange relaxation](https://en.wikipedia.org/wiki/Lagrangian_relaxation) to combine constraints into a single comprehensive objective function.
+- If all widths together are more than 1, less of it is needed. This happens when someone has chosen a fixed width.
+- If the memory or CPU usage is too high, the target becomes the width that would fit. At most a quarter of the space is left uncovered this way: what nobody covers still goes to the closest range, so a wider gap would not free any resources until others have taken this one.
 
 When everything functions correctly, the width will converge to a specific number for each peer over time.
 
@@ -146,7 +146,7 @@ When everything functions correctly, the width will converge to a specific numbe
 
 For better understanding, consider this analogy: it's as if we're trying to regulate the temperature in three houses simultaneously, where the thermostat in one house is influenced by the others. But the twist is that if one house requires less heating, another might need to compensate by heating more.
 
-The source code for the PID controller is available [here](https://github.com/dao-xyz/peerbit/blob/master/packages/programs/data/shared-log/src/pid.ts).
+The source code for this is available [here](https://github.com/dao-xyz/peerbit/blob/master/packages/programs/data/shared-log/src/replication-controller.ts).
 
 ### (C) Efficient Aggregation
 
@@ -210,9 +210,3 @@ Apply "The loop" to define databases that outline the replication of the subsequ
 ### Optimize Adjustment Frequencies
 
 The gossip required to maintain an optimal setup depends on how quickly we want to reach a solution. While converging quickly can be beneficial, too much gossip will eventually become an overhead and impair performance. The current implementation needs future improvements to ensure that the convergence is correctly balanced against this overhead.
-
-The parameters for the PID regulator might need to be adaptive, depending on network dynamics. In volatile networks, it might not be advisable to adjust your parameters too quickly in response to others. Finding optimal `Kp`, `Ki`, and `Kd` values that minimize convergence time and unnecessary data transfers would most likely require a more robust estimator capable of handling the probable non-linear properties. Therefore, neural network models would naturally be a suitable candidate here.
-
-### Numerical Optimizers
-
-As previously described, the resource optimization problem was solved with a PID controller, under the assumption that the problem has desirable "convex" properties. While this assumption may hold in many cases, there might be scenarios where more robust (and more resource-intensive) solvers would be preferable. For instance, when non-numerical properties and non-linear features are involved, a [Recurrent Neural Network (RNN)](https://en.wikipedia.org/wiki/Recurrent_neural_network) might perform better.

@@ -2238,9 +2238,6 @@ describe("events", () => {
 		const getDynamicRange = sinon
 			.stub(log, "getDynamicRange")
 			.resolves(currentRange);
-		const calculateTotalParticipation = sinon
-			.stub(log, "calculateTotalParticipation")
-			.resolves(currentRange.widthNormalized);
 		const step = sinon
 			.stub(log.replicationController, "step")
 			.returns(Math.min(1, currentRange.widthNormalized + 0.25));
@@ -2269,7 +2266,6 @@ describe("events", () => {
 			releaseSecondAuthorization.resolve();
 			getMemoryUsage.restore();
 			getDynamicRange.restore();
-			calculateTotalParticipation.restore();
 			step.restore();
 			ensureCoordinates.restore();
 			send.restore();
@@ -2313,9 +2309,6 @@ describe("events", () => {
 			const getDynamicRange = sinon
 				.stub(log, "getDynamicRange")
 				.resolves(currentRange);
-			const calculateTotalParticipation = sinon
-				.stub(log, "calculateTotalParticipation")
-				.resolves(currentRange.widthNormalized);
 			const step = sinon
 				.stub(log.replicationController, "step")
 				.returns(Math.min(1, currentRange.widthNormalized + 0.25));
@@ -2351,7 +2344,6 @@ describe("events", () => {
 				releaseSecondAuthorization.resolve();
 				getMemoryUsage.restore();
 				getDynamicRange.restore();
-				calculateTotalParticipation.restore();
 				step.restore();
 				ensureCoordinates.restore();
 				send.restore();
@@ -2375,9 +2367,6 @@ describe("events", () => {
 		const getDynamicRange = sinon
 			.stub(log, "getDynamicRange")
 			.resolves(currentRange);
-		const calculateTotalParticipation = sinon
-			.stub(log, "calculateTotalParticipation")
-			.resolves(currentRange.widthNormalized);
 		const step = sinon
 			.stub(log.replicationController, "step")
 			.returns(Math.min(1, currentRange.widthNormalized + 0.25));
@@ -2456,7 +2445,6 @@ describe("events", () => {
 			releaseAdded.resolve();
 			getMemoryUsage.restore();
 			getDynamicRange.restore();
-			calculateTotalParticipation.restore();
 			step.restore();
 			ensureCoordinates.restore();
 			send.restore();

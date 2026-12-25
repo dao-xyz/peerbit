@@ -1240,47 +1240,6 @@ const allRangesContainingPoint = async <
 	/* return [...await iterateRangesContainingPoint(rects, points, options).all()]; */
 };
 
-const countRangesContainingPoint = async <R extends "u32" | "u64">(
-	rects: Index<ReplicationRangeIndexable<R>>,
-	point: NumberFromType<R>,
-	options?: {
-		time?: {
-			roleAgeLimit: number;
-			matured: boolean;
-			now: number;
-		};
-	},
-) => {
-	return rects.count({
-		query: createContainingPointQuery(point, options),
-	});
-};
-
-export const appromixateCoverage = async <R extends "u32" | "u64">(properties: {
-	peers: Index<ReplicationRangeIndexable<R>>;
-	samples: number;
-	numbers: Numbers<R>;
-	roleAge?: number;
-	normalized?: boolean; // if true, we dont care about the actual number of ranges, only if there is a range, hence the output will be between 0 and 1
-}) => {
-	const grid = properties.numbers.getGrid(
-		properties.numbers.zero,
-		properties.samples,
-	);
-	/* const now = +new Date(); */
-	let hits = 0;
-	for (const point of grid) {
-		const count = await countRangesContainingPoint(
-			properties.peers,
-			point,
-			/* properties?.roleAge ?? 0,
-			true,
-			now, */
-		);
-		hits += properties.normalized ? (count > 0 ? 1 : 0) : count;
-	}
-	return hits / properties.samples;
-};
 export const calculateCoverage = async <R extends "u32" | "u64">(properties: {
 	peers: Index<ReplicationRangeIndexable<R>>;
 	numbers: Numbers<R>;

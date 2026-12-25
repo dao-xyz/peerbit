@@ -1,7 +1,7 @@
 import { Bench } from "tinybench";
-import { PIDReplicationController } from "../src/pid.js";
+import { ReplicationController } from "../src/replication-controller.js";
 
-// Benchmarks PID convergence speed in a simplified simulation model.
+// Benchmarks how fast adaptive replicators converge in a simplified simulation model.
 //
 // Run with:
 //   cd packages/programs/data/shared-log
@@ -26,10 +26,8 @@ const runsPerTask = Number.parseInt(process.env.PID_RUNS || "200", 10);
 const maxSteps = Number.parseInt(process.env.PID_MAX_STEPS || "200", 10);
 const peersList = parseNumberList(process.env.PID_PEERS, [2, 3, 5]);
 
-const clamp01 = (value: number) => Math.max(0, Math.min(1, value));
-
 const simulateConvergence = (properties: {
-	controllers: PIDReplicationController[];
+	controllers: ReplicationController[];
 	initialFactors: number[];
 	cpuUsage: (peerIndex: number) => number | undefined;
 	memoryUsage: (peerIndex: number, factor: number) => number;
@@ -45,22 +43,16 @@ const simulateConvergence = (properties: {
 		epsilon,
 	} = properties;
 
-	for (const controller of controllers) {
-		controller.reset();
-	}
-
 	let factors = initialFactors.slice();
 	const peerCount = factors.length;
 
 	for (let step = 0; step < maxSteps; step++) {
-		const totalFactor = clamp01(factors.reduce((acc, f) => acc + f, 0));
 		const next: number[] = [];
 		for (let peerIndex = 0; peerIndex < peerCount; peerIndex++) {
 			next[peerIndex] = controllers[peerIndex].step({
+				width: factors[peerIndex],
+				others: factors.filter((_, i) => i !== peerIndex),
 				memoryUsage: memoryUsage(peerIndex, factors[peerIndex]),
-				currentFactor: factors[peerIndex],
-				totalFactor,
-				peerCount,
 				cpuUsage: cpuUsage(peerIndex),
 			});
 		}
@@ -92,11 +84,11 @@ const makeControllers = (
 	peerCount: number,
 	options: (
 		peerIndex: number,
-	) => ConstructorParameters<typeof PIDReplicationController>[1],
+	) => ConstructorParameters<typeof ReplicationController>[0],
 ) =>
 	Array.from(
 		{ length: peerCount },
-		(_, i) => new PIDReplicationController(`p${i}`, options(i)),
+		(_, i) => new ReplicationController(options(i)),
 	);
 
 for (const peerCount of peersList) {

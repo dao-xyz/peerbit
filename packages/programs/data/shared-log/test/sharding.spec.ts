@@ -3562,8 +3562,7 @@ testSetups.forEach((setup) => {
 									await db2.log.calculateMyTotalParticipation();
 
 								// CPU pressure should shed surplus work, but it must not collapse
-								// material coverage. The different sharding backends approximate
-								// ranges differently, so keep the exact floor invariant in pid.spec.
+								// material coverage.
 								expect(db1Participation + db2Participation).within(0.85, 1.05);
 								expect(db2Participation).lessThan(0.5);
 							});
