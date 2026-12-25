@@ -2,7 +2,6 @@ import { field, fixedArray, variant } from "@dao-xyz/borsh";
 import { id } from "@peerbit/indexer-interface";
 import { expect } from "chai";
 import {
-	fromRowToObj,
 	getInlineTableFieldName,
 	getSQLTable,
 	getTableName,
@@ -10,13 +9,6 @@ import {
 import { DocumentNoVariant, DocumentWithVariant } from "./fixtures.js";
 
 describe("schema", () => {
-	it("fromRowToObj", () => {
-		const obj = { id: 1 };
-		const parsed = fromRowToObj(obj, DocumentNoVariant);
-		expect(parsed).to.be.instanceOf(DocumentNoVariant);
-		expect(parsed.id).to.equal(1);
-	});
-
 	describe("table", () => {
 		it("throws when no variant", () => {
 			expect(() => getTableName(["scope"], DocumentNoVariant)).to.throw(
