@@ -314,6 +314,7 @@ dependencies = [
  "ed25519-dalek",
  "indexmap",
  "js-sys",
+ "peerbit_wasm_allocator",
  "peerbit_wire",
  "sha2",
  "wasm-bindgen",
@@ -338,9 +339,14 @@ version = "0.0.0"
 dependencies = [
  "indexmap",
  "js-sys",
+ "peerbit_wasm_allocator",
  "sha2",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "peerbit_wasm_allocator"
+version = "0.0.0"
 
 [[package]]
 name = "peerbit_wire"

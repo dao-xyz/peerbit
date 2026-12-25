@@ -467,6 +467,31 @@ class FakeOPFSDirectoryHandle implements NativeBackboneOPFSDirectoryHandle {
 }
 
 describe("native peerbit backbone", () => {
+	it("grows its memory in large steps", async () => {
+		// V8 may collect the whole JavaScript heap each time a large memory grows.
+		const { blocks } = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+			resolution: "u64",
+		});
+		const wasmModulePath = "../wasm/native_backbone.js";
+		const { memory } = (await import(wasmModulePath)).initSync() as {
+			memory: WebAssembly.Memory;
+		};
+		const block = new Uint8Array(100_000);
+		let size = memory.buffer.byteLength;
+		let growths = 0;
+		for (let i = 0; i < 640; i++) {
+			blocks.putKnown(`block-${i}`, block);
+			if (memory.buffer.byteLength !== size) {
+				size = memory.buffer.byteLength;
+				growths++;
+			}
+		}
+		expect(growths).to.be.within(1, 60);
+	});
+
 	it("samples intersecting strict ranges excluded from full replica fallback", async () => {
 		const maxU64 = (1n << 64n) - 1n;
 		const liveRangeEnd = 86_400_000_000_000_000n;

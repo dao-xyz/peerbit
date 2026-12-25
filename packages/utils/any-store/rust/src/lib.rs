@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use js_sys::{Array, Uint8Array};
+use peerbit_wasm_allocator as _;
 use wasm_bindgen::prelude::*;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"PBAKVS1\0";

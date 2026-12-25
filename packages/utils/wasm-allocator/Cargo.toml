@@ -1,0 +1,9 @@
+[package]
+name = "peerbit_wasm_allocator"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+description = "Grows the memory of Peerbit's WebAssembly modules in proportion to its size"
+
+[lib]
+crate-type = ["rlib"]

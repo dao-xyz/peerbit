@@ -6,6 +6,8 @@ mod error;
 mod graph;
 mod time;
 
+use peerbit_wasm_allocator as _;
+
 pub use append::{
     prepare_raw_entry_v0_blocks, prepare_raw_entry_v0_blocks_with_expected_cids,
     prepare_raw_entry_v0_blocks_with_expected_cids_and_verify,
