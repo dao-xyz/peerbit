@@ -24,7 +24,6 @@ import {
 	type ReplicationRangeIndexable,
 	ReplicationRangeIndexableU32,
 	ReplicationRangeIndexableU64,
-	appromixateCoverage,
 	calculateCoverage,
 	countCoveringRangesSameOwner,
 	debounceAggregationChanges,
@@ -2437,117 +2436,6 @@ resolutions.forEach((resolution) => {
 								const merged = mergeRanges([range1, range2, range3], numbers);
 								expect(Number(merged.width)).to.eq(135);
 								expect(merged.start1).to.equal(range1.start1);
-							});
-						});
-					});
-				});
-			});
-
-			describe("approximateCoverage", () => {
-				[0, 0.3, 0.6, 0.9].forEach((rotation) => {
-					describe("rotation: " + rotation, () => {
-						const samples = 20;
-						describe("100%", () => {
-							it("one range", async () => {
-								await create(
-									createReplicationRangeFromNormalized({
-										publicKey: a,
-										width: 1,
-										offset: (0 + rotation) % 1,
-										timestamp: 0n,
-									}),
-								);
-
-								// we try to cover 0.5 starting from a
-								// this should mean that we would want a and b, because c is not mature enough, even though it would cover a wider set
-								expect(
-									await appromixateCoverage({
-										peers,
-										samples,
-										numbers,
-										normalized: true,
-									}),
-								).to.eq(1);
-							});
-
-							it("two ranges", async () => {
-								await create(
-									createReplicationRangeFromNormalized({
-										publicKey: a,
-										width: 0.5,
-										offset: (0 + rotation) % 1,
-										timestamp: 0n,
-									}),
-									createReplicationRangeFromNormalized({
-										publicKey: a,
-										width: 0.5,
-										offset: (0.5 + rotation) % 1,
-										timestamp: 0n,
-									}),
-								);
-
-								// we try to cover 0.5 starting from a
-								// this should mean that we would want a and b, because c is not mature enough, even though it would cover a wider set
-								expect(
-									await appromixateCoverage({
-										peers,
-										samples,
-										numbers,
-										normalized: true,
-									}),
-								).to.be.closeTo(1, 1 / (samples - 1));
-							});
-						});
-
-						describe("50%", () => {
-							it("one range", async () => {
-								await create(
-									createReplicationRangeFromNormalized({
-										publicKey: a,
-										width: 0.5,
-										offset: (0 + rotation) % 1,
-										timestamp: 0n,
-									}),
-								);
-
-								// we try to cover 0.5 starting from a
-								// this should mean that we would want a and b, because c is not mature enough, even though it would cover a wider set
-								expect(
-									await appromixateCoverage({
-										peers,
-										samples,
-										numbers,
-										normalized: true,
-									}),
-								).to.be.closeTo(0.5, 1 / (samples - 1));
-							});
-
-							it("two ranges", async () => {
-								await create(
-									createReplicationRangeFromNormalized({
-										publicKey: a,
-										width: 0.25,
-										offset: (0 + rotation) % 1,
-										timestamp: 0n,
-									}),
-									createReplicationRangeFromNormalized({
-										publicKey: a,
-										width: 0.25,
-										offset: (0.5 + rotation) % 1,
-										timestamp: 0n,
-									}),
-								);
-
-								// we try to cover 0.5 starting from a
-								// this should mean that we would want a and b, because c is not mature enough, even though it would cover a wider set
-								expect(
-									await appromixateCoverage({
-										peers,
-										samples,
-										numbers,
-										normalized: true,
-									}),
-								).to.be.closeTo(0.5, 1 / (samples - 1));
 							});
 						});
 					});

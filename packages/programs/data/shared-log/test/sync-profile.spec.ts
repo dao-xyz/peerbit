@@ -39,8 +39,13 @@ describe("advisory sync profiling", () => {
 				mode: 0,
 				timestamp: 0,
 			}),
-			replicationIndex: { getSize: sinon.stub().resolves(2) },
-			calculateTotalParticipation: sinon.stub().resolves(0.4),
+			getParticipations: sinon.stub().callsFake(
+				async () =>
+					new Map([
+						["private-peer", 0.2],
+						["private-other", 0.2],
+					]),
+			),
 			replicationController: {
 				maxMemoryLimit: 200,
 				step: sinon.stub().returns(0.3),
@@ -177,8 +182,7 @@ describe("advisory sync profiling", () => {
 				expect(await run()).to.equal(true);
 				expect(host.getMemoryUsage.callCount).to.equal(1);
 				expect(host.getDynamicRange.callCount).to.equal(1);
-				expect(host.replicationIndex.getSize.callCount).to.equal(1);
-				expect(host.calculateTotalParticipation.callCount).to.equal(1);
+				expect(host.getParticipations.callCount).to.equal(1);
 				expect(host.cpuUsage.value.callCount).to.equal(1);
 				expect(host.replicationController.step.callCount).to.equal(1);
 				expect(host.startAnnounceReplicating.callCount).to.equal(1);
@@ -606,8 +610,7 @@ describe("advisory sync profiling", () => {
 		expect(await run()).to.equal(true);
 		expect(host.getMemoryUsage.callCount).to.equal(1);
 		expect(host.getDynamicRange.callCount).to.equal(1);
-		expect(host.replicationIndex.getSize.callCount).to.equal(1);
-		expect(host.calculateTotalParticipation.callCount).to.equal(1);
+		expect(host.getParticipations.callCount).to.equal(1);
 		expect(host.cpuUsage.value.callCount).to.equal(1);
 		const repair = repairHost();
 		await runRepair(repair);

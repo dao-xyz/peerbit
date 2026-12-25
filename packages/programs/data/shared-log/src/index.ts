@@ -216,7 +216,6 @@ import { LeaderPlanCache } from "./leader-plan-cache.js";
 import { TransportMessage } from "./message.js";
 import { NativeBackboneWriteThroughBlockStore } from "./native-write-through-block-store.js";
 import { type PeerSession, PeerSessionRegistry } from "./peer-session.js";
-import { PIDReplicationController } from "./pid.js";
 import {
 	type EntryReplicated,
 	EntryReplicatedU32,
@@ -228,7 +227,6 @@ import {
 	ReplicationRangeIndexableU32,
 	ReplicationRangeIndexableU64,
 	ReplicationRangeMessage,
-	appromixateCoverage,
 	calculateCoverage,
 	countCoveringRangesSameOwner,
 	createAssignedRangesQuery,
@@ -250,6 +248,7 @@ import {
 	withReceiveSignatureVerificationFacts as withSignatureVerificationFacts,
 } from "./receive-signature-verification.js";
 import { ReplicationAnnouncementCoordinator } from "./replication-announcement.js";
+import { ReplicationController } from "./replication-controller.js";
 import {
 	type ReplicationDomainHash,
 	createReplicationDomainHash,
@@ -1241,7 +1240,7 @@ export type DynamicReplicationOptions<R extends "u32" | "u64"> = {
 	limits?: {
 		interval?: number;
 		/**
-		 * Soft byte objective for the adaptive PID controller. This is not a hard
+		 * Soft byte objective for the adaptive controller. This is not a hard
 		 * quota: coverage pressure, discrete entries, and delayed pruning can make
 		 * actual local storage exceed this value.
 		 */
@@ -1609,7 +1608,7 @@ const CHECKED_PRUNE_RETRY_MAX_DELAY_MS = 30_000;
 const CHECKED_PRUNE_AUDIT_INTERVAL_MS = 30_000;
 const CHECKED_PRUNE_AUDIT_BATCH_SIZE = 128;
 
-// DONT SET THIS ANY LOWER, because it will make the pid controller unstable as the system responses are not fast enough to updates from the pid controller
+// Entries need time to move before the next step can tell what they take.
 const RECALCULATE_PARTICIPATION_DEBOUNCE_INTERVAL = 1000;
 // Index backends flatten logical queries before execution and have practical
 // expression limits well below a large local range set. Keep exact range
@@ -1620,8 +1619,6 @@ const REPLICATION_RANGE_ID_QUERY_BATCH_SIZE = 100;
 // without changing the wire schema or constraining ordinary replication plans.
 const MAX_REPLICATION_RANGES_PER_ANNOUNCEMENT = 4096;
 const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE = 0.01;
-const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_CPU_LIMIT = 0.005;
-const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_MEMORY_LIMIT = 0.001;
 const RECALCULATE_PARTICIPATION_RELATIVE_DENOMINATOR_FLOOR = 1e-3;
 const TOPIC_SUBSCRIBERS_CACHE_TTL_MS = 250;
 const LOCAL_REACHABLE_PEERS_CACHE_TTL_MS = 250;
@@ -4248,7 +4245,7 @@ export class SharedLog<
 	distributionDebounceTime!: number;
 	repairSweepTargetBufferSize!: number;
 
-	replicationController!: PIDReplicationController;
+	replicationController!: ReplicationController;
 	history!: { usedMemory: number; factor: number }[];
 	domain!: D;
 	indexableDomain!: IndexableDomain<R>;
@@ -9637,24 +9634,21 @@ export class SharedLog<
 	setupDebouncedRebalancing(options?: DynamicReplicationOptions<R>) {
 		this.cpuUsage?.stop?.();
 
-		this.replicationController = new PIDReplicationController(
-			this.node.identity.publicKey.hashcode(),
-			{
-				storage:
-					options?.limits?.storage != null
-						? { max: options?.limits?.storage }
-						: undefined,
-				cpu:
-					options?.limits?.cpu != null
-						? {
-								max:
-									typeof options?.limits?.cpu === "object"
-										? options.limits.cpu.max
-										: options?.limits?.cpu,
-							}
-						: undefined,
-			},
-		);
+		this.replicationController = new ReplicationController({
+			storage:
+				options?.limits?.storage != null
+					? { max: options?.limits?.storage }
+					: undefined,
+			cpu:
+				options?.limits?.cpu != null
+					? {
+							max:
+								typeof options?.limits?.cpu === "object"
+									? options.limits.cpu.max
+									: options?.limits?.cpu,
+						}
+					: undefined,
+		});
 
 		this.cpuUsage =
 			options?.limits?.cpu && typeof options?.limits?.cpu === "object"
@@ -27310,20 +27304,30 @@ export class SharedLog<
 		}
 	}
 
-	async calculateTotalParticipation(options?: { sum?: boolean }) {
-		if (options?.sum) {
-			const ranges = await this.replicationIndex.iterate().all();
-			let sum = 0;
-			for (const range of ranges) {
-				sum += range.value.widthNormalized;
-			}
-			return sum;
+	/** How much each replicator covers, as a share of everything. */
+	private async getParticipations(): Promise<Map<string, number>> {
+		const ranges = await this.replicationIndex
+			.iterate({}, { shape: { hash: true, width: true } })
+			.all();
+		const everything = Number(this.indexableDomain.numbers.maxValue);
+		const participations = new Map<string, number>();
+		for (const { value } of ranges) {
+			const width = Number(value.width) / everything;
+			participations.set(
+				value.hash,
+				(participations.get(value.hash) ?? 0) + width,
+			);
 		}
-		return appromixateCoverage({
-			peers: this._replicationRangeIndex,
-			numbers: this.indexableDomain.numbers,
-			samples: 25,
-		});
+		return participations;
+	}
+
+	/** How many times all replicators together cover everything, on average. */
+	async calculateTotalParticipation() {
+		let total = 0;
+		for (const width of (await this.getParticipations()).values()) {
+			total += width;
+		}
+		return total;
 	}
 
 	async calculateCoverage(properties?: {
@@ -33243,7 +33247,6 @@ export class SharedLog<
 					return false;
 				}
 
-				const peers = this.replicationIndex;
 				const usedMemory = await this.getMemoryUsage();
 				if (!isCurrent()) return false;
 				if (profileDetails) {
@@ -33278,18 +33281,17 @@ export class SharedLog<
 					if (!isCurrent()) return false;
 				}
 
-				const peersSize = (await peers.getSize()) || 1;
+				const participations = await this.getParticipations();
 				if (!isCurrent()) return false;
-				const totalParticipation = await this.calculateTotalParticipation();
-				if (!isCurrent()) return false;
+				participations.delete(dynamicRange.hash);
+				const others = [...participations.values()];
 
 				const cpuUsage = this.cpuUsage?.value();
 				const stepStartedAt = syncProfileStart(profile);
 				const newFactor = this.replicationController.step({
+					width: dynamicRange.widthNormalized,
+					others,
 					memoryUsage: usedMemory,
-					currentFactor: dynamicRange.widthNormalized,
-					totalFactor: totalParticipation, // TODO use this._totalParticipation when flakiness is fixed
-					peerCount: peersSize,
 					cpuUsage,
 				});
 				if (profileDetails) {
@@ -33297,8 +33299,11 @@ export class SharedLog<
 					profileDetails.stepMs = syncProfileStart(profile) - stepStartedAt;
 					profileDetails.currentFactor = dynamicRange.widthNormalized;
 					profileDetails.proposedFactor = newFactor;
-					profileDetails.totalFactor = totalParticipation;
-					profileDetails.controllerPeerCount = peersSize;
+					profileDetails.totalFactor = others.reduce(
+						(total, width) => total + width,
+						dynamicRange.widthNormalized,
+					);
+					profileDetails.controllerPeerCount = others.length + 1;
 					profileDetails.cpuUsage = cpuUsage;
 				}
 
@@ -33312,16 +33317,9 @@ export class SharedLog<
 						RECALCULATE_PARTICIPATION_RELATIVE_DENOMINATOR_FLOOR,
 					);
 
-				let minRelativeChange = RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE;
-				if (this.replicationController.maxMemoryLimit != null) {
-					minRelativeChange =
-						RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_MEMORY_LIMIT;
-				} else if (this.replicationController.maxCPUUsage != null) {
-					minRelativeChange =
-						RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_CPU_LIMIT;
-				}
-
-				if (relativeDifference > minRelativeChange) {
+				if (
+					relativeDifference > RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE
+				) {
 					// TODO can not reuse old range, since it will (potentially) affect the index because of sideeffects
 					dynamicRange = new this.indexableDomain.constructorRange({
 						offset: dynamicRange.start1,

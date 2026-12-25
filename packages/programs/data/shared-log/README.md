@@ -101,7 +101,7 @@ This API is advisory telemetry. It is not persisted, sent over the replication
 protocol, forwarded by the canonical SharedLog proxy, or used to make placement,
 repair, and pruning decisions.
 
-`replicate.limits.storage` remains a **soft objective** for the adaptive PID
+`replicate.limits.storage` remains a **soft objective** for the adaptive
 controller, not a hard storage quota. Coverage pressure, discrete entry sizes,
 and delayed pruning can make actual use exceed the configured value. The
 `storage-objective-exceeded` reason reports that condition; it does not enforce
@@ -136,9 +136,9 @@ plane without putting application identifiers into these summaries.
   `storageUsedBytes`, `storageObjectiveBytes`, `currentFactor`, `totalFactor`,
   `controllerPeerCount`, and `cpuUsage`, plus `proposedFactor`.
   Storage is local block-store usage, not process RSS; the objective is soft.
-  `controllerPeerCount` is the controller's existing replication-index size
-  input, not a new count of distinct peers. Outcomes distinguish `idle-deferred`,
-  `unchanged`, `apply-settled`, `not-permitted`, `stale`, and `error`.
+  `controllerPeerCount` is how many devices replicate, including this one.
+  Outcomes distinguish `idle-deferred`, `unchanged`, `apply-settled`,
+  `not-permitted`, `stale`, and `error`.
   `apply-settled` only means the awaited update returned: a lower authorization
   check can decline it and still settle. It does not prove that the proposed
   factor was applied, and profiling adds no authorization checks to verify that.
