@@ -17,6 +17,7 @@ import type { SQLiteIndex } from "../src/engine.js";
 import {
 	AFTER_CURSOR_ALIAS,
 	type BindableValue,
+	type ChildRows,
 	KeyQueryParameter,
 	type KeyTermType,
 	KeyTypeMismatchError,
@@ -33,9 +34,9 @@ import {
 	convertSearchRequestToQuery,
 	convertToSQLType,
 	encodeKeyList,
+	getRowReader,
 	getTablePrefixedField,
 	keyListSubquery,
-	resolveInstanceFromValue,
 	sortTermAlias,
 	u64ToI64,
 } from "../src/schema.js";
@@ -848,15 +849,12 @@ const onePerKey = (keys: string[]) => {
 	});
 };
 
-const decode = (store: Store, table: Table, row: Row, shape?: Shape) =>
-	resolveInstanceFromValue(
-		row,
-		store.tables,
-		table,
-		store["resolveDependencies"].bind(store),
-		true,
-		shape,
-	);
+const decode = async (store: Store, table: Table, row: Row, shape?: Shape) => {
+	const missing: ChildRows[] = [];
+	const value = getRowReader(table, store.tables, shape)(row, missing);
+	await store["readChildRows"](missing);
+	return value;
+};
 
 const tableOf = (store: Store, row: Row) =>
 	store.rootTables[Number(row[ROOT_ORDINAL_ALIAS] ?? 0)];

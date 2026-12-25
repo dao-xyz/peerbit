@@ -25,10 +25,12 @@ import {
 } from "./query-planner.js";
 import {
 	type BindableValue,
+	type ChildRows,
 	MissingFieldError,
 	PARENT_TABLE_ID,
 	PRIMARY_KEY_ALIAS,
 	ROOT_ORDINAL_ALIAS,
+	type RowReader,
 	type Table,
 	asSortArray,
 	bindKeyQuery,
@@ -48,11 +50,11 @@ import {
 	escapeColumnName,
 	generateSelectQuery,
 	getInlineTableFieldName,
+	getRowReader,
 	getSQLTable,
 	getTablePrefixedField,
 	insert,
 	primaryKeyEncoding,
-	resolveInstanceFromValue,
 	resolveTable,
 	selectAllFieldsFromTable,
 	selectChildren,
@@ -977,17 +979,21 @@ export class SQLiteIndex<T extends Record<string, any>>
 		}
 	}
 
-	private async resolveDependencies(
-		parentId: any,
-		table: Table,
-	): Promise<any[]> {
-		const stmt = await this.getOrPrepareStatement(
-			resolveChildrenStatement(table),
-			selectChildren(table),
-		);
-		const results = await stmt.all([parentId]);
-		await stmt.reset?.();
-		return results;
+	/** Fetches and reads child rows, and then the ones that these do not hold. */
+	private async readChildRows(missing: ChildRows[]): Promise<void> {
+		while (missing.length > 0) {
+			await Promise.all(
+				missing.splice(0).map(async ({ parentId, table, read }) => {
+					const stmt = await this.getOrPrepareStatement(
+						resolveChildrenStatement(table),
+						selectChildren(table),
+					);
+					const rows = await stmt.all([parentId]);
+					await stmt.reset?.();
+					read(rows);
+				}),
+			);
+		}
 	}
 
 	private async getOrPrepareStatement(key: string, sql: string) {
@@ -1027,17 +1033,14 @@ export class SQLiteIndex<T extends Record<string, any>>
 			) {
 				continue;
 			}
-			return {
-				value: (await resolveInstanceFromValue(
-					rows,
-					this.tables,
-					table,
-					this.resolveDependencies.bind(this),
-					true,
-					options?.shape,
-				)) as unknown as T,
-				id,
-			};
+			const missing: ChildRows[] = [];
+			const value: T = getRowReader(
+				table,
+				this.tables,
+				options?.shape,
+			)(rows, missing);
+			await this.readChildRows(missing);
+			return { value, id };
 		}
 		return undefined;
 	}
@@ -1703,33 +1706,32 @@ export class SQLiteIndex<T extends Record<string, any>>
 		});
 		const keyOf = (key: StoredKey) => keyString(identity.value(key.t, key.pk));
 
+		const readers: RowReader[] = [];
 		const hydrate = async (
 			rows: { k: string; row: Record<string, any>; key: StoredKey }[],
 		): Promise<Keyed[]> => {
-			const results = await Promise.all(
-				rows.map(async ({ k, row, key }) => {
-					const table = this._rootTables[key.t];
-					return {
-						k,
-						result: {
-							value: await resolveInstanceFromValue<T, S>(
-								row,
-								this.tables,
-								table,
-								this.resolveDependencies.bind(this),
-								true,
-								shape,
+			const missing: ChildRows[] = [];
+			const results = rows.map(({ k, row, key }) => {
+				const table = this._rootTables[key.t];
+				const read = (readers[key.t] ??= getRowReader(
+					table,
+					this.tables,
+					shape,
+				));
+				return {
+					k,
+					result: {
+						value: read(row, missing),
+						id: types.toId(
+							convertFromSQLType(
+								key.pk as string | number | bigint | Uint8Array,
+								table.primaryField!.from!.type,
 							),
-							id: types.toId(
-								convertFromSQLType(
-									key.pk as string | number | bigint | Uint8Array,
-									table.primaryField!.from!.type,
-								),
-							),
-						},
-					};
-				}),
-			);
+						),
+					},
+				};
+			});
+			await this.readChildRows(missing);
 			if (explicitlyClosed) {
 				throw ITERATOR_CLOSED;
 			}
