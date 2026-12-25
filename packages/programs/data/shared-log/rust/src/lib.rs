@@ -1,5 +1,6 @@
 use indexmap::{IndexMap, IndexSet};
 use js_sys::{Array, BigUint64Array, Uint8Array};
+use peerbit_wasm_allocator as _;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::btree_map::Range as BTreeMapRange;

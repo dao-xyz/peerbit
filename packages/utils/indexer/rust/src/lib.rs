@@ -13,6 +13,7 @@ use peerbit_indexer_core::schema::{
     extract_encoded_document_fields_from_parts as extract_core_encoded_document_fields_from_parts,
     NativeSchemaIr as CoreNativeSchemaIr,
 };
+use peerbit_wasm_allocator as _;
 use wasm_bindgen::prelude::*;
 
 pub use peerbit_indexer_core::{planner, storage};

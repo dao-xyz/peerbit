@@ -149,8 +149,13 @@ dependencies = [
  "indexmap",
  "js-sys",
  "peerbit_indexer_core",
+ "peerbit_wasm_allocator",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "peerbit_wasm_allocator"
+version = "0.0.0"
 
 [[package]]
 name = "pin-project-lite"
