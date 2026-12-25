@@ -14,7 +14,6 @@ import {
 } from "@peerbit/indexer-interface";
 import { expect } from "chai";
 import type { SQLiteIndex } from "../src/engine.js";
-import { PlannableQuery } from "../src/query-planner.js";
 import {
 	AFTER_CURSOR_ALIAS,
 	type BindableValue,
@@ -460,9 +459,10 @@ const run = async (
 };
 
 const planner = (store: Store, request: Request) =>
-	store.planner.scope(
-		new PlannableQuery({ query: request.query, sort: request.sort }),
-	);
+	store.planner.scope({
+		query: request.query,
+		sort: request.sort ? [request.sort].flat() : [],
+	});
 
 const hex = (bytes: Uint8Array) =>
 	Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -2073,9 +2073,10 @@ describe("key statements", () => {
 						).to.be.false;
 						expect(
 							plan.some((detail) =>
-								new RegExp(`^SEARCH ${root} USING .*\\((id|rowid)=\\?`).test(
-									detail,
-								),
+								// An index ends at the primary key, so it can seek one too.
+								new RegExp(
+									`^SEARCH ${root} USING .*\\((rank=\\? AND )?(id|rowid)=\\?`,
+								).test(detail),
 							),
 							at,
 						).to.be.true;

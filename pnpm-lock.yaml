@@ -2816,9 +2816,6 @@ importers:
       '@peerbit/indexer-interface':
         specifier: workspace:*
         version: link:../interface
-      '@peerbit/time':
-        specifier: workspace:*
-        version: link:../../time
       '@sqlite.org/sqlite-wasm':
         specifier: ^3.51.1-build2
         version: 3.51.1-build2
@@ -2844,6 +2841,9 @@ importers:
       '@peerbit/indexer-tests':
         specifier: workspace:*
         version: link:../tests
+      '@peerbit/time':
+        specifier: workspace:*
+        version: link:../../time
       '@types/better-sqlite3':
         specifier: ^7.6.13
         version: 7.6.13

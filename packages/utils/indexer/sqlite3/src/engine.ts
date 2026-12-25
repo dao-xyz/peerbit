@@ -18,7 +18,7 @@ import {
 	type ChangeJournalReader,
 } from "./change-journal.js";
 import {
-	PlannableQuery,
+	type PlannableQuery,
 	type PlanningSession,
 	QueryPlanner,
 	createIndexKey,
@@ -30,6 +30,7 @@ import {
 	PRIMARY_KEY_ALIAS,
 	ROOT_ORDINAL_ALIAS,
 	type Table,
+	asSortArray,
 	bindKeyQuery,
 	buildJoin,
 	coerceLocalQueries,
@@ -1524,10 +1525,10 @@ export class SQLiteIndex<T extends Record<string, any>>
 		// rows that an earlier call returned or `markYielded` named (Y), and one
 		// row per primary key value (the first in K order).
 		const shape = options?.shape;
-		const normalizedQuery = new PlannableQuery({
+		const normalizedQuery: PlannableQuery = {
 			query: coerceLocalQueries(request?.query),
-			sort: coerceLocalSorts(request?.sort),
-		});
+			sort: asSortArray(coerceLocalSorts(request?.sort)),
+		};
 		const identity = new KeyIdentity(this._rootTables);
 		const requestId = uuid();
 
@@ -1689,7 +1690,7 @@ export class SQLiteIndex<T extends Record<string, any>>
 		): Promise<Record<string, any>[]> => {
 			const bound = bindKeyQuery(statement.bindable, values);
 			const prepared = await prepare(statement);
-			const rows = await current.scope.perform(async () => prepared.all(bound));
+			const rows = await prepared.all(bound);
 			if (explicitlyClosed) {
 				throw ITERATOR_CLOSED;
 			}
@@ -2368,9 +2369,7 @@ export class SQLiteIndex<T extends Record<string, any>>
 					if (explicitlyClosed) {
 						return [];
 					}
-					const rows: Record<string, any>[] = await scope.perform(async () =>
-						statement.all(bindable),
-					);
+					const rows: Record<string, any>[] = await statement.all(bindable);
 					if (explicitlyClosed) {
 						return [];
 					}
@@ -2618,28 +2617,24 @@ export class SQLiteIndex<T extends Record<string, any>>
 		// nested acquisition while this operation already owns that admission.
 		const planned: Array<{
 			bindable: any[];
-			planningScope: ReturnType<QueryPlanner["scope"]>;
 			sql: string;
 			table: Table;
 		}> = [];
 		let lastError: Error | undefined = undefined;
 		for (const table of this._rootTables) {
 			try {
-				const planningScope = this.planner.scope(
-					new PlannableQuery({
-						query: coerceLocalQueries(query.query),
-					}),
-				);
+				const planner = this.planner.scope({
+					query: coerceLocalQueries(query.query),
+					sort: [],
+				});
 				const { sql, bindable } = convertDeleteRequestToQuery(
 					query,
 					this.tables,
 					table,
-					{
-						planner: planningScope,
-					},
+					{ planner },
 				);
-				await planningScope.beforePrepare();
-				planned.push({ bindable, planningScope, sql, table });
+				await planner.beforePrepare();
+				planned.push({ bindable, sql, table });
 			} catch (error) {
 				if (error instanceof MissingFieldError) {
 					lastError = error;
@@ -2658,11 +2653,9 @@ export class SQLiteIndex<T extends Record<string, any>>
 
 		return this.withDatabaseIfOpen([], async () => {
 			const ret: types.IdKey[] = [];
-			for (const { bindable, planningScope, sql, table } of planned) {
+			for (const { bindable, sql, table } of planned) {
 				const stmt = await this.properties.db.prepare(sql, sql);
-				const results: any[] = await planningScope.perform(async () =>
-					stmt.all(bindable),
-				);
+				const results: any[] = await stmt.all(bindable);
 				if (this.changeJournal.recording) {
 					// `table` may be from planning before a stop() and start().
 					const journalTable = this.journalTableOf(table);
@@ -2705,7 +2698,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 
 		const planned: Array<{
 			bindable: any[];
-			planningScope: ReturnType<QueryPlanner["scope"]>;
 			sql: string;
 		}> = [];
 		let lastError: Error | undefined = undefined;
@@ -2720,21 +2712,18 @@ export class SQLiteIndex<T extends Record<string, any>>
 					continue;
 				}
 
-				const planningScope = this.planner.scope(
-					new PlannableQuery({
-						query: coerceLocalQueries(query.query),
-					}),
-				);
+				const planner = this.planner.scope({
+					query: coerceLocalQueries(query.query),
+					sort: [],
+				});
 				const { sql, bindable } = convertSumRequestToQuery(
 					query,
 					this.tables,
 					table,
-					{
-						planner: planningScope,
-					},
+					{ planner },
 				);
-				await planningScope.beforePrepare();
-				planned.push({ bindable, planningScope, sql });
+				await planner.beforePrepare();
+				planned.push({ bindable, sql });
 			} catch (error) {
 				if (error instanceof MissingFieldError) {
 					lastError = error;
@@ -2754,11 +2743,9 @@ export class SQLiteIndex<T extends Record<string, any>>
 		return this.withDatabaseIfOpen(0, async () => {
 			let ret: number | bigint | undefined = undefined;
 			let once = false;
-			for (const { bindable, planningScope, sql } of planned) {
+			for (const { bindable, sql } of planned) {
 				const stmt = await this.properties.db.prepare(sql, sql);
-				const result = await planningScope.perform(async () =>
-					stmt.get(bindable),
-				);
+				const result = await stmt.get(bindable);
 				if (result != null) {
 					const value = result.sum as number;
 					if (ret == null) {

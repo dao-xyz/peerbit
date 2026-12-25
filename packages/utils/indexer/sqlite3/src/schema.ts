@@ -2121,7 +2121,7 @@ const orderByKey = (order: OrderKey) =>
 		.map((term) => `"${term.alias}" ${SORT_DIRECTION_SQL(term.direction)}`)
 		.join(", ");
 
-const asSortArray = (sort: types.Sort[] | types.Sort | undefined) =>
+export const asSortArray = (sort: types.Sort[] | types.Sort | undefined) =>
 	sort ? (Array.isArray(sort) ? sort : [sort]) : [];
 
 /**
@@ -3009,11 +3009,12 @@ const _buildJoin = (
 			((usedColumns.length === 1 && usedColumns[0] === table.table.primary) ||
 				table.table === options?.primaryKeyTable);
 		if (options?.planner && !usesImplicitPrimaryKeyIndex) {
-			const indexKey = options.planner.resolveIndex(
+			const index = options.planner.resolveIndex(
 				table.table.name,
 				usedColumns,
+				table.table.primary || undefined,
 			);
-			indexedBy = options.planner.forceIndex ? ` INDEXED BY ${indexKey} ` : "";
+			indexedBy = index ? ` INDEXED BY ${index} ` : "";
 		} else {
 			indexedBy = "";
 		}

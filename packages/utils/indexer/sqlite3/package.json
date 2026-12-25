@@ -72,8 +72,7 @@
 		"test:node": "aegir clean && aegir test -t node",
 		"lint": "aegir lint",
 		"test:cov": "aegir test -t node --cov",
-		"bench:put-batch": "node --loader ts-node/esm ./benchmark/put-batch.ts",
-		"bench:query-planner": "node --loader ts-node/esm ./benchmark/query-planner.ts"
+		"bench:put-batch": "node --loader ts-node/esm ./benchmark/put-batch.ts"
 	},
 	"author": "Peerbit contributors",
 	"license": "MIT",
@@ -81,7 +80,6 @@
 		"@dao-xyz/borsh": "^6.0.0",
 		"@peerbit/crypto": "workspace:*",
 		"@peerbit/indexer-interface": "workspace:*",
-		"@peerbit/time": "workspace:*",
 		"@sqlite.org/sqlite-wasm": "^3.51.1-build2",
 		"better-sqlite3": "^12.5.0",
 		"libsodium-wrappers": "0.7.15",
@@ -92,6 +90,7 @@
 	"devDependencies": {
 		"@peerbit/build-assets": "workspace:*",
 		"@peerbit/indexer-tests": "workspace:*",
+		"@peerbit/time": "workspace:*",
 		"@types/better-sqlite3": "^7.6.13",
 		"esbuild": "0.28.1"
 	}
