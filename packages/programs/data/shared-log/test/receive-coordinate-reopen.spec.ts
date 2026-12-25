@@ -15,7 +15,6 @@ import { createRustPeerbitOptions } from "peerbit/rust";
 import sinon from "sinon";
 import { EntryWithRefs, ExchangeHeadsMessage } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 describe("receive admission coordinate recovery", function () {
@@ -50,7 +49,6 @@ describe("receive admission coordinate recovery", function () {
 				setup: {
 					domain: createReplicationDomainHash("u32"),
 					type: "u32" as const,
-					syncronizer: SimpleSyncronizer,
 					name: "receive-coordinate-reopen",
 				},
 			};

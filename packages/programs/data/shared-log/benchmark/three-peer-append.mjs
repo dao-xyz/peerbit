@@ -159,7 +159,7 @@ async function worker() {
 	// Keep build outputs out of the TypeScript compiler's input graph.
 	const load = (path) => import(`../dist/${path}`);
 	const { EventStore } = await load("test/utils/stores/event-store.js");
-	const { RequestPersistedEntriesV1 } = await load("src/sync/simple.js");
+	const { RequestPersistedEntriesV1 } = await load("src/sync/messages.js");
 	const {
 		EXCHANGE_HEADS_REPAIR_HINT,
 		ExchangeHeadsMessage,

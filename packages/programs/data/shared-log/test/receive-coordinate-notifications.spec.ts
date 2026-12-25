@@ -7,7 +7,6 @@ import {
 	RawExchangeHeadsMessage,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 describe("receive coordinate completion notifications", () => {
@@ -26,7 +25,6 @@ describe("receive coordinate completion notifications", () => {
 					setup: {
 						domain: createReplicationDomainHash("u32"),
 						type: "u32" as const,
-						syncronizer: SimpleSyncronizer,
 						name: "receive-coordinate-notifications",
 					},
 				};
@@ -82,10 +80,7 @@ describe("receive coordinate completion notifications", () => {
 				const coordinates = target.log.entryCoordinatesIndex;
 				const coordinateBatch = sandbox.spy(coordinates, "putBatch");
 				const coordinateSingle = sandbox.spy(coordinates, "put");
-				const hashOnly = sandbox.spy(
-					target.log.syncronizer as any,
-					"onEntryAddedHashes",
-				);
+				const added = sandbox.spy(target.log as any, "onEntryAdded");
 				const fullChange = sandbox.spy(target.log, "onChange");
 
 				await target.log.onMessage(message, {
@@ -107,16 +102,10 @@ describe("receive coordinate completion notifications", () => {
 					(await coordinates.iterate({}).all()).map(({ value }) => value.hash),
 				).to.have.members(hashes);
 				expect(target.log.log.length).to.equal(2);
-				expect(hashOnly.callCount).to.equal(observeChanges ? 0 : 1);
+				expect(added.args.map(([hash]) => hash)).to.have.members(hashes);
+				expect(coordinateBatch.calledBefore(added)).to.equal(true);
 				expect(fullChange.callCount).to.equal(observeChanges ? 1 : 0);
-				if (observeChanges) {
-					expect(observed).to.have.members(hashes);
-					expect(coordinateBatch.calledBefore(fullChange)).to.equal(true);
-				} else {
-					expect(hashOnly.firstCall.args[0]).to.have.members(hashes);
-					expect(observed).to.have.length(0);
-					expect(coordinateBatch.calledBefore(hashOnly)).to.equal(true);
-				}
+				expect(observed).to.have.members(observeChanges ? hashes : []);
 			} finally {
 				sandbox.restore();
 				await session.stop();

@@ -4,10 +4,7 @@ import { TestSession } from "@peerbit/test-utils";
 import { waitForResolved } from "@peerbit/time";
 import { expect } from "chai";
 import { v4 as uuid } from "uuid";
-import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
-import type { TestSetupConfig } from "../test/utils.js";
+import { type TestSetupConfig, testSetups } from "../test/utils.js";
 import { EventStore } from "../test/utils/stores/event-store.js";
 
 // Run with "node --loader ts-node/esm ./benchmark/partial-sync.ts"
@@ -55,27 +52,6 @@ const reset = async (session: TestSession, setup: TestSetupConfig<any>) => {
 	expect(db1.log.log.length).to.equal(syncedCount + unsyncedCount);
 	expect(db2.log.log.length).to.equal(syncedCount + unsyncedCount);
 };
-
-export const testSetups: TestSetupConfig<any>[] = [
-	{
-		domain: createReplicationDomainHash("u32"),
-		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple",
-	} /*
-		{
-			domain: createReplicationDomainHash("u64"),
-			type: "u64",
-			syncronizer: SimpleSyncronizer,
-			name: "u64-simple",
-		}, */,
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: RatelessIBLTSynchronizer,
-		name: "u64-iblt",
-	},
-];
 
 for (const setup of testSetups) {
 	let session: TestSession = await TestSession.disconnected(2, [

@@ -57,7 +57,7 @@ describe("document compatibility retirement", () => {
 
 			// The value never reached shared-log semantics: the underlying log
 			// was never opened.
-			expect((store.docs.log as any).syncronizer).to.be.undefined;
+			expect((store.docs.log as any)._repair).to.be.undefined;
 			expect((store.docs.log as any).domain).to.be.undefined;
 			// B12 stage 5: the residual compatibility field is deleted outright.
 			expect((store.docs as any).compatibility).to.be.undefined;
@@ -73,7 +73,7 @@ describe("document compatibility retirement", () => {
 		});
 		try {
 			expect((store.docs as any).compatibility).to.be.undefined;
-			expect((store.docs.log as any).syncronizer).to.exist;
+			expect((store.docs.log as any)._repair).to.exist;
 		} finally {
 			await store.close();
 		}

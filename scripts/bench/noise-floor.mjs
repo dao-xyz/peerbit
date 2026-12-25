@@ -274,18 +274,6 @@ export const p95IsJustTheMaximum = (pairs) =>
 // Same files, same order, as the suites in .github/workflows/benchmarks.yml.
 const SUITES = [
 	{
-		file: "rateless-iblt-startsync-cache.json",
-		title: "shared-log: StartSync local decoder cache",
-	},
-	{
-		file: "rateless-iblt-sender-startsync.json",
-		title: "shared-log: sender StartSync setup (onMaybeMissingEntries)",
-	},
-	{
-		file: "sync-batch-sweep.json",
-		title: "shared-log: sync catch-up batch sweep",
-	},
-	{
 		file: "pid-convergence.json",
 		title: "shared-log: PID convergence (model)",
 	},
@@ -377,8 +365,7 @@ export const parseArgs = (argv) => {
 
 // A benchmark number is usable only if a relative delta against it is defined.
 // null/NaN/Infinity/0 all arrive here from real failure modes: tinybench writes
-// `mean_ms: task.result?.mean ?? null` when a task never ran, and
-// sync-batch-sweep writes `hz: mean_ms > 0 ? 1000 / mean_ms : 0`.
+// `mean_ms: task.result?.mean ?? null` when a task never ran.
 export const classifyValue = (value) => {
 	if (value === null) return { ok: false, reason: "missing (null)" };
 	// Distinguished from null on purpose: `undefined` is what a suite row that

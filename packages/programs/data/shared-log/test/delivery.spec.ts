@@ -24,7 +24,6 @@ import {
 	type SyncProfileEvent,
 	createReplicationDomainHash,
 } from "../src/index.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/index.js";
 
 // The ack gates below resolve only if the LOCAL publish interceptor recorded the
@@ -96,7 +95,6 @@ const fanoutOnlyArgs = {
 	setup: {
 		type: "u32" as const,
 		domain: createReplicationDomainHash("u32"),
-		syncronizer: SimpleSyncronizer,
 		name: "fanout-routing",
 	},
 	sync: { rawExchangeHeads: false },
@@ -941,15 +939,13 @@ describe("append delivery options", () => {
 					const [entry] = await db1.log.log.toArray();
 					expect(entry).to.exist;
 					expect(exchangeHeadsRpcMessages).to.have.length(0);
-					expect(db1.log.syncronizer).to.be.instanceOf(SimpleSyncronizer);
-					// Fanout is paused, so this request/response exchange is the only
-					// producer of the deliberately overlapping same-entry RPC message.
-					await (
-						db1.log.syncronizer as SimpleSyncronizer<any>
-					).onMaybeMissingHashes({
-						hashes: [entry!.hash],
-						targets: [session.peers[1].identity.publicKey.hashcode()],
-					});
+					// Fanout is paused, so this is the only producer of the deliberately
+					// overlapping same-entry RPC message.
+					await logAny.pushEntryHashes(
+						session.peers[1].identity.publicKey.hashcode(),
+						[entry!.hash],
+						{},
+					);
 					await waitForResolved(async () => {
 						expect(await db2.log.log.toArray()).to.have.length(1);
 						expect(exchangeHeadsRpcMessages).to.have.length(1);

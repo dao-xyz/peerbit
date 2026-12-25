@@ -3353,50 +3353,6 @@ describe("native peerbit backbone", () => {
 		);
 		expect(batchLeaderPlan?.coordinates).to.deep.equal(leaderPlan.coordinates);
 		expect(batchLeaderPlan?.leaders).to.deep.equal(leaderPlan.leaders);
-		const requestPruneHints = backbone.planRequestPruneLeaderHints(
-			[second.entry.hash, "missing"],
-			[],
-			{
-				selfHash: "peer-a",
-				selfReplicating: true,
-				fullReplicaFallback: true,
-			},
-		)!;
-		expect(requestPruneHints.entries.get(second.entry.hash)?.gid).equal(
-			"gid-storage-committed-no-next",
-		);
-		expect(requestPruneHints.presentBlockHashes.has(second.entry.hash)).equal(
-			true,
-		);
-		expect(requestPruneHints.replicaCounts.get(second.entry.hash)).equal(1);
-		expect(requestPruneHints.localLeaderHashes.has(second.entry.hash)).equal(
-			leaderPlan.leaders.has("peer-a"),
-		);
-		expect(requestPruneHints.entries.has("missing")).equal(false);
-		const requestPruneHintColumns = backbone.planRequestPruneLeaderHintColumns(
-			[second.entry.hash, "missing"],
-			[],
-			{
-				selfHash: "peer-a",
-				selfReplicating: true,
-				fullReplicaFallback: true,
-			},
-		)!;
-		expect(requestPruneHintColumns.gids[0]).equal(
-			"gid-storage-committed-no-next",
-		);
-		expect(requestPruneHintColumns.gids[1]).equal(undefined);
-		expect([...requestPruneHintColumns.presentBlockFlags]).to.deep.equal([
-			1, 0,
-		]);
-		expect([...requestPruneHintColumns.replicaCounts]).to.deep.equal([1, 0]);
-		expect([...requestPruneHintColumns.localLeaderFlags]).to.deep.equal([
-			leaderPlan.leaders.has("peer-a") ? 1 : 0,
-			0,
-		]);
-		expect([...requestPruneHintColumns.peerHistoryRemovedFlags]).to.deep.equal([
-			1, 0,
-		]);
 		expect(
 			backbone.getGidCoordinates("gid-storage-committed-no-next", 1),
 		).to.deep.equal(leaderPlan.coordinates);
@@ -3435,37 +3391,49 @@ describe("native peerbit backbone", () => {
 		);
 		expect(assignmentPlan.coordinates).to.deep.equal(leaderPlan.coordinates);
 		expect(assignmentPlan.assignedToRangeBoundary).to.be.a("boolean");
+	});
 
-		backbone.addGidPeers("gid-storage-committed-no-next", ["peer-a"], true);
-		backbone.markEntriesKnownByPeer([second.entry.hash], "peer-a");
-		const repairPlan = backbone.planRepairDispatchForResidentEntries(
-			{
-				pendingModes: ["join-authoritative"],
-				pendingPeersByMode: new Map([
-					["join-authoritative", ["peer-a", "peer-b"]],
-				]),
-				optimisticPeersByMode: new Map([
-					[
-						"join-authoritative",
-						new Map([["gid-storage-committed-no-next", ["peer-b"]]]),
-					],
-				]),
-				fullReplicaRepairCandidates: ["peer-b"],
-				fullReplicaRepairCandidateCount: 1,
+	it("confirms a prune request only if it leads every entry", async () => {
+		const max = (1n << 64n) - 1n;
+		const backbone = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+			resolution: "u64",
+		});
+		const { entry } =
+			backbone.preparePlainCommittedNoNextStorageAppendTransaction({
+				wallTime: 1n,
+				gid: "gid",
+				payloadData: new Uint8Array([1]),
+				replicas: 1,
 				selfHash: "peer-a",
-			},
-			{
+			});
+		const plan = (hashes: string[], omitGids?: boolean) =>
+			backbone.planRequestPruneAllConfirmed(hashes, {
 				selfHash: "peer-a",
 				selfReplicating: true,
-				fullReplicaFallback: true,
-			},
-		);
-		expect(repairPlan.get("join-authoritative")?.get("peer-a")).equal(
-			undefined,
-		);
-		expect(repairPlan.get("join-authoritative")?.get("peer-b")).to.deep.equal([
-			second.entry.hash,
-		]);
+				omitGids,
+			});
+		for (const omitGids of [false, true]) {
+			expect(plan([entry.hash], omitGids)).to.be.undefined;
+		}
+		backbone.putRange({
+			id: "range-a",
+			hash: "peer-a",
+			timestamp: 0,
+			start1: 0n,
+			end1: max,
+			start2: 0n,
+			end2: max,
+			width: max,
+			mode: 0,
+		});
+		expect(plan([entry.hash])).to.deep.equal({ gids: ["gid"] });
+		expect(plan([entry.hash], true)).to.deep.equal({ gids: [] });
+		for (const omitGids of [false, true]) {
+			expect(plan([entry.hash, "missing"], omitGids)).to.be.undefined;
+		}
 	});
 
 	it("exposes committed no-next storage append loop counters", async () => {

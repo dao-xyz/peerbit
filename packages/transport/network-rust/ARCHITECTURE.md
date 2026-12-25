@@ -225,7 +225,7 @@ The outbound mirror of 2.4 (`sync_send.rs` in the native-backbone module):
 ```
 SharedLog send sites                      what stays in JS: hash strings +
     │                                     per-head gid references (the plan)
-    ├─ bulk sync responses (SimpleSyncronizer, capability-gated per request
+    ├─ requested entries (`Repair`, `RequestPersistedEntriesV1`; capability-gated per request
     │  as before) and repair pushes
     └─ live append gossip: per-peer raw capability is advertised ONCE via
        SyncCapabilitiesMessage([0,10]) during the subscribe flow; silent

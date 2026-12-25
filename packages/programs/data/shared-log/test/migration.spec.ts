@@ -16,7 +16,6 @@ import {
 	StoppedReplicationInfoV2Message,
 } from "../src/replication.js";
 import { Replicator } from "../src/role.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 describe(`migration-8-9`, function () {
@@ -197,9 +196,8 @@ describe(`migration-8-9`, function () {
 		expect(fakeOldV2Messages).to.be.greaterThan(0);
 	});
 
-	it("default open uses iblt u64", async () => {
+	it("default open uses u64", async () => {
 		await setup();
-		expect(db1.log.syncronizer).to.be.instanceOf(RatelessIBLTSynchronizer);
 		expect(db1.log.domain.resolution).to.equal("u64");
 	});
 });

@@ -113,47 +113,6 @@ type LeaderGidHashBatchInput = LeaderGidBatchInput & {
 	hash: string;
 };
 
-type RepairDispatchBatchEntry = {
-	hash: string;
-	gid: string;
-	requestedReplicas: number;
-	currentLeaders: Iterable<string>;
-	knownGidPeers?: Iterable<string>;
-	knownEntryPeers?: Iterable<string>;
-};
-
-type RepairDispatchEntryPlanBatchEntry = {
-	hash: string;
-	gid: string;
-	requestedReplicas: number;
-	coordinates: Iterable<bigint | number | string>;
-	knownGidPeers?: Iterable<string>;
-	knownEntryPeers?: Iterable<string>;
-};
-
-type RepairDispatchPlanInput = {
-	entries: Iterable<RepairDispatchBatchEntry>;
-	pendingModes: Iterable<string>;
-	pendingPeersByMode: ReadonlyMap<string, Iterable<string>>;
-	optimisticPeersByMode?: ReadonlyMap<
-		string,
-		ReadonlyMap<string, Iterable<string>>
-	>;
-	fullReplicaRepairCandidates?: Iterable<string>;
-	fullReplicaRepairCandidateCount: number;
-	selfHash: string;
-};
-
-type RepairDispatchEntryPlanInput = Omit<RepairDispatchPlanInput, "entries"> & {
-	entries: Iterable<RepairDispatchEntryPlanBatchEntry>;
-};
-type ResidentRepairDispatchPlanInput = Omit<
-	RepairDispatchEntryPlanInput,
-	"entries"
->;
-
-type RepairDispatchPlan = Map<string, Map<string, string[]>>;
-
 type NativeRangePlannerHandle = {
 	len: () => number;
 	clear: () => void;
@@ -262,41 +221,6 @@ type NativeRangePlannerHandle = {
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
 	) => string[];
-	plan_repair_dispatch: (
-		entryHashes: string[],
-		entryGids: string[],
-		entryRequestedReplicas: number[],
-		currentLeaderBatches: string[][],
-		knownGidPeerBatches: string[][],
-		knownEntryPeerBatches: string[][],
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticPeersByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		selfHash: string,
-	) => unknown[];
-	plan_repair_dispatch_for_entries: (
-		entryHashes: string[],
-		entryGids: string[],
-		entryRequestedReplicas: number[],
-		entryCoordinateBatches: string[][],
-		knownGidPeerBatches: string[][],
-		knownEntryPeerBatches: string[][],
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticPeersByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
 	get_full_replica_leaders: (
 		replicas: number,
 		roleAgeMs: number,
@@ -409,15 +333,6 @@ type NativeSharedLogStateHandle = {
 	) => number;
 	delete_entry_coordinates_batch: (hashes: string[]) => void;
 	clear_entry_coordinates: () => void;
-	add_gid_peers: (gid: string, peers: string[], reset: boolean) => number;
-	remove_gid_peer: (peer: string, gid?: string) => void;
-	remove_gid_peers?: (peer: string, gids: string[]) => void;
-	delete_gid_peers: (gid: string) => boolean;
-	clear_gid_peers: () => void;
-	mark_entries_known_by_peer: (hashes: string[], peer: string) => void;
-	remove_entries_known_by_peer: (hashes: string[], peer: string) => void;
-	remove_peer_from_entry_known_peers: (peer: string) => void;
-	clear_entry_known_peers: () => void;
 	plan_entry_leaders_for_gid: NativeRangePlannerHandle["plan_leaders_for_gid"];
 	plan_entry_assignment_for_gid: (
 		gid: string,
@@ -593,41 +508,6 @@ type NativeSharedLogStateHandle = {
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
 	) => [unknown[], unknown[], boolean, boolean, unknown[]][];
-	plan_repair_dispatch_for_entries: (
-		entryHashes: string[],
-		entryGids: string[],
-		entryRequestedReplicas: number[],
-		entryCoordinateBatches: string[][],
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticPeersByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_repair_dispatch_for_resident_entries: (
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticGidsByMode: string[][],
-		optimisticPeersByGidByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
 };
 
 type WasmModule = {
@@ -779,20 +659,6 @@ const findLeaderArguments = (
 	options?.fullReplicaFallback === true,
 	options?.includeStrictFullReplica !== false,
 ];
-
-const rowsToRepairDispatchPlan = (rows: unknown[]): RepairDispatchPlan => {
-	const plan: RepairDispatchPlan = new Map();
-	for (const row of rows) {
-		const [mode, target, hashes] = row as [string, string, string[]];
-		let targets = plan.get(mode);
-		if (!targets) {
-			targets = new Map();
-			plan.set(mode, targets);
-		}
-		targets.set(target, hashes);
-	}
-	return plan;
-};
 
 const samplesToRows = (leaders: ReadonlyMap<string, LeaderSample>): unknown[] =>
 	[...leaders].map(([hash, sample]) => [hash, sample.intersecting]);
@@ -1001,80 +867,6 @@ export class SharedLogRangePlanner {
 				...findLeaderArguments(options),
 			),
 		);
-	}
-
-	planRepairDispatchBatch(input: RepairDispatchPlanInput): RepairDispatchPlan {
-		const entries = [...input.entries];
-		const pendingModes = [...input.pendingModes];
-		const rows = this.native.plan_repair_dispatch(
-			entries.map((entry) => entry.hash),
-			entries.map((entry) => entry.gid),
-			entries.map((entry) => entry.requestedReplicas),
-			entries.map((entry) => [...entry.currentLeaders]),
-			entries.map((entry) =>
-				entry.knownGidPeers ? [...entry.knownGidPeers] : [],
-			),
-			entries.map((entry) =>
-				entry.knownEntryPeers ? [...entry.knownEntryPeers] : [],
-			),
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			pendingModes.map((mode) => {
-				const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-				return entries.map((entry) => [
-					...(optimisticByGid?.get(entry.gid) ?? []),
-				]);
-			}),
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			input.selfHash,
-		);
-
-		return rowsToRepairDispatchPlan(rows);
-	}
-
-	planRepairDispatchForEntries(
-		input: RepairDispatchEntryPlanInput,
-		options?: FindLeaderOptions,
-	): RepairDispatchPlan {
-		const entries = [...input.entries];
-		const pendingModes = [...input.pendingModes];
-		const rows = this.native.plan_repair_dispatch_for_entries(
-			entries.map((entry) => entry.hash),
-			entries.map((entry) => entry.gid),
-			entries.map((entry) => entry.requestedReplicas),
-			entries.map((entry) => [...entry.coordinates].map(asIntegerString)),
-			entries.map((entry) =>
-				entry.knownGidPeers ? [...entry.knownGidPeers] : [],
-			),
-			entries.map((entry) =>
-				entry.knownEntryPeers ? [...entry.knownEntryPeers] : [],
-			),
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			pendingModes.map((mode) => {
-				const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-				return entries.map((entry) => [
-					...(optimisticByGid?.get(entry.gid) ?? []),
-				]);
-			}),
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-
-		return rowsToRepairDispatchPlan(rows);
 	}
 
 	getFullReplicaLeaders(
@@ -1461,49 +1253,6 @@ export class SharedLogNativeState {
 		this.native.clear_entry_coordinates();
 	}
 
-	addGidPeers(gid: string, peers: Iterable<string>, reset = false): number {
-		return this.native.add_gid_peers(gid, [...peers], reset);
-	}
-
-	removeGidPeer(peer: string, gid?: string): void {
-		this.native.remove_gid_peer(peer, gid);
-	}
-
-	removeGidPeers(peer: string, gids: Iterable<string>): void {
-		const gidArray = iterableToArray(gids);
-		if (this.native.remove_gid_peers) {
-			this.native.remove_gid_peers(peer, gidArray);
-			return;
-		}
-		for (const gid of gidArray) {
-			this.native.remove_gid_peer(peer, gid);
-		}
-	}
-
-	deleteGidPeers(gid: string): boolean {
-		return this.native.delete_gid_peers(gid);
-	}
-
-	clearGidPeers(): void {
-		this.native.clear_gid_peers();
-	}
-
-	markEntriesKnownByPeer(hashes: Iterable<string>, peer: string): void {
-		this.native.mark_entries_known_by_peer([...hashes], peer);
-	}
-
-	removeEntriesKnownByPeer(hashes: Iterable<string>, peer: string): void {
-		this.native.remove_entries_known_by_peer([...hashes], peer);
-	}
-
-	removePeerFromEntryKnownPeers(peer: string): void {
-		this.native.remove_peer_from_entry_known_peers(peer);
-	}
-
-	clearEntryKnownPeers(): void {
-		this.native.clear_entry_known_peers();
-	}
-
 	planLeadersForGid(
 		gid: string,
 		replicas: number,
@@ -1867,79 +1616,6 @@ export class SharedLogNativeState {
 				),
 			}),
 		);
-	}
-
-	planRepairDispatchForEntries(
-		input: RepairDispatchEntryPlanInput,
-		options?: FindLeaderOptions,
-	): RepairDispatchPlan {
-		const entries = [...input.entries];
-		const pendingModes = [...input.pendingModes];
-		const rows = this.native.plan_repair_dispatch_for_entries(
-			entries.map((entry) => entry.hash),
-			entries.map((entry) => entry.gid),
-			entries.map((entry) => entry.requestedReplicas),
-			entries.map((entry) => [...entry.coordinates].map(asIntegerString)),
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			pendingModes.map((mode) => {
-				const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-				return entries.map((entry) => [
-					...(optimisticByGid?.get(entry.gid) ?? []),
-				]);
-			}),
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-		return rowsToRepairDispatchPlan(rows);
-	}
-
-	planRepairDispatchForResidentEntries(
-		input: ResidentRepairDispatchPlanInput,
-		options?: FindLeaderOptions,
-	): RepairDispatchPlan {
-		const pendingModes = [...input.pendingModes];
-		const optimisticGidsByMode: string[][] = [];
-		const optimisticPeersByGidByMode: string[][][] = [];
-		for (const mode of pendingModes) {
-			const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-			const gids: string[] = [];
-			const peersByGid: string[][] = [];
-			if (optimisticByGid) {
-				for (const [gid, peers] of optimisticByGid) {
-					gids.push(gid);
-					peersByGid.push([...peers]);
-				}
-			}
-			optimisticGidsByMode.push(gids);
-			optimisticPeersByGidByMode.push(peersByGid);
-		}
-
-		const rows = this.native.plan_repair_dispatch_for_resident_entries(
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			optimisticGidsByMode,
-			optimisticPeersByGidByMode,
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-		return rowsToRepairDispatchPlan(rows);
 	}
 }
 

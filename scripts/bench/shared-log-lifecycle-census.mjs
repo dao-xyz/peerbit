@@ -162,10 +162,7 @@ const collectState = async ({
 		gidHistoryUntrackedLiveRows: liveGids
 			? [...liveGids].filter((gid) => !gidHistory.has(gid)).length
 			: null,
-		knownPeerRows: optionalSize(log._entryKnownPeers),
-		knownPeerEdges: mapEdges(log._entryKnownPeers),
-		knownPeerObservedRows: optionalSize(log._entryKnownPeerObservedAt),
-		knownPeerObservedEdges: mapEdges(log._entryKnownPeerObservedAt),
+		expectedConfirmations: log._expectedConfirmations.size,
 		gidCleanupHighWater: cleanup?.highWater ?? 0,
 		...collectLifecycleDebt(log, backbone).values,
 		probe: {
@@ -264,10 +261,7 @@ const validateState = ({
 		"unexpectedDocumentRows",
 		"missingDocumentRows",
 		"duplicateDocumentRows",
-		"knownPeerRows",
-		"knownPeerEdges",
-		"knownPeerObservedRows",
-		"knownPeerObservedEdges",
+		"expectedConfirmations",
 		"pendingGidCleanup",
 		"pendingIHave",
 		"pendingIHaveCallbacks",

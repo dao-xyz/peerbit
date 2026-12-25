@@ -1,5 +1,4 @@
 import type { RemoteBlocks } from "@peerbit/blocks";
-import type { Cache } from "@peerbit/cache";
 import {
 	Compare,
 	type DeleteOptions,
@@ -264,7 +263,7 @@ export const combineCoordinateDeleteHashes = (
  * Host dependencies of the moved methods, every one a LATE-BOUND closure into
  * the live SharedLog instance: `_nativeBackbone`, `_nativeRangePlanner`,
  * `_nativeSharedLogState`, the coordinate index, `remoteBlocks`,
- * `coordinateToHash`, `timeUntilRoleMaturity`, and the durability/drop flags
+ * `timeUntilRoleMaturity`, and the durability/drop flags
  * are all re-assigned across open/close/drop cycles, so nothing may be
  * captured by value; the ownership-lifecycle helpers stay host methods so
  * sinon spies and the fold onto InstanceLifecycle keep working. Prepared-join
@@ -287,7 +286,6 @@ export interface CoordinatePersistenceDeps<R extends "u32" | "u64"> {
 	remoteBlocks(): RemoteBlocks | undefined;
 	domain(): ReplicationDomain<any, any, R>;
 	indexableDomain(): IndexableDomain<R>;
-	coordinateToHash(): Cache<string>;
 	timeUntilRoleMaturity(): number;
 	getEntryGid(entry: ShallowOrFullEntry<any> | EntryReplicated<R>): string;
 	getEntryNext(entry: ShallowOrFullEntry<any> | EntryReplicated<R>): string[];
@@ -450,7 +448,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			backbone: this.deps.nativeBackbone(),
 			persistence: this._nativeBackboneCoordinatePersistence,
 			resident: this._residentEntryCoordinatesByHash,
-			coordinateToHash: this.deps.coordinateToHash(),
 		};
 	}
 
@@ -914,7 +911,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 	): Promise<Set<string>> {
 		const mirrorStartedAt = syncProfileStart(profile);
 		const persistedHashes = new Set<string>();
-		const coordinateToHashRows: [NumberFromType<R>, string][] = [];
 		let deleteCount = 0;
 		for (const { item, prepared, fields, deleteHashes } of batch.rows) {
 			persistedHashes.add(item.entry.hash);
@@ -926,16 +922,12 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				this._residentEntryCoordinatesByHash?.delete(deletedHash);
 				deleteCount++;
 			}
-			for (const coordinate of item.coordinates) {
-				coordinateToHashRows.push([coordinate, item.entry.hash]);
-			}
 		}
-		this.deps.coordinateToHash().addMany(coordinateToHashRows);
 		emitSyncProfileDuration(profile, mirrorStartedAt, {
 			name: "sharedLog.receive.coordinateResidentMirror",
 			component: "shared-log",
 			entries: batch.rows.length,
-			count: coordinateToHashRows.length,
+			count: batch.rows.length,
 			messages: 1,
 			details: { deletes: deleteCount },
 		});
@@ -1903,10 +1895,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				current.resident.delete(nextHash);
 			}
 		}
-
-		for (const coordinate of properties.coordinates) {
-			current.coordinateToHash.add(coordinate, properties.hash);
-		}
 	}
 
 	persistPreparedCoordinateNativeTransaction(
@@ -2002,9 +1990,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 					this._residentEntryCoordinatesByHash.delete(nextHash);
 				}
 			}
-			for (const coordinate of properties.coordinates) {
-				this.deps.coordinateToHash().add(coordinate, properties.hash);
-			}
 			return true;
 		};
 		return mapMaybePromise(putResult, finish);
@@ -2060,9 +2045,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				for (const deletedHash of properties.deleteHashes) {
 					this._residentEntryCoordinatesByHash.delete(deletedHash);
 				}
-			}
-			for (const coordinate of properties.coordinates) {
-				this.deps.coordinateToHash().add(coordinate, properties.hash);
 			}
 			if (this._nativeBackboneCoordinatePersistence) {
 				const flushed = this.flushNativeBackboneCoordinateJournalOnAppend();
@@ -2674,9 +2656,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				for (const nextHash of deleteHashes(write)) {
 					current.resident.delete(nextHash);
 				}
-			}
-			for (const coordinate of write.coordinates) {
-				current.coordinateToHash.add(coordinate, write.hash);
 			}
 		}
 

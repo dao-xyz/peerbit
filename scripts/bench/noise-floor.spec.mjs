@@ -422,15 +422,15 @@ test("a missing, empty, unparseable or task-less suite file is blocking, not ski
 					writeSuite(
 						root,
 						run,
-						"sync-batch-sweep.json",
+						"document-put.json",
 						suite(task("batch 256", meanMs)),
 					);
 			}
 			if (broken.body !== undefined)
-				writeSuite(root, "run-3", "sync-batch-sweep.json", broken.body);
+				writeSuite(root, "run-3", "document-put.json", broken.body);
 
 			const report = analyze({ resultsDir: root, minRuns: 3 });
-			const sweep = findSuite(report, "sync-batch-sweep.json");
+			const sweep = findSuite(report, "document-put.json");
 			assert.equal(report.trustworthy, false, broken.label);
 			assert.equal(sweep.status, "partial", broken.label);
 			assert.deepEqual(sweep.presentIn, ["run-1", "run-2"], broken.label);
@@ -439,7 +439,7 @@ test("a missing, empty, unparseable or task-less suite file is blocking, not ski
 			const problem = report.problems.find(
 				(entry) =>
 					entry.code === "suite-missing-in-run" &&
-					entry.suite === "sync-batch-sweep.json",
+					entry.suite === "document-put.json",
 			);
 			assert.ok(problem, broken.label);
 			assert.equal(problem.severity, "blocking", broken.label);
@@ -447,7 +447,7 @@ test("a missing, empty, unparseable or task-less suite file is blocking, not ski
 			assert.equal(problem.reason, broken.reason, broken.label);
 
 			// The surviving runs must not be quietly promoted to a full sample.
-			const batch = findTask(report, "sync-batch-sweep.json", "batch 256");
+			const batch = findTask(report, "document-put.json", "batch 256");
 			assert.equal(batch.n, 2, broken.label);
 			assert.equal(batch.complete, false, broken.label);
 			assert.match(
@@ -677,7 +677,7 @@ test("suites nobody collected warn; unknown files in a run warn; neither blocks"
 		])
 			writeSuite(root, run, "pid-convergence.json", suite(task("T", meanMs)));
 		fs.writeFileSync(
-			path.join(root, "run-2", "rateless-iblt-startsync-cach.json"),
+			path.join(root, "run-2", "document-putt.json"),
 			"{}",
 		);
 
@@ -693,19 +693,19 @@ test("suites nobody collected warn; unknown files in a run warn; neither blocks"
 		);
 		assert.equal(report.trustworthy, true);
 		assert.equal(report.suitesCollected, 1);
-		assert.equal(report.suitesKnown, 7);
+		assert.equal(report.suitesKnown, 4);
 		assert.equal(
 			report.problems.filter(
 				(problem) => problem.code === "suite-not-collected",
 			).length,
-			6,
+			3,
 		);
 		const unknown = report.problems.find(
 			(problem) => problem.code === "unrecognized-file",
 		);
 		assert.equal(unknown.severity, "warning");
-		assert.match(unknown.message, /rateless-iblt-startsync-cach\.json/);
-		assert.match(stdout, /Suites collected: 1\/7/);
+		assert.match(unknown.message, /document-putt\.json/);
+		assert.match(stdout, /Suites collected: 1\/4/);
 		assert.match(stdout, /_Not collected in any run/);
 		assert.equal(fs.existsSync(path.join(root, "noise-floor.json")), false);
 	});
@@ -1520,7 +1520,7 @@ test("the emitted baseline carries the per-task floor, rounded away from zero", 
 test("the baseline is byte-deterministic with sorted keys and stable task order", () => {
 	withFixture((root) => {
 		// Two suites whose order in the SUITES list is the REVERSE of their
-		// alphabetical order (sync-batch-sweep is declared before pid-convergence),
+		// alphabetical order (pid-convergence is declared before document-put),
 		// and tasks written in reverse order within a file. Anything that leans on
 		// discovery order instead of sorting therefore shows up as a diff.
 		for (const [run, offset] of [
@@ -1531,13 +1531,13 @@ test("the baseline is byte-deterministic with sorted keys and stable task order"
 			writeSuite(
 				root,
 				run,
-				"sync-batch-sweep.json",
+				"pid-convergence.json",
 				suite(task("zeta", 10 + offset), task("alpha", 20 + offset)),
 			);
 			writeSuite(
 				root,
 				run,
-				"pid-convergence.json",
+				"document-put.json",
 				suite(task("beta", 30 + offset)),
 			);
 		}
@@ -1556,10 +1556,10 @@ test("the baseline is byte-deterministic with sorted keys and stable task order"
 		const baseline = JSON.parse(bytes);
 		const sorted = (value) => [...Object.keys(value)].sort();
 		assert.deepEqual(Object.keys(baseline.tasks), [
+			"document-put.json",
 			"pid-convergence.json",
-			"sync-batch-sweep.json",
 		]);
-		assert.deepEqual(Object.keys(baseline.tasks["sync-batch-sweep.json"]), [
+		assert.deepEqual(Object.keys(baseline.tasks["pid-convergence.json"]), [
 			"alpha",
 			"zeta",
 		]);
@@ -1599,7 +1599,7 @@ test("provenance is read from metadata.json, never invented", () => {
 		assert.equal(provenance.repeatsRequested, METADATA.repeats);
 		assert.equal(provenance.runs, 3);
 		assert.equal(provenance.pairsPerTask, 3);
-		assert.equal(provenance.suitesKnown, 7);
+		assert.equal(provenance.suitesKnown, 4);
 		assert.equal(provenance.suitesCollected, 1);
 		assert.equal(
 			provenance.generator,

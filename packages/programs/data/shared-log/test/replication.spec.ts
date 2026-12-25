@@ -18,10 +18,7 @@ import {
 	RequestIPruneV2,
 	ResponseIPruneV2,
 } from "../src/exchange-heads.js";
-import {
-	type ReplicationOptions,
-	createReplicationDomainHash,
-} from "../src/index.js";
+import { type ReplicationOptions } from "../src/index.js";
 import { createNumbers } from "../src/integers.js";
 import type { ReplicationRangeIndexable } from "../src/ranges.js";
 import {
@@ -31,15 +28,9 @@ import {
 	decodeReplicas,
 	maxReplicas,
 } from "../src/replication.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
+import { ConfirmEntriesMessage } from "../src/sync/messages.js";
 import { CompareBuckets, OfferEntries } from "../src/sync/repair.js";
 import {
-	ConfirmEntriesMessage,
-	ResponseMaybeSync,
-	SimpleSyncronizer,
-} from "../src/sync/simple.js";
-import {
-	type TestSetupConfig,
 	checkReplicas,
 	collectMessages,
 	collectMessagesFn,
@@ -52,32 +43,12 @@ import {
 	slowDownMessagesWithSeed,
 	slowDownPubSubWritesWithSeed,
 	slowDownSend,
+	testSetups,
 	waitForConverged,
 } from "./utils.js";
 import { EventStore, type Operation } from "./utils/stores/event-store.js";
 
 const DEFAULT_ROLE_MATURITY = 2000;
-
-export const testSetups: TestSetupConfig<any>[] = [
-	{
-		domain: createReplicationDomainHash("u32"),
-		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple",
-	},
-	/* {
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: SimpleSyncronizer,
-		name: "u64-simple",
-	}, */
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: RatelessIBLTSynchronizer,
-		name: "u64-iblt",
-	},
-];
 
 testSetups.forEach((setup) => {
 	describe(setup.name, () => {
@@ -971,69 +942,6 @@ testSetups.forEach((setup) => {
 						);
 					});
 				});
-
-				it("retries simple sync when first response is dropped", async () => {
-					const entryCount = 32;
-					for (let i = 0; i < entryCount; i++) {
-						await db1.add(`hello-${i}`, { meta: { next: [] } });
-					}
-
-					db2 = (await EventStore.open<EventStore<string, any>>(
-						db1.address!,
-						session.peers[1],
-						{
-							args: {
-								replicate: false,
-								keep: () => true,
-								setup,
-							},
-						},
-					))!;
-
-					await db1.waitFor(session.peers[1].peerId);
-					await db2.waitFor(session.peers[0].peerId);
-
-					let dropped = 0;
-					let responseMaybeSyncMessages = 0;
-					const sendFn = db2.log.rpc.send.bind(db2.log.rpc);
-					db2.log.rpc.send = async (msg: any, options: any) => {
-						if (msg instanceof ResponseMaybeSync) {
-							responseMaybeSyncMessages += 1;
-							if (dropped === 0) {
-								dropped += 1;
-								return;
-							}
-						}
-						return sendFn(msg, options);
-					};
-
-					try {
-						const entries = new Map<string, any>();
-						for (const entry of await db1.log.log.toArray()) {
-							entries.set(entry.hash, entry);
-						}
-
-						const target = session.peers[1].identity.publicKey.hashcode();
-						const sync =
-							db1.log.syncronizer instanceof RatelessIBLTSynchronizer
-								? db1.log.syncronizer.simple
-								: db1.log.syncronizer;
-
-						await sync.onMaybeMissingEntries({
-							entries,
-							targets: [target],
-						});
-
-						await waitForResolved(
-							() => expect(db2.log.log.length).equal(entryCount),
-							{ timeout: 45_000, delayInterval: 500 },
-						);
-						expect(dropped).to.equal(1);
-						expect(responseMaybeSyncMessages).greaterThanOrEqual(2);
-					} finally {
-						db2.log.rpc.send = sendFn;
-					}
-				});
 			});
 		});
 
@@ -1166,7 +1074,7 @@ testSetups.forEach((setup) => {
 						([msg]) => !isRepairHintExchangeHeadsMessage(msg),
 					),
 				);
-				if (setup.name === "u64-iblt") {
+				if (setup.name === "u64") {
 					const uniqueBounceBack = new Set(
 						dataMessages1.map((x) => x.entry.hash),
 					);
@@ -1317,18 +1225,7 @@ testSetups.forEach((setup) => {
 
 				await waitForResolved(() => expect(db3.log.log.length).equal(count));
 
-				// gc check,.
-				// TODO dont do this, this way
-				/* await waitForResolved(() => {
-					expect((db3.log.syncronizer as any)["syncInFlightQueue"].size).equal(
-						0,
-					);
-					expect(
-						(db3.log.syncronizer as any)["syncInFlightQueueInverted"].size,
-					).equal(0);
-				});
-*/
-				expect(db3.log.syncronizer.pending).to.eq(0);
+				expect((db3.log as any)._repair.senders()).to.be.empty;
 			});
 
 			it("no fetches needed when replicating live ", async () => {
@@ -1812,8 +1709,7 @@ testSetups.forEach((setup) => {
 					db2.node.identity.publicKey.hashcode(),
 					db3.node.identity.publicKey.hashcode(),
 				]).include(unionFromPeer0[selfIndex === 0 ? 1 : 0]);
-				// `getCover` can include extra peers due to ongoing background sync (syncInFlight),
-				// which is timing-dependent and tends to happen more often for the u64 IBLT synchronizer.
+				// `getCover` can include peers that still have entries on their way to this one.
 				expect(unionFromPeer0).to.have.length.within(2, 3);
 
 				// the other ones should only have to cover themselves
@@ -2511,7 +2407,7 @@ testSetups.forEach((setup) => {
 			});
 
 						describe("commit options", () => {
-							const isU64Rateless = setup.name === "u64-iblt";
+							const isU64 = setup.name === "u64";
 							const commitReplicationWait = {
 								// Historical backfill for writes that happened before the joiners
 								// opened is the slowest commit-options path in the full part-7 shard.
@@ -2535,9 +2431,9 @@ testSetups.forEach((setup) => {
 						};
 
 							const scaleChaosDelay = (ms: number) =>
-								isU64Rateless ? Math.max(10, Math.round(ms * 0.6)) : ms;
+								isU64 ? Math.max(10, Math.round(ms * 0.6)) : ms;
 							const scaleChaosProbability = (probability: number) =>
-								isU64Rateless
+								isU64
 									? Math.max(0.15, Number((probability - 0.15).toFixed(2)))
 									: probability;
 							const repairChaosRules = [
@@ -2634,14 +2530,14 @@ testSetups.forEach((setup) => {
 							// Keep this as a convergence regression, not a throughput benchmark. The
 							// direct frontier regression below already covers the multi-flush repair
 							// bookkeeping, so a smaller history still exercises delayed repair traffic
-							// without making part-7 hinge on CI runner speed alone. Rateless u64 is
+							// without making part-7 hinge on CI runner speed alone. u64 is
 							// the slowest path here, so keep that sample smaller than the plain
 							// product test above.
-							const entryCount = setup.name === "u64-iblt" ? 16 : 24;
+							const entryCount = setup.name === "u64" ? 16 : 24;
 							const chaosAbort = new AbortController();
 							const chaosSeed = getDeterministicTestSeed(
 								"PEERBIT_SHARED_LOG_CHAOS_SEED",
-								setup.name === "u64-iblt" ? 9_731 : 9_711,
+								setup.name === "u64" ? 9_731 : 9_711,
 							);
 							const delayedRepairWait = {
 								timeout: 240_000,
@@ -2655,7 +2551,7 @@ testSetups.forEach((setup) => {
 										slowDownMessagesWithSeed(
 											db1.log,
 											repairChaosRules,
-											setup.name === "u64-iblt" ? 9_731 : 9_711,
+											setup.name === "u64" ? 9_731 : 9_711,
 											chaosAbort.signal,
 										);
 										const value = "hello";
@@ -2702,7 +2598,7 @@ testSetups.forEach((setup) => {
 							}
 						});
 
-						(setup.name === "u64-iblt" ? it : it.skip)(
+						(setup.name === "u64" ? it : it.skip)(
 							"control per commmit put before join converges under deterministic pubsub chaos",
 							async () => {
 								const entryCount = 24;
@@ -2711,7 +2607,7 @@ testSetups.forEach((setup) => {
 									"PEERBIT_SHARED_LOG_CHAOS_SEED",
 									17_331,
 								);
-								const pubsubChaosOptions = isU64Rateless
+								const pubsubChaosOptions = isU64
 									? { minDelayMs: 10, maxDelayMs: 60, probability: 0.25 }
 									: { minDelayMs: 15, maxDelayMs: 90, probability: 0.35 };
 								const cleanupPubSubChaos: (() => Promise<void>)[] = [];
@@ -4021,7 +3917,7 @@ testSetups.forEach((setup) => {
 						);
 					});
 
-					(setup.name === "u32-simple" ? it.skip : it)(
+					(setup.name === "u32" ? it.skip : it)(
 						"range replace then restore recovers lengths (small set, 2 clients)",
 						async () => {
 					const db1 = await session.peers[0].open(

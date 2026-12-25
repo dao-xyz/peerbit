@@ -50,59 +50,24 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
-    # BUDGET. An earlier version of this comment claimed "<= 12 min" for
-    # sync-batch-sweep on the strength of SWEEP_TIMEOUT. That was wrong, and the
-    # whole 25 min/repeat figure derived from it was wrong with it. What that
-    # timeout actually covers, from benchmark/sync-batch-sweep.ts:
+    # BUDGET, per repeat. Only the "bounded" parts are enforced:
     #
-    #   BOUNDED by SWEEP_TIMEOUT (120000 ms): the catch-up wait only -- the
-    #     waitForResolved that watches db2's log length. Nothing else reads it.
-    #   NOT BOUNDED by anything: the ts-node child startup and type-load, the
-    #     two-peer session open, the SWEEP_ENTRY_COUNT (20000) sequential
-    #     db1.add() preload that runs BEFORE the timed section, the dial, and
-    #     the drop/stop teardown. One such child is spawned per batch size, so
-    #     all of that happens 6 times.
-    #
-    # So SWEEP_TIMEOUT funds 6 x 2 = 12 min of *bounded* wait and says nothing
-    # about the rest. Per-repeat allowance, stated as an allowance and not as an
-    # upper bound, because only the first line of each pair is actually enforced:
-    #
-    #   sync-batch-sweep  6 x (2 min bounded wait
-    #                          + 5 min unbounded: ~1 min child start,
-    #                            ~3 min for 20000 offline appends,
-    #                            ~1 min open/dial/teardown)        =  42 min
     #   file-ingest       (FILE_INGEST_WARMUP 1 + ITERATIONS 3) x
     #                     FILE_INGEST_READY_TIMEOUT_MS 30000 ms = 2 min bounded,
     #                     + 2 min unbounded setup/teardown        =   4 min
     #   chunk-transfer    (CHUNK_TRANSFER_WARMUP 1 + ITERATIONS 3) x
     #                     CHUNK_TRANSFER_TIMEOUT_MS 30000 ms = 2 min bounded,
     #                     + 2 min unbounded setup/teardown        =   4 min
-    #   rateless-iblt-startsync-cache, rateless-iblt-sender-startsync,
-    #                     pid-convergence and document-put carry NO timeout at
-    #                     all. benchmarks.yml fits two passes of them, plus two
-    #                     installs and two builds, inside its own 120 min, so
-    #                     9 min per pass is a generous allowance   =   9 min
+    #   pid-convergence and document-put carry NO timeout at all; 7 min is a
+    #                     generous allowance                      =   7 min
     #                                                               -------
-    #                                                                 59 min
+    #                                                                 15 min
     #
-    # Round to 60 min per repeat. Install + wasm-pack + build run ONCE: 45 min,
-    # on the same reasoning as before (benchmarks.yml funds two of them inside
-    # 120 min alongside its sweeps).
+    # Install + wasm-pack + build run ONCE: 45 min, on the same reasoning as in
+    # benchmarks.yml, which funds two of them inside 120 min.
     #
-    #   default repeats 5  -> 45 + 5 x 60  = 345 min   fits
-    #   maximum repeats 10 -> 45 + 10 x 60 = 645 min   does NOT fit, and cannot:
-    #                                                  GitHub-hosted jobs are
-    #                                                  killed at 6 h regardless
-    #                                                  of this setting.
-    #
-    # 350 is therefore the honest number: it is under the platform ceiling, so
-    # WE cut the job off rather than the platform, and the "Report noise floor"
-    # step below runs on failure and publishes a partial floor from the repeats
-    # that did finish. A partial floor is passed --min-runs = repeats, so it
-    # comes out NOT TRUSTWORTHY and non-zero; it can inform the next dispatch
-    # but it can never be quoted as a floor. High repeat counts are expected to
-    # land there, and that is a better outcome than silence after 6 h.
-    timeout-minutes: 350
+    #   maximum repeats 10 -> 45 + 10 x 15 = 195 min
+    timeout-minutes: 240
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
     concurrency:
@@ -329,9 +294,6 @@ jobs:
           require_file scripts/bench/noise-floor.mjs
 
           if [ "$RUN_SHARED_LOG" = "true" ]; then
-            require_file packages/programs/data/shared-log/benchmark/rateless-iblt-startsync-cache.ts
-            require_file packages/programs/data/shared-log/benchmark/rateless-iblt-sender-startsync.ts
-            require_file packages/programs/data/shared-log/benchmark/sync-batch-sweep.ts
             require_file packages/programs/data/shared-log/benchmark/pid-convergence.ts
           fi
           if [ "$RUN_DOCUMENT" = "true" ]; then
@@ -357,20 +319,12 @@ jobs:
           RUN_DOCUMENT: ${{ steps.plan.outputs.run_document }}
           # Every value below is copied verbatim from benchmarks.yml's three
           # per-suite env blocks. The variable names are disjoint across the
-          # suites (RIBLT_*/SWEEP_*, DOC_*/FILE_INGEST_*, CHUNK_TRANSFER_*) and
+          # suites (DOC_*/FILE_INGEST_*, CHUNK_TRANSFER_*) and
           # NODE_OPTIONS/BENCH_JSON are identical in all three, so this single
           # merged block hands each benchmark exactly the environment the A/B job
           # hands it.
           NODE_OPTIONS: --no-warnings
           BENCH_JSON: "1"
-          RIBLT_SIZES: "1000,10000,50000"
-          RIBLT_WARMUP: "2"
-          RIBLT_ITERATIONS: "10"
-          SWEEP_BATCH_SIZES: "256,512,1024,4096,16384,65536"
-          SWEEP_ENTRY_COUNT: "20000"
-          SWEEP_WARMUP_RUNS: "0"
-          SWEEP_RUNS: "1"
-          SWEEP_TIMEOUT: "120000"
           DOC_WARMUP: "2"
           DOC_ITERATIONS: "10"
           FILE_INGEST_WARMUP: "1"
@@ -507,9 +461,6 @@ jobs:
 
             # Suite order inside a repeat matches one side of benchmarks.yml.
             if [ "$RUN_SHARED_LOG" = "true" ]; then
-              run_ts_benchmark "$shared_log_directory" ./benchmark/rateless-iblt-startsync-cache.ts "$destination/rateless-iblt-startsync-cache.json"
-              run_ts_benchmark "$shared_log_directory" ./benchmark/rateless-iblt-sender-startsync.ts "$destination/rateless-iblt-sender-startsync.json"
-              run_ts_benchmark "$shared_log_directory" ./benchmark/sync-batch-sweep.ts "$destination/sync-batch-sweep.json"
               run_ts_benchmark "$shared_log_directory" ./benchmark/pid-convergence.ts "$destination/pid-convergence.json"
             fi
             if [ "$RUN_DOCUMENT" = "true" ]; then

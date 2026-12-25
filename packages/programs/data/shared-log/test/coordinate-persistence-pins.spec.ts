@@ -38,14 +38,12 @@ import { createRustPeerbitOptions } from "peerbit/rust";
 import sinon from "sinon";
 import { SharedLog } from "../src/index.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 const setup = {
 	domain: createReplicationDomainHash("u32"),
 	type: "u32" as const,
-	syncronizer: SimpleSyncronizer,
-	name: "u32-simple-coordinate-persistence-pins",
+	name: "coordinate-persistence-pins",
 };
 
 const coordinateInternals = (log: any): any => log._coordinates;
