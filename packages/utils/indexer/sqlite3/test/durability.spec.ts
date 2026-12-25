@@ -26,6 +26,8 @@ const loadNodeFileHelpers = async () => {
 			path.join(testDirectory, "tmp", "durability", uuid()),
 		removeDirectory: (directory: string) =>
 			fs.rmSync(directory, { recursive: true, force: true }),
+		copyDirectory: (from: string, to: string) =>
+			fs.cpSync(from, to, { recursive: true }),
 	};
 };
 
@@ -91,6 +93,49 @@ describeNode("SQLite crash-safe durability", () => {
 		} finally {
 			await reopened.stop();
 			removeDirectory(directory);
+		}
+	});
+
+	it("finds every finished write in the files of a process that never closed", async () => {
+		const { createDirectory, removeDirectory, copyDirectory } =
+			await loadNodeFileHelpers();
+		const directory = createDirectory();
+		const crashed = createDirectory();
+		const open = async (at: string) => {
+			const indices = await create(at);
+			await indices.start();
+			const index = await indices.init<DurableDocument, never>({
+				schema: DurableDocument,
+				indexBy: ["id"],
+			});
+			return { indices, index };
+		};
+
+		const { indices, index } = await open(directory);
+		try {
+			await index.put(new DurableDocument("one"));
+			await index.putBatch!([
+				new DurableDocument("two"),
+				new DurableDocument("three"),
+			]);
+			await index.del({ query: { id: "two" } });
+			await index.crashSafeDurability!.barrier();
+			copyDirectory(directory, crashed);
+
+			const recovered = await open(crashed);
+			try {
+				const rows = await recovered.index.iterate().all();
+				expect(rows.map((row) => row.value.id)).to.have.members([
+					"one",
+					"three",
+				]);
+			} finally {
+				await recovered.indices.stop();
+			}
+		} finally {
+			await indices.stop();
+			removeDirectory(directory);
+			removeDirectory(crashed);
 		}
 	});
 

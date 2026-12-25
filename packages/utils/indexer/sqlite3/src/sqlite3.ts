@@ -87,6 +87,9 @@ const applyPragmas = (db: DB.Database, pragmas?: SQLitePragmaOptions) => {
 	db.pragma("journal_mode = WAL");
 	db.pragma("foreign_keys = on");
 	db.pragma(`synchronous = ${(pragmas?.synchronous ?? "FULL").toUpperCase()}`);
+	// Writes keep changing the same pages, and a checkpoint copies each changed
+	// page into the database once. So collect 32 MB of changes, not the default 4.
+	db.pragma("wal_autocheckpoint = 8000");
 	if (pragmas?.lockingMode) {
 		db.pragma(`locking_mode = ${pragmas.lockingMode.toUpperCase()}`);
 	}
@@ -184,9 +187,7 @@ let create = async (
 						crashSafe: true,
 						barrier: () => {
 							if (!db) throw new Error("Database not open");
-							// FULL commits sync the WAL; checkpointing here supplies a concrete
-							// fence for every prior transaction before a receipt is issued.
-							db.pragma("wal_checkpoint(PASSIVE)");
+							// Nothing left to do: a FULL commit returns once the WAL is synced.
 						},
 					}
 				: undefined,
