@@ -313,7 +313,6 @@ export const collectLifecycleDebt = (
 ) => {
 	const cleanup = log._gidPeerHistoryCleanupState;
 	const writeThrough = log.remoteBlocks?.localStore;
-	const warmup = log.joinWarmup;
 	const active = (owner, key) =>
 		owner != null && key in owner ? Number(Boolean(owner[key])) : null;
 	const values = {
@@ -323,21 +322,7 @@ export const collectLifecycleDebt = (
 		pendingMaturityOwners: optionalSize(log.pendingMaturity),
 		pendingMaturityRanges: mapEdges(log.pendingMaturity),
 		repairRetryTimers: optionalSize(log._repairRetryTimers),
-		repairPendingModes: optionalSize(log._repairSweepPendingModes),
-		repairPendingPeers: mapEdges(log._repairSweepPendingPeersByMode),
-		repairFrontierTargets: mapEdges(log._repairFrontierByMode),
-		repairFrontierActiveTargets: mapEdges(
-			log._repairFrontierActiveTargetsByMode,
-		),
-		repairFrontierBypassKnownPeers: mapEdges(
-			log._repairFrontierBypassKnownPeersByMode,
-		),
-		repairOptimisticGids: optionalSize(
-			log._repairSweepOptimisticGidPeersPending,
-		),
-		repairOptimisticPeers: optionalSize(log._repairSweepOptimisticGidsByPeer),
-		appendBackfillTargets: optionalSize(log._appendBackfillPendingByTarget),
-		appendBackfillRows: mapEdges(log._appendBackfillPendingByTarget),
+		repairPeers: optionalSize(log._repair?.peers),
 		checkedPrunePendingDeletes: optionalSize(log._checkedPrune?.pendingDeletes),
 		checkedPruneRetries: optionalSize(log._checkedPrune?.retries),
 		writeThroughPendingDurableWrites: optionalSize(
@@ -365,23 +350,6 @@ export const collectLifecycleDebt = (
 			backbone.documentSignerPendingJournalByteLength,
 		...(includeLiveRepair
 			? {
-					repairSweepRunning: active(log, "_repairSweepRunning"),
-					joinAuthoritativeRepairTimers: optionalSize(
-						log._joinAuthoritativeRepairTimersByDelay,
-					),
-					joinAuthoritativeRepairPeers: mapEdges(
-						log._joinAuthoritativeRepairPeersByDelay,
-					),
-					repairSweepWarmupSessions: optionalSize(
-						warmup?._repairSweepWarmupSessionByTarget,
-					),
-					joinWarmupRetryTimers: mapEdges(
-						warmup?._joinWarmupRetryTimersByTarget,
-					),
-					joinWarmupScheduledRetryTargets: optionalSize(
-						warmup?._joinWarmupScheduledRetriesByTarget,
-					),
-					appendBackfillTimer: active(log, "_appendBackfillTimer"),
 					checkedPruneAuditTimer: active(log, "_checkedPruneAuditTimer"),
 				}
 			: {}),

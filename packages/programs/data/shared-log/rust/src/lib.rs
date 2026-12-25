@@ -700,23 +700,23 @@ impl RangePlanner {
             u64::try_from(self.ranges.len()).expect("range count must fit containment put order");
     }
 
-    /// Materialize owners only when full-replica expansion can actually apply;
-    /// otherwise return no rows so the caller avoids an owner-sized transfer.
-    fn full_replica_candidates_for(&self, min_replicas: usize, self_hash: &str) -> Vec<String> {
-        let candidate_count =
-            self.peer_ranges.len() + usize::from(!self.peer_ranges.contains_key(self_hash));
-        if min_replicas < candidate_count {
+    /// Every peer if there are at most `min_replicas` of them, so that each can hold
+    /// everything, and none otherwise. Without `include_strict`, peers with only
+    /// strict ranges do not count: they lead nothing outside of these.
+    fn full_replica_candidates_for(
+        &self,
+        min_replicas: usize,
+        self_hash: &str,
+        include_strict: bool,
+    ) -> Vec<String> {
+        let others = self.peer_ranges.iter().filter(|(hash, ranges)| {
+            hash.as_str() != self_hash && (include_strict || !ranges.non_strict.is_empty())
+        });
+        let mut candidates = vec![self_hash.to_string()];
+        candidates.extend(others.take(min_replicas).map(|(hash, _)| hash.clone()));
+        if candidates.len() > min_replicas {
             return Vec::new();
         }
-
-        let mut candidates = Vec::with_capacity(candidate_count);
-        candidates.push(self_hash.to_string());
-        candidates.extend(
-            self.peer_ranges
-                .keys()
-                .filter(|hash| hash.as_str() != self_hash)
-                .cloned(),
-        );
         candidates
     }
 
@@ -791,6 +791,20 @@ impl RangePlanner {
             .into_iter()
             .map(|(hash, intersecting)| LeaderSample { hash, intersecting })
             .collect()
+    }
+
+    /// Whether a range of this peer contains one of the points.
+    fn covers_any(&self, hash: &str, points: &[u64]) -> bool {
+        points.iter().any(|&point| {
+            self.visit_containment_candidates(point, |range| {
+                if range.hash == hash && range.contains(point) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_some()
+        })
     }
 
     pub fn contains_sample_hash(
@@ -1382,8 +1396,15 @@ fn find_leaders_with_fallback_plan(
     options: &SampleOptions,
     fallback: Option<FullReplicaPlan>,
 ) -> Vec<LeaderSample> {
-    if fallback.as_ref().is_some_and(|plan| plan.complete) {
-        return fallback.unwrap().leaders;
+    let (mut leaders, complete) =
+        fallback.map_or((Vec::new(), false), |plan| (plan.leaders, plan.complete));
+    // These lead every entry only because there are so few of them. If their ranges
+    // do not cover this one, others can lead it instead once there are more.
+    for leader in &mut leaders {
+        leader.intersecting = planner.covers_any(&leader.hash, cursors);
+    }
+    if complete {
+        return leaders;
     }
 
     let mut options = options.clone();
@@ -1392,27 +1413,12 @@ fn find_leaders_with_fallback_plan(
         .as_ref()
         .map(|peers| IndexSet::from_iter(peers.iter().cloned()));
 
-    let samples = planner.get_samples(cursors, &options);
-    let Some(fallback) = fallback else {
-        return samples;
-    };
     // Preserve existing mature global fallback owners (including strict owners),
     // adding only coordinate-selected owners omitted by the incomplete shortcut.
-    let mut leaders: IndexMap<String, bool> = fallback
-        .leaders
-        .into_iter()
-        .map(|leader| (leader.hash, leader.intersecting))
-        .collect();
-    for sample in samples {
-        leaders
-            .entry(sample.hash)
-            .and_modify(|intersecting| *intersecting |= sample.intersecting)
-            .or_insert(sample.intersecting);
-    }
+    let mut samples = planner.get_samples(cursors, &options);
+    samples.retain(|sample| leaders.iter().all(|leader| leader.hash != sample.hash));
+    leaders.extend(samples);
     leaders
-        .into_iter()
-        .map(|(hash, intersecting)| LeaderSample { hash, intersecting })
-        .collect()
 }
 
 fn get_routing_full_replica_leaders(
@@ -2950,12 +2956,17 @@ impl NativeSharedLogState {
         self.inner.clear_all();
     }
 
-    pub fn full_replica_candidates_for(&self, min_replicas: usize, self_hash: String) -> Array {
-        strings_to_array(
-            self.inner
-                .range_planner
-                .full_replica_candidates_for(min_replicas, &self_hash),
-        )
+    pub fn full_replica_candidates_for(
+        &self,
+        min_replicas: usize,
+        self_hash: String,
+        include_strict: bool,
+    ) -> Array {
+        strings_to_array(self.inner.range_planner.full_replica_candidates_for(
+            min_replicas,
+            &self_hash,
+            include_strict,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6079,7 +6090,7 @@ mod tests {
         ));
 
         assert!(planner
-            .full_replica_candidates_for(2, "peer-self")
+            .full_replica_candidates_for(2, "peer-self", true)
             .is_empty());
     }
 
@@ -6108,9 +6119,15 @@ mod tests {
         ));
 
         assert_eq!(
-            planner.full_replica_candidates_for(3, "peer-self"),
+            planner.full_replica_candidates_for(3, "peer-self", true),
             vec!["peer-self", "peer-a", "peer-b"]
         );
+        for min_replicas in [2, 3] {
+            assert_eq!(
+                planner.full_replica_candidates_for(min_replicas, "peer-self", false),
+                vec!["peer-self", "peer-a"]
+            );
+        }
     }
 
     #[test]
@@ -6128,11 +6145,11 @@ mod tests {
 
         assert!(planner.delete("a-1"));
         assert!(planner
-            .full_replica_candidates_for(2, "peer-self")
+            .full_replica_candidates_for(2, "peer-self", true)
             .is_empty());
         assert!(planner.delete("a-2"));
         assert_eq!(
-            planner.full_replica_candidates_for(2, "peer-self"),
+            planner.full_replica_candidates_for(2, "peer-self", true),
             vec!["peer-self", "peer-b"]
         );
 
@@ -6140,7 +6157,7 @@ mod tests {
             "b", "peer-c", 0, 20, 30, 20, 30, 10, 0,
         ));
         assert_eq!(
-            planner.full_replica_candidates_for(2, "peer-self"),
+            planner.full_replica_candidates_for(2, "peer-self", true),
             vec!["peer-self", "peer-c"]
         );
     }
@@ -6287,6 +6304,40 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn few_leaders_only_intersect_what_their_ranges_cover() {
+        let mut planner = RangePlanner::new("u32");
+        planner.put(ReplicationRange::new(
+            "a", "peer-a", 0, 10, 20, 10, 20, 10, 0,
+        ));
+        planner.put(ReplicationRange::new(
+            "b", "peer-b", 0, 30, 40, 30, 40, 10, 0,
+        ));
+        for (points, expected) in [
+            ([15, 35], [true, true]),
+            ([15, 25], [true, false]),
+            ([25, 50], [false, false]),
+        ] {
+            let options = SampleOptions {
+                now: 1_000,
+                ..Default::default()
+            };
+            let leaders =
+                planner.find_leaders(&points, 2, &options, true, "peer-a", true, true, true);
+            assert_eq!(
+                leaders,
+                ["peer-a", "peer-b"]
+                    .into_iter()
+                    .zip(expected)
+                    .map(|(hash, intersecting)| LeaderSample {
+                        hash: hash.to_string(),
+                        intersecting,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
     }
 
     #[test]
@@ -6519,7 +6570,7 @@ mod tests {
         assert_eq!(leaders.len(), 2);
         assert_eq!(leaders[0].hash, "peer-a");
         assert_eq!(leaders[1].hash, "peer-b");
-        assert!(leaders.iter().all(|leader| leader.intersecting));
+        assert!(leaders.iter().all(|leader| !leader.intersecting));
     }
 
     #[test]
@@ -6620,10 +6671,10 @@ mod tests {
             for include_strict in [false, true] {
                 let mut expected = Vec::new();
                 if include_strict {
-                    // Preserve the existing underfilled global fallback, including its flag.
+                    // Preserve the existing underfilled global fallback.
                     expected.push(LeaderSample {
                         hash: "a".to_string(),
-                        intersecting: true,
+                        intersecting: false,
                     });
                 }
                 if intersecting {
@@ -6731,7 +6782,7 @@ mod tests {
             vec![
                 LeaderSample {
                     hash: "a".to_string(),
-                    intersecting: true
+                    intersecting: false
                 },
                 LeaderSample {
                     hash: "b".to_string(),

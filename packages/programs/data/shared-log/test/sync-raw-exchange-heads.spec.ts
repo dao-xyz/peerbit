@@ -3913,11 +3913,6 @@ describe("raw exchange-head sync", () => {
 		await waitForResolved(() =>
 			session.peers[0].dial(session.peers[1].getMultiaddrs()),
 		);
-		await waitForRawCapability(db1, db2);
-		await (db1.log.syncronizer as SimpleSyncronizer<any>).onMaybeMissingHashes({
-			hashes,
-			targets: [db2.node.identity.publicKey.hashcode()],
-		});
 		await waitForResolved(
 			() => {
 				expect(db2.log.log.length).to.equal(entryCount);
@@ -4376,7 +4371,7 @@ describe("raw exchange-head sync", () => {
 		}
 	});
 
-	it("fuses raw exchange-heads sync responses through the native payload encoder", async () => {
+	it("fuses the raw messages that bring a peer up to date in the native payload encoder", async () => {
 		const session = await TestSession.disconnected(2, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -4419,22 +4414,13 @@ describe("raw exchange-head sync", () => {
 			};
 
 			const entryCount = 10;
-			const hashes: string[] = [];
 			for (let i = 0; i < entryCount; i++) {
-				const { entry } = await db1.add(uuid(), { meta: { next: [] } });
-				hashes.push(entry.hash);
+				await db1.add(uuid(), { meta: { next: [] } });
 			}
 
 			await waitForResolved(() =>
 				session.peers[0].dial(session.peers[1].getMultiaddrs()),
 			);
-			await waitForRawCapability(db1, db2);
-			await (
-				db1.log.syncronizer as SimpleSyncronizer<any>
-			).onMaybeMissingHashes({
-				hashes,
-				targets: [db2.node.identity.publicKey.hashcode()],
-			});
 			await waitForResolved(
 				() => {
 					expect(db2.log.log.length).to.equal(entryCount);
@@ -4442,7 +4428,7 @@ describe("raw exchange-head sync", () => {
 				{ timeout: 30_000, delayInterval: 100 },
 			);
 
-			// The response was serialized inside wasm and published pre-encoded:
+			// The entries were serialized inside wasm and published pre-encoded:
 			// no TS RawExchangeHeadsMessage and no JS block-byte materialization
 			// on the send path.
 			expect(tsRawMessages).to.equal(0);
@@ -4457,13 +4443,6 @@ describe("raw exchange-head sync", () => {
 					(event) => event.name === "sharedLog.rawSend.jsBlockBytes",
 				),
 			).to.have.length(0);
-			const exchangeEvents = senderEvents.filter(
-				(event) => event.name === "simple.exchangeHeads",
-			);
-			expect(exchangeEvents.length).to.be.greaterThan(0);
-			expect(
-				exchangeEvents.every((event) => event.details?.fused === true),
-			).to.equal(true);
 		} finally {
 			await session.stop();
 		}

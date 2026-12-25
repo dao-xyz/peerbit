@@ -40,7 +40,7 @@ export const collectMessagesFn = (log: SharedLog<any, any>) => {
 	const onMessageOrg = log.onMessage.bind(log);
 	const fn = async (msg: any, ctx: any) => {
 		messages.push([msg, ctx.from]);
-		onMessageOrg(msg, ctx);
+		return onMessageOrg(msg, ctx);
 	};
 	return { messages, fn };
 };
@@ -143,8 +143,7 @@ export const slowDownMessagesWithSeed = (
 	abortSignal?: AbortSignal,
 ) => {
 	const random = createSeededRandom(seed);
-	const sendFn = log.rpc.send.bind(log.rpc);
-	log.rpc.send = async (msg, options) => {
+	const slowDown = async (msg: TransportMessage) => {
 		const canDelay = abortSignal ? abortSignal.aborted === false : true;
 		if (canDelay) {
 			for (const rule of rules) {
@@ -166,7 +165,16 @@ export const slowDownMessagesWithSeed = (
 				break;
 			}
 		}
+	};
+	const sendFn = log.rpc.send.bind(log.rpc);
+	log.rpc.send = async (msg, options) => {
+		await slowDown(msg);
 		return sendFn(msg, options);
+	};
+	const requestFn = log.rpc.request.bind(log.rpc);
+	log.rpc.request = async (msg, options) => {
+		await slowDown(msg);
+		return requestFn(msg, options);
 	};
 };
 
@@ -293,7 +301,7 @@ export const getReceivedHeads = (
  *
  * The product tags the bit identically on both backends' message types
  * ({@link ExchangeHeadsMessage} on JS, {@link RawExchangeHeadsMessage} on
- * native — see `pushRepairEntries` in src/index.ts), so this predicate must
+ * native — see `pushEntryHashes` in src/index.ts), so this predicate must
  * recognize both; a JS-only check lets native repair hints leak into the
  * count and flake the no-redundancy assertion.
  */

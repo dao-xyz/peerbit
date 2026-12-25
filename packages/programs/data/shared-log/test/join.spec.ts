@@ -6,7 +6,7 @@ import { expect } from "chai";
 import pDefer from "p-defer";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
 import { createReplicationDomainTime } from "../src/replication-domain-time.js";
-import { RequestMaybeSync, SimpleSyncronizer } from "../src/sync/simple.js";
+import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 type JoinPeerServices = TestSession["peers"][number]["services"] & {
@@ -535,7 +535,7 @@ describe("join", () => {
 				setup: {
 					domain: createReplicationDomainHash("u32"),
 					name: "u32-hash",
-					syncronizer: SimpleSyncronizer, // we set this synchronizer so we can test the assumeSynced option that it does not initate syncing
+					syncronizer: SimpleSyncronizer,
 					type: "u32",
 				},
 				waitForReplicatorTimeout: 1e3,
@@ -551,7 +551,7 @@ describe("join", () => {
 					setup: {
 						domain: createReplicationDomainHash("u32"),
 						name: "u32-hash",
-						syncronizer: SimpleSyncronizer, // we set this synchronizer so we can test the assumeSynced option that it does not initate syncing
+						syncronizer: SimpleSyncronizer,
 						type: "u32",
 					},
 					waitForReplicatorTimeout: 1e3,
@@ -561,15 +561,6 @@ describe("join", () => {
 
 		await db2.log.waitForReplicator(session.peers[0].identity.publicKey);
 		const e1 = await db1.add("hello", { meta: { next: [] } });
-		let syncMessagesSent = false;
-		let sendFn = db2.log.rpc.send.bind(db2.log.rpc);
-		db2.log.rpc.send = async (message: any, options: any) => {
-			if (message instanceof RequestMaybeSync) {
-				syncMessagesSent = true;
-			}
-			return sendFn(message, options);
-		};
-
 		let rebalanced = false;
 
 		const onReplicationChange = db2.log.onReplicationChange.bind(db2.log);
@@ -585,7 +576,6 @@ describe("join", () => {
 		});
 
 		await delay(3e3);
-		expect(syncMessagesSent).to.be.false;
 		expect(rebalanced).to.be.false;
 
 		const replicationSegmentsAfterFirstJoin =
@@ -596,8 +586,6 @@ describe("join", () => {
 		expect(await db2.log.replicationIndex.getSize()).to.equal(
 			replicationSegmentsAfterFirstJoin,
 		);
-
-		// checkl that no rebalance occurs
 	});
 
 	it("join with slow replicate", async () => {
@@ -641,8 +629,6 @@ describe("join", () => {
 
 		await db2.log.rebalanceAll();
 		await delay(3000);
-
-		// checkl that no rebalance occurs
 		expect(db2.log.log.length).to.eq(1);
 		deferred.resolve();
 		await joinPromise;

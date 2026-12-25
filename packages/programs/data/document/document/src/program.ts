@@ -790,8 +790,7 @@ class NativeDocumentBackend<T, I extends Record<string, any>>
 		id: indexerTypes.Ideable | indexerTypes.IdKey,
 		options?: DocumentPutOptions,
 	): MaybePromise<DocumentDeleteResult> {
-		const deleteOptions = this.context.normalizePutOptions(options);
-		return this.context.deleteDocument(id, deleteOptions);
+		return this.context.deleteDocument(id, options);
 	}
 }
 
@@ -929,6 +928,7 @@ type TrustedDocumentSharedLog = {
 		options?: DocumentPutOptions,
 		validateCapturedOptions?: (options: DocumentPutOptions) => void,
 	): DocumentPutOptions | undefined;
+	offerCommitted(hashes: string[]): void;
 	deliverPersistedEntries(
 		entries: Entry<Operation>[],
 		options: SharedAppendOptions<Operation>,
@@ -5017,6 +5017,20 @@ export class Documents<
 		});
 	}
 
+	/** Appends in native mode stay local, so the other replicas get them here. */
+	private offerNativeModeCommits(
+		hashes: string[],
+		options: DocumentPutOptions | undefined,
+	): void {
+		if (
+			this._nativeModeReplicatedOpen &&
+			options?.target !== "none" &&
+			!hasPersistedDelivery(options)
+		) {
+			asTrustedDocumentSharedLog(this.log).offerCommitted(hashes);
+		}
+	}
+
 	private finishPreparedPlainPutCommit(
 		commit: DocumentAppendCommitFacts<T, I>,
 		options: DocumentPutOptions | undefined,
@@ -5025,6 +5039,7 @@ export class Documents<
 		return runAfterDocumentCommit(options, commit.append.hash, () =>
 			mapMaybePromise(handle(), () => {
 				this.keepCache?.add(commit.append.hash);
+				this.offerNativeModeCommits([commit.append.hash], options);
 				const persistedEntry = hasPersistedDelivery(options)
 					? commit.entry
 					: undefined;
@@ -5047,9 +5062,9 @@ export class Documents<
 			() => commit.commits.map((item) => item.append.hash),
 			() =>
 				mapMaybePromise(this.handlePreparedPlainPutManyCommit(commit), () => {
-					for (const item of commit.commits) {
-						this.keepCache?.add(item.append.hash);
-					}
+					const hashes = commit.commits.map((item) => item.append.hash);
+					for (const hash of hashes) this.keepCache?.add(hash);
+					this.offerNativeModeCommits(hashes, options);
 					const result: DocumentPutManyResult = {
 						get entries() {
 							return commit.entries;
@@ -6204,23 +6219,17 @@ export class Documents<
 		id: indexerTypes.Ideable | indexerTypes.IdKey,
 		options?: SharedAppendOptions<Operation>,
 	): Promise<DocumentDeleteResult> {
-		const deleteOptions = this.normalizeNativeModePutOptions(options);
-		this.assertNativeModeDeleteSupported(deleteOptions);
-		if (!hasPersistedDelivery(deleteOptions)) {
-			return this.delNativeDocumentBackendWithEvidence(
-				id,
-				deleteOptions,
-				undefined,
-			);
+		if (!hasPersistedDelivery(options)) {
+			return this.delNativeDocumentBackendWithEvidence(id, options, undefined);
 		}
 		const localCommitEvidence = { committedHashes: new Set<string>() };
 		return await runWithTrustedLocalCommitEvidence(
-			deleteOptions,
+			options,
 			localCommitEvidence,
 			() =>
 				this.delNativeDocumentBackendWithEvidence(
 					id,
-					deleteOptions,
+					options,
 					localCommitEvidence,
 				),
 		);
@@ -6228,9 +6237,11 @@ export class Documents<
 
 	private async delNativeDocumentBackendWithEvidence(
 		id: indexerTypes.Ideable | indexerTypes.IdKey,
-		deleteOptions: DocumentPutOptions | undefined,
+		options: DocumentPutOptions | undefined,
 		localCommitEvidence: TrustedLocalCommitEvidence | undefined,
 	): Promise<DocumentDeleteResult> {
+		const deleteOptions = this.normalizeNativeModePutOptions(options);
+		this.assertNativeModeDeleteSupported(deleteOptions);
 		const key = id instanceof indexerTypes.IdKey ? id : indexerTypes.toId(id);
 		if (!this.hasNativeDocumentContextLookup()) {
 			throw this.nativeModeError("requires native document context lookup");
@@ -6343,6 +6354,7 @@ export class Documents<
 				materializeEntries: () => [appended.entry],
 			});
 		}
+		this.offerNativeModeCommits([appended.appendCommit.hash], options);
 		return result;
 	}
 

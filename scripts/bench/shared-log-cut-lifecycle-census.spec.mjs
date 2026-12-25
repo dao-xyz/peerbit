@@ -242,36 +242,17 @@ test("a warm native cache cannot hide a missing durable CUT block", async () => 
 });
 
 test("observes every live repair debt seam", () => {
-	const one = new Map([["mode", new Set(["value"])]]);
 	const log = {
-		_repairSweepRunning: true,
-		_joinAuthoritativeRepairTimersByDelay: one,
-		_joinAuthoritativeRepairPeersByDelay: one,
-		_repairFrontierByMode: one,
-		_repairFrontierActiveTargetsByMode: one,
-		_repairFrontierBypassKnownPeersByMode: one,
-		joinWarmup: {
-			_repairSweepWarmupSessionByTarget: one,
-			_joinWarmupRetryTimersByTarget: one,
-			_joinWarmupScheduledRetriesByTarget: one,
-		},
-		_repairSweepOptimisticGidPeersPending: new Set(["gid"]),
-		_repairSweepOptimisticGidsByPeer: new Map([["peer", new Set(["gid"])]]),
-		_appendBackfillTimer: {},
+		_repair: { peers: new Map([["peer", {}]]) },
 		_checkedPruneAuditTimer: {},
 	};
 	const debt = collectLifecycleDebt(log, {}, true);
-	const expectedFields = (
-		"repairSweepRunning joinAuthoritativeRepairTimers joinAuthoritativeRepairPeers repairFrontierTargets repairFrontierActiveTargets " +
-		"repairFrontierBypassKnownPeers repairSweepWarmupSessions joinWarmupRetryTimers joinWarmupScheduledRetryTargets repairOptimisticGids " +
-		"repairOptimisticPeers appendBackfillTimer checkedPruneAuditTimer"
-	).split(" ");
-	assert.deepEqual(
-		debt.nonzero.map(({ field }) => field).sort(),
-		expectedFields.sort(),
-	);
+	assert.deepEqual(debt.nonzero.map(({ field }) => field).sort(), [
+		"checkedPruneAuditTimer",
+		"repairPeers",
+	]);
 	const missing = collectLifecycleDebt({}, {}, true);
-	assert.equal(missing.values.repairSweepRunning, null);
+	assert.equal(missing.values.repairPeers, null);
 });
 
 test("keeps completed measurements in a failure checkpoint", async () => {

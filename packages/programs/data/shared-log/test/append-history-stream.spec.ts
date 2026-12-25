@@ -258,13 +258,12 @@ describe("appendMany history stream", function () {
 		);
 	}
 
-	it("keeps a streaming tip on the repair frontier without delaying unrelated heads", async () => {
+	it("does not send the tip of a chain before the chain", async () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0]!.open(new EventStore<string, any>(), {
 			args: { replicate: { factor: 1 }, timeUntilRoleMaturity: 0 },
 		});
 		const host = store.log as any;
-		const mode = "join-authoritative";
 		const recipient = {
 			peer: "alice",
 			capabilitySession: 1n,
@@ -276,27 +275,13 @@ describe("appendMany history stream", function () {
 		void credit.expect([recipient], ["parent"]);
 		host._appendHistoryCredit = credit;
 		sinon.stub(host, "currentReplicationPeerSession").returns(recipient);
-		const pending = new Map([
-			["tip", {}],
-			["other", {}],
-		]);
-		host._repairFrontierByMode.get(mode).set("alice", pending);
-		const sent: string[][] = [];
-		sinon
-			.stub(host, "sendRepairEntriesWithTransport")
-			.callsFake((_peer: unknown, entries: any) => {
-				sent.push([...entries.keys()]);
-				for (const hash of entries.keys()) pending.delete(hash);
-			});
-		host.ensureRepairFrontierRunner(mode, "alice", [0, 10]);
-		await waitForResolved(() => expect(sent).to.have.length(1));
-		expect(sent[0]).to.deep.equal(["other"]);
-		expect([...pending.keys()]).to.deep.equal(["tip"]);
-		expect(host._recentRepairDispatch.get("alice").has("tip")).to.be.false;
+		const push = sinon.stub(host, "pushEntryHashes").resolves();
+		const { signal } = new AbortController();
+		await host._repair.deps.send("alice", ["tip", "other"], signal);
+		expect(push.lastCall.args[1]).to.deep.equal(["other"]);
 		credit.cancel();
-		await waitForResolved(() => expect(sent).to.have.length(2));
-		expect(sent[1]).to.deep.equal(["tip"]);
-		expect(pending.size).to.equal(0);
+		await host._repair.deps.send("alice", ["tip", "other"], signal);
+		expect(push.lastCall.args[1]).to.deep.equal(["tip", "other"]);
 	});
 
 	it("does not restore superseded coordinates when a longer chain overtakes a receive", async () => {

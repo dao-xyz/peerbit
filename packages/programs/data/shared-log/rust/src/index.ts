@@ -334,6 +334,7 @@ type NativeSharedLogStateHandle = {
 	full_replica_candidates_for: (
 		minReplicas: number,
 		selfHash: string,
+		includeStrict: boolean,
 	) => string[];
 	put: NativeRangePlannerHandle["put"];
 	delete: NativeRangePlannerHandle["delete"];
@@ -1163,8 +1164,16 @@ export class SharedLogNativeState {
 	}
 
 	/** @internal */
-	fullReplicaCandidatesFor(minReplicas: number, selfHash: string): string[] {
-		return this.native.full_replica_candidates_for(minReplicas, selfHash);
+	fullReplicaCandidatesFor(
+		minReplicas: number,
+		selfHash: string,
+		includeStrict = true,
+	): string[] {
+		return this.native.full_replica_candidates_for(
+			minReplicas,
+			selfHash,
+			includeStrict,
+		);
 	}
 
 	put(range: NativeReplicationRange): void {

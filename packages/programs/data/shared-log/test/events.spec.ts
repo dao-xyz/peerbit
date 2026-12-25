@@ -10,7 +10,6 @@ import pDefer from "p-defer";
 import sinon from "sinon";
 import { v4 as uuid } from "uuid";
 import {
-	ExchangeHeadsMessage,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_DECODE,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_SEND,
@@ -26,7 +25,7 @@ import {
 	StoppedReplicating,
 	StoppedReplicationInfoV2Message,
 } from "../src/replication.js";
-import { ConfirmEntriesMessage } from "../src/sync/simple.js";
+import { MISSING } from "../src/sync/repair.js";
 import { EventStore } from "./utils/stores/index.js";
 
 describe("events", () => {
@@ -274,22 +273,10 @@ describe("events", () => {
 		};
 	};
 
-	it("repairs a missing sibling head when a successor Full repeats unchanged ranges", async () => {
+	it("compares entries when the first Full of a session has committed", async () => {
 		const { db, log } = await openDisconnectedLog(2);
 		const remoteKey = session.peers[1].identity.publicKey;
 		const remoteHash = remoteKey.hashcode();
-		const { entry: base } = await db.add("base", { meta: { next: [] } });
-		const siblings: (typeof base)[] = [];
-		for (const value of ["left", "middle", "right"]) {
-			siblings.push(
-				(
-					await db.add(value, {
-						meta: { next: [base] },
-					})
-				).entry,
-			);
-		}
-
 		const range = makeReplicationRange(log, {
 			id: randomBytes(32),
 			ownerHash: remoteHash,
@@ -300,332 +287,48 @@ describe("events", () => {
 			checkDuplicates: false,
 			rebalance: false,
 		});
-		log.addPeersToGidPeerHistory(siblings[1]!.meta.gid, [remoteHash], true);
-		log.markEntriesKnownByPeer([siblings[1]!.hash], remoteHash);
-		expect(log.isEntryKnownByPeer(siblings[1]!.hash, remoteHash)).to.be.true;
-
-		const firstLane = await openV2ReceiveLane(log, remoteKey, 4_242n);
-		const repaired = new Set<string>();
-		let successorRepairDispatches = 0;
-		const publicChanges: string[] = [];
-		const onReplicationChange = () => publicChanges.push("change");
-		const onReplicatorJoin = () => publicChanges.push("join");
-		const maybeMissing = sinon
-			.stub(log.syncronizer, "onMaybeMissingEntries")
-			.callsFake(async (...args: unknown[]) => {
-				const [{ entries, targets }] = args as [
-					{
-						entries: ReadonlyMap<string, unknown>;
-						targets: string[];
-					},
-				];
-				if (targets.includes(remoteHash)) {
-					successorRepairDispatches += 1;
-					const hashes = [...entries.keys()];
-					for (const hash of hashes) repaired.add(hash);
-					// Model the remote receipt so the tracked frontier cannot retry while
-					// the replay/empty/stale assertions are measuring new scheduling.
-					log.clearRepairFrontierHashes(remoteHash, hashes);
-				}
-			});
-		const delayedRepair = sinon.stub(log, "scheduleJoinAuthoritativeRepair");
-		const findLeaders = sinon
-			.stub(log, "findEntryReplicatedLeaderBatch")
-			.callsFake(async (...args: unknown[]) =>
-				(args[0] as unknown[]).map(
-					() => new Map([[remoteHash, { intersecting: true }]]),
-				),
-			);
-
-		try {
-			// The first session's Full repeats rows already in the index too, as
-			// after a local reopen, so it runs the same repair once. That session
-			// has no predecessor whose process could have left the known mark, so
-			// the repair honours it: it offers the other siblings, not the marked one.
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: firstLane.state.receiverBinding!.slice(),
-					senderEpoch: randomBytes(32),
-					sequence: 1n,
-					segments: [range.toReplicationRange()],
-				}),
-				firstLane.context(1n),
-			);
-			expect(firstLane.peerSession.hasPredecessor).to.be.false;
-			await waitForResolved(
-				() => {
-					expect(repaired.has(siblings[0]!.hash)).to.be.true;
-					expect(repaired.has(siblings[2]!.hash)).to.be.true;
-				},
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(log._successorFullRepairSessions.has(firstLane.peerSession)).to.be
-				.true;
-			expect(delayedRepair.calledOnce).to.be.true;
-			await waitForResolved(
-				() => {
-					expect(log._repairSweepRunning).to.be.false;
-					expect(log._repairSweepPendingModes.size).to.equal(0);
-					expect(
-						log._repairFrontierActiveTargetsByMode
-							.get("join-authoritative")
-							?.has(remoteHash) ?? false,
-					).to.be.false;
-				},
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(repaired.has(siblings[1]!.hash)).to.be.false;
-			repaired.clear();
-			successorRepairDispatches = 0;
-
+		const connected = sinon.stub(log._repair, "connected");
+		const compare = sinon.stub(log._repair, "compare");
+		let transportSession = 4_242n;
+		let timestamp = 0n;
+		const openLane = async () => {
 			log._v2Receive.clearPeer(remoteHash);
 			log._v2Send.clearPeer(remoteHash);
-			const successorLane = await openV2ReceiveLane(log, remoteKey, 4_243n);
-			expect(successorLane.peerSession.hasPredecessor).to.be.true;
+			const lane = await openV2ReceiveLane(log, remoteKey, transportSession++);
+			const senderEpoch = randomBytes(32);
+			let sequence = 0n;
+			return (segments = [range.toReplicationRange()]) =>
+				db.log.onMessage(
+					new FullReplicationInfoV2Message({
+						receiverChallenge: lane.state.receiverBinding!.slice(),
+						senderEpoch,
+						sequence: ++sequence,
+						segments,
+					}),
+					lane.context(++timestamp),
+				);
+		};
 
-			const successorSenderEpoch = randomBytes(32);
-			log.events.addEventListener("replication:change", onReplicationChange);
-			log.events.addEventListener("replicator:join", onReplicatorJoin);
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: successorLane.state.receiverBinding!.slice(),
-					senderEpoch: successorSenderEpoch,
-					sequence: 1n,
-					segments: [range.toReplicationRange()],
-				}),
-				successorLane.context(2n),
-			);
+		// The index can already hold what the first Full says: after a reopen.
+		const receiveFull = await openLane();
+		await receiveFull();
+		expect(connected.args).to.deep.equal([[remoteHash]]);
+		await receiveFull();
+		expect(connected.callCount).to.equal(1);
 
-			await waitForResolved(
-				() => expect(repaired.has(siblings[1]!.hash)).to.be.true,
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(log._successorFullRepairSessions.has(successorLane.peerSession)).to
-				.be.true;
-			expect(delayedRepair.calledTwice).to.be.true;
-			expect(publicChanges).to.deep.equal([]);
-			expect(log.isEntryKnownByPeer(siblings[1]!.hash, remoteHash)).to.be.true;
-			expect(log._gidPeersHistory.get(siblings[1]!.meta.gid)?.has(remoteHash))
-				.to.be.true;
+		const receiveInNextSession = await openLane();
+		await receiveInNextSession();
+		expect(connected.args).to.deep.equal([[remoteHash], [remoteHash]]);
 
-			const repairDispatches = successorRepairDispatches;
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: successorLane.state.receiverBinding!.slice(),
-					senderEpoch: successorSenderEpoch,
-					sequence: 2n,
-					segments: [range.toReplicationRange()],
-				}),
-				successorLane.context(3n),
-			);
-			await delay(25);
-			expect(successorRepairDispatches).to.equal(repairDispatches);
-			expect(delayedRepair.calledTwice).to.be.true;
-
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			const emptyLane = await openV2ReceiveLane(log, remoteKey, 4_244n);
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: emptyLane.state.receiverBinding!.slice(),
-					senderEpoch: randomBytes(32),
-					sequence: 1n,
-					segments: [],
-				}),
-				emptyLane.context(4n),
-			);
-			expect(log._successorFullRepairSessions.has(emptyLane.peerSession)).to.be
-				.false;
-			expect(successorRepairDispatches).to.equal(repairDispatches);
-			expect(delayedRepair.calledTwice).to.be.true;
-
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			const staleLane = await openV2ReceiveLane(log, remoteKey, 4_245n);
-			const staleFull = new FullReplicationInfoV2Message({
-				receiverChallenge: staleLane.state.receiverBinding!.slice(),
-				senderEpoch: randomBytes(32),
-				sequence: 1n,
-				segments: [range.toReplicationRange()],
-			});
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			await openV2ReceiveLane(log, remoteKey, 4_246n);
-			await db.log.onMessage(staleFull, staleLane.context(5n));
-			await delay(75);
-			expect(log._successorFullRepairSessions.has(staleLane.peerSession)).to.be
-				.false;
-			expect(successorRepairDispatches).to.equal(repairDispatches);
-			expect(delayedRepair.calledTwice).to.be.true;
-		} finally {
-			log.events.removeEventListener("replication:change", onReplicationChange);
-			log.events.removeEventListener("replicator:join", onReplicatorJoin);
-			findLeaders.restore();
-			delayedRepair.restore();
-			maybeMissing.restore();
-		}
-	});
-
-	it("keeps the mark bypass of a successor Full's repair when an older frontier for the peer drains before that repair's sweep queues anything", async () => {
-		const { db, log } = await openDisconnectedLog(2);
-		const remoteKey = session.peers[1].identity.publicKey;
-		const remoteHash = remoteKey.hashcode();
-		// The peer's previous process confirmed `delivered`; its new process
-		// holds nothing. `written` was written while the peer was away.
-		const { entry: delivered } = await db.add("delivered", {
-			meta: { next: [] },
-		});
-		const { entry: written } = await db.add("written", {
-			meta: { next: [] },
-		});
-		const range = makeReplicationRange(log, {
-			id: randomBytes(32),
-			ownerHash: remoteHash,
-			offset: 0.1,
-			timestamp: 1n,
-		});
-		await log.addReplicationRange([range], remoteKey, {
-			checkDuplicates: false,
-			rebalance: false,
-		});
-		log.markEntriesKnownByPeer([delivered.hash], remoteHash);
-
-		const offered: string[][] = [];
-		const maybeMissing = sinon
-			.stub(log.syncronizer, "onMaybeMissingEntries")
-			.callsFake(async (...args: unknown[]) => {
-				const [{ entries, targets }] = args as [
-					{
-						entries: ReadonlyMap<string, unknown>;
-						targets: string[];
-					},
-				];
-				if (targets.includes(remoteHash)) offered.push([...entries.keys()]);
-			});
-		const pushed: string[][] = [];
-		const push = sinon
-			.stub(log, "pushRepairEntries")
-			.callsFake(async (...args: unknown[]) => {
-				const [target, entries] = args as [
-					string,
-					ReadonlyMap<string, unknown>,
-				];
-				if (target === remoteHash) pushed.push([...entries.keys()]);
-			});
-		const delayedRepair = sinon.stub(log, "scheduleJoinAuthoritativeRepair");
-		const findLeaders = sinon
-			.stub(log, "findEntryReplicatedLeaderBatch")
-			.callsFake(async (...args: unknown[]) =>
-				(args[0] as unknown[]).map(
-					() => new Map([[remoteHash, { intersecting: true }]]),
-				),
-			);
-		// Holds the next sweep pass for the peer once it has taken its peers.
-		let holdPass = false;
-		let passHeld = false;
-		const releasePass = pDefer<void>();
-		const candidates = log.getFullReplicaRepairCandidates.bind(log);
-		const heldCandidates = sinon
-			.stub(log, "getFullReplicaRepairCandidates")
-			.callsFake(async (...args: unknown[]) => {
-				const [peers] = args as [Set<string> | undefined];
-				if (holdPass && peers?.has(remoteHash)) {
-					holdPass = false;
-					passHeld = true;
-					await releasePass.promise;
-				}
-				return candidates(...args);
-			});
-		const frontier = () =>
-			log._repairFrontierByMode.get("join-authoritative")?.get(remoteHash);
-		const bypassing = () =>
-			log._repairFrontierBypassKnownPeersByMode
-				.get("join-authoritative")
-				?.has(remoteHash) === true;
-		const sent = (hash: string) =>
-			[...offered, ...pushed].some((hashes) => hashes.includes(hash));
-
-		try {
-			const firstLane = await openV2ReceiveLane(log, remoteKey, 4_242n);
-			expect(firstLane.peerSession.hasPredecessor).to.be.false;
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			const lane = await openV2ReceiveLane(log, remoteKey, 4_243n);
-			expect(lane.peerSession.hasPredecessor).to.be.true;
-
-			// A sweep that ran while the peer was away left an authoritative
-			// frontier that holds `written` and honours the mark on `delivered`.
-			log.scheduleRepairSweep({
-				mode: "join-authoritative",
-				peers: new Set([remoteHash]),
-			});
-			await waitForResolved(
-				() => {
-					expect(sent(written.hash)).to.be.true;
-					expect(frontier()?.has(written.hash)).to.be.true;
-					expect(frontier()?.has(delivered.hash)).to.be.false;
-				},
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(bypassing()).to.be.false;
-			expect(sent(delivered.hash)).to.be.false;
-
-			// The successor Full repeats the rows, so it schedules the repair. Its
-			// sweep pass is held once it has taken the peer.
-			holdPass = true;
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: lane.state.receiverBinding!.slice(),
-					senderEpoch: randomBytes(32),
-					sequence: 1n,
-					segments: [range.toReplicationRange()],
-				}),
-				lane.context(2n),
-			);
-			await waitForResolved(() => expect(passHeld).to.be.true, {
-				timeout: 1_000,
-				delayInterval: 10,
-			});
-			expect(log._successorFullRepairSessions.has(lane.peerSession)).to.be.true;
-			expect(delayedRepair.calledOnce).to.be.true;
-
-			// Meanwhile the peer confirms `written`: the older frontier drains, and
-			// its runner wakes to find it empty.
-			await db.log.onMessage(
-				new ConfirmEntriesMessage({ hashes: [written.hash] }),
-				lane.context(3n),
-			);
-			await waitForResolved(
-				() => {
-					expect(log.isEntryKnownByPeer(written.hash, remoteHash)).to.be.true;
-					expect(frontier()).to.equal(undefined);
-					expect(
-						log._repairFrontierActiveTargetsByMode
-							.get("join-authoritative")
-							?.has(remoteHash) ?? false,
-					).to.be.false;
-				},
-				{ timeout: 5_000, delayInterval: 10 },
-			);
-			expect(sent(delivered.hash)).to.be.false;
-
-			// The repair's pass still queues `delivered` with the bypass, so the
-			// mark its previous process left does not suppress it.
-			releasePass.resolve();
-			await waitForResolved(() => expect(sent(delivered.hash)).to.be.true, {
-				timeout: 2_000,
-				delayInterval: 10,
-			});
-			expect(frontier()?.has(delivered.hash)).to.be.true;
-			expect(bypassing()).to.be.true;
-		} finally {
-			releasePass.resolve();
-			heldCandidates.restore();
-			findLeaders.restore();
-			delayedRepair.restore();
-			push.restore();
-			maybeMissing.restore();
-		}
+		// A peer that does not replicate has nothing to compare.
+		const receiveEmpty = await openLane();
+		await receiveEmpty([]);
+		// This session is over when its Full arrives.
+		const receiveStale = await openLane();
+		await openLane();
+		await receiveStale();
+		expect(connected.callCount).to.equal(2);
+		expect(compare.called).to.be.false;
 	});
 
 	it("announces the authoritative empty snapshot after a reset put commits then throws", async () => {
@@ -3370,6 +3073,7 @@ describe("events", () => {
 				nativeCandidates.calledOnceWithExactly(
 					2,
 					session.peers[0].identity.publicKey.hashcode(),
+					true,
 				),
 			).to.be.true;
 			expect(indexCandidates.notCalled).to.be.true;
@@ -3434,7 +3138,8 @@ describe("events", () => {
 		try {
 			const { entry } = await reopened.add("native-append-hydrated-candidates");
 			expect(entry).to.exist;
-			expect(nativeCandidates.calledOnceWithExactly(2, selfHash)).to.be.true;
+			expect(nativeCandidates.calledOnceWithExactly(2, selfHash, true)).to.be
+				.true;
 			expect(indexCandidates.notCalled).to.be.true;
 		} finally {
 			nativeCandidates.restore();
@@ -3663,70 +3368,6 @@ describe("events", () => {
 		}
 	});
 
-	it("fences a blocked repair runner from poison and reopened frontier state", async () => {
-		const { db, log } = await openDisconnectedLog(1);
-		const firstSendStarted = pDefer<void>();
-		const secondSendStarted = pDefer<void>();
-		const releaseFirstSend = pDefer<void>();
-		const sentBatches: string[][] = [];
-		const send = sinon
-			.stub(log, "sendMaybeMissingEntriesNow")
-			.callsFake(async (...args: unknown[]) => {
-				const entries = args[1] as Map<string, unknown>;
-				sentBatches.push([...entries.keys()]);
-				if (sentBatches.length === 1) {
-					firstSendStarted.resolve();
-					await releaseFirstSend.promise;
-				} else {
-					secondSendStarted.resolve();
-				}
-			});
-
-		try {
-			log.queueRepairFrontierEntries(
-				"churn",
-				"target",
-				new Map([["old", { hash: "old" }]]),
-			);
-			log.ensureRepairFrontierRunner("churn", "target", [0, 5]);
-			await firstSendStarted.promise;
-
-			const oldRepairLifecycle =
-				log._instanceLifecycle?.ownershipLifecycleController;
-			log.poisonReplicationOwnership(new Error("forced ownership poison"));
-			expect(oldRepairLifecycle.signal.aborted).to.be.true;
-			expect(log._repairRetryTimers.size).to.equal(0);
-
-			await db.close();
-			await session.peers[0].open(db, {
-				args: { replicate: false, timeUntilRoleMaturity: 0 },
-			});
-			log.queueRepairFrontierEntries(
-				"churn",
-				"target",
-				new Map([["new", { hash: "new" }]]),
-			);
-
-			releaseFirstSend.resolve();
-			await delay(30);
-			expect(sentBatches).to.deep.equal([["old"]]);
-			expect(log._repairRetryTimers.size).to.equal(0);
-			expect([
-				...(log._repairFrontierByMode.get("churn")?.get("target")?.keys() ??
-					[]),
-			]).to.deep.equal(["new"]);
-
-			log.ensureRepairFrontierRunner("churn", "target", [0, 1_000]);
-			await secondSendStarted.promise;
-			expect(sentBatches).to.deep.equal([["old"], ["new"]]);
-		} finally {
-			releaseFirstSend.resolve();
-			log.poisonReplicationOwnership(new Error("test cleanup"));
-			send.restore();
-			log._replicationRangeMutationFailure = undefined;
-		}
-	});
-
 	it("stops a fused repair send before its next publish after poison", async () => {
 		const { log } = await openDisconnectedLog(1);
 		const publishStarted = pDefer<void>();
@@ -3802,65 +3443,35 @@ describe("events", () => {
 		}
 	});
 
-	it("aborts an in-flight TS repair fallback send when ownership is poisoned", async () => {
+	it("stops a repair when ownership is poisoned", async () => {
 		const { db, log } = await openDisconnectedLog(1);
 		const { entry } = await db.add(uuid(), { meta: { next: [] } });
-		const sendStarted = pDefer<void>();
-		const releaseSend = pDefer<void>();
-		const abortError = new Error("repair fallback send aborted");
-		let capturedSignal: AbortSignal | undefined;
-		const originalSend = log.rpc.send.bind(log.rpc);
-		const send = sinon.stub(log.rpc, "send").callsFake((async (
-			message: unknown,
-			options?: { signal?: AbortSignal },
+		const repair = log._repair;
+		repair.deps.isReady = () => true;
+		repair.deps.ask = async () => Uint8Array.of(MISSING);
+		const signals: AbortSignal[] = [];
+		repair.deps.send = async (
+			_peer: string,
+			_hashes: string[],
+			signal: AbortSignal,
 		) => {
-			if (!(message instanceof ExchangeHeadsMessage)) {
-				return originalSend(message, options);
-			}
-			capturedSignal = options?.signal;
-			sendStarted.resolve();
-			if (!capturedSignal) {
-				await releaseSend.promise;
-				return;
-			}
-			await new Promise<void>((_resolve, reject) => {
-				const rejectForAbort = () => reject(abortError);
-				if (capturedSignal?.aborted) {
-					rejectForAbort();
-				} else {
-					capturedSignal?.addEventListener("abort", rejectForAbort, {
-						once: true,
-					});
-				}
-			});
-		}) as any);
-		const ownershipLifecycleController =
-			log._instanceLifecycle?.ownershipLifecycleController;
+			signals.push(signal);
+		};
 
-		try {
-			const sending = log.sendRepairEntriesWithTransport(
-				"target",
-				new Map([[entry.hash, { hash: entry.hash }]]),
-				"simple",
-				{
-					bypassKnownPeers: true,
-					bypassRecentKnownPeers: true,
-					isStillCurrent: () =>
-						log.isRepairLifecycleActive(ownershipLifecycleController),
-					signal: ownershipLifecycleController.signal,
-				},
-			);
-			await sendStarted.promise;
-			expect(capturedSignal).to.equal(ownershipLifecycleController.signal);
+		repair.offer("target", [{ hash: entry.hash, key: 1n }]);
+		await waitForResolved(() => expect(signals).to.have.length(1));
+		expect(signals[0]!.aborted).to.be.false;
+		log.poisonReplicationOwnership(new Error("forced ownership poison"));
+		expect(signals[0]!.aborted).to.be.true;
+		repair.offer("target", [{ hash: entry.hash, key: 1n }]);
+		expect(repair.peers.size).to.equal(0);
 
-			log.poisonReplicationOwnership(new Error("forced ownership poison"));
-			await expect(sending).to.be.rejectedWith(abortError.message);
-			expect(send.callCount).to.equal(1);
-		} finally {
-			releaseSend.resolve();
-			send.restore();
-			log._replicationRangeMutationFailure = undefined;
-		}
+		await db.close();
+		await session.peers[0].open(db, {
+			args: { replicate: false, timeUntilRoleMaturity: 0 },
+		});
+		expect(log._repair).to.not.equal(repair);
+		log._replicationRangeMutationFailure = undefined;
 	});
 
 	it("fences a blocked replication-change callback from reopened state", async () => {
@@ -3899,25 +3510,20 @@ describe("events", () => {
 				args: { replicate: false, timeUntilRoleMaturity: 0 },
 			});
 			const freshCheckedPrune = log._checkedPrune;
-			const freshRecentRepairDispatch = log._recentRepairDispatch;
+			const freshRepair = log._repair;
 			const freshRepairTimers = log._repairRetryTimers;
 			const freshGidHistory = log._gidPeersHistory;
-			const freshFrontier = log._repairFrontierByMode;
 
 			releaseTrim.resolve();
 			expect(await changing).to.equal(false);
 			await delay(275);
 			expect(log._checkedPrune).to.equal(freshCheckedPrune);
-			expect(log._recentRepairDispatch).to.equal(freshRecentRepairDispatch);
+			expect(log._repair).to.equal(freshRepair);
+			expect(freshRepair.peers.size).to.equal(0);
 			expect(log._repairRetryTimers).to.equal(freshRepairTimers);
 			expect(log._gidPeersHistory).to.equal(freshGidHistory);
-			expect(log._repairFrontierByMode).to.equal(freshFrontier);
-			expect(freshRecentRepairDispatch.size).to.equal(0);
 			expect(freshRepairTimers.size).to.equal(0);
 			expect(freshGidHistory.size).to.equal(0);
-			for (const targets of freshFrontier.values()) {
-				expect(targets.size).to.equal(0);
-			}
 		} finally {
 			releaseTrim.resolve();
 			trim.restore();

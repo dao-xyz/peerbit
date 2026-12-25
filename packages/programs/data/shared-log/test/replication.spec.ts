@@ -31,15 +31,10 @@ import {
 	decodeReplicas,
 	maxReplicas,
 } from "../src/replication.js";
-import {
-	MoreSymbols,
-	RatelessIBLTSynchronizer,
-	RequestMoreSymbols,
-	StartSync,
-} from "../src/sync/rateless-iblt.js";
+import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
+import { CompareBuckets, OfferEntries } from "../src/sync/repair.js";
 import {
 	ConfirmEntriesMessage,
-	RequestMaybeSync,
 	ResponseMaybeSync,
 	SimpleSyncronizer,
 } from "../src/sync/simple.js";
@@ -825,10 +820,6 @@ testSetups.forEach((setup) => {
 						let remoteFetchOptions: any[] = [];
 						const db1LogGet = db1.log.log.get.bind(db1.log.log);
 						const presence = sinon.spy(db1.log.log, "hasMany");
-						const retireFrontier = sinon.spy(
-							db1.log as any,
-							"clearRepairFrontierHashes",
-						);
 
 						db1.log.log.get = async (hash, options) => {
 							if (hash === second.entry.hash) {
@@ -855,8 +846,7 @@ testSetups.forEach((setup) => {
 									.map((x) => x.hash),
 							).to.deep.equal([first.entry.hash]);
 						});
-						// Wait for authoritative rejection, not a quiet period: the stale
-						// offer must be retired before any payload lookup is needed.
+						// Wait until the stale offer has been checked, not for a quiet period.
 						await waitForResolved(async () => {
 							const results = await Promise.all(
 								presence
@@ -866,12 +856,6 @@ testSetups.forEach((setup) => {
 							);
 							expect(results.some((present) => !present.has(second.entry.hash)))
 								.to.be.true;
-							expect(
-								retireFrontier.calledWith(
-									session.peers[1].identity.publicKey.hashcode(),
-									[second.entry.hash],
-								),
-							).to.be.true;
 						});
 						expect(remoteFetchOptions).to.be.empty;
 					});
@@ -1885,11 +1869,7 @@ testSetups.forEach((setup) => {
 				min: number;
 				max?: number;
 				beforeOther?: () => Promise<any> | void;
-				beforeOpenJoiners?: () => Promise<any> | void;
 				waitForPruneDelay?: number;
-				sync?: {
-					repairSweepTargetBufferSize?: number;
-				};
 			}) => {
 				db1 = await session.peers[0].open(new EventStore<string, any>(), {
 					args: {
@@ -1897,13 +1877,11 @@ testSetups.forEach((setup) => {
 						replicate: false,
 						timeUntilRoleMaturity: 1000,
 						setup,
-						sync: props.sync,
 						waitForPruneDelay: props?.waitForPruneDelay || 5e3,
 					},
 				});
 
 				await props.beforeOther?.();
-				await props.beforeOpenJoiners?.();
 				db2 = (await EventStore.open<EventStore<string, any>>(
 					db1.address!,
 					session.peers[1],
@@ -2570,13 +2548,7 @@ testSetups.forEach((setup) => {
 									probability: scaleChaosProbability(0.45),
 								},
 								{
-									type: RequestMaybeSync,
-									minDelayMs: scaleChaosDelay(30),
-									maxDelayMs: scaleChaosDelay(140),
-									probability: scaleChaosProbability(0.35),
-								},
-								{
-									type: ResponseMaybeSync,
+									type: OfferEntries,
 									minDelayMs: scaleChaosDelay(30),
 									maxDelayMs: scaleChaosDelay(140),
 									probability: scaleChaosProbability(0.35),
@@ -2588,21 +2560,9 @@ testSetups.forEach((setup) => {
 									probability: scaleChaosProbability(0.3),
 								},
 								{
-									type: StartSync,
+									type: CompareBuckets,
 									minDelayMs: scaleChaosDelay(30),
 									maxDelayMs: scaleChaosDelay(160),
-									probability: scaleChaosProbability(0.25),
-								},
-								{
-									type: MoreSymbols,
-									minDelayMs: scaleChaosDelay(20),
-									maxDelayMs: scaleChaosDelay(120),
-									probability: scaleChaosProbability(0.25),
-								},
-								{
-									type: RequestMoreSymbols,
-									minDelayMs: scaleChaosDelay(20),
-									maxDelayMs: scaleChaosDelay(120),
 									probability: scaleChaosProbability(0.25),
 								},
 								{
@@ -2642,9 +2602,6 @@ testSetups.forEach((setup) => {
 							// joiners are mature replicators before we start checking the final
 							// per-store metadata contract.
 							await waitForDb1Replicators();
-							// SharedLog now schedules its own delayed authoritative join repair.
-							// Keep this test on the real contract instead of forcing a manual
-							// `rebalanceAll()` from the test itself.
 
 							const check = async (store: EventStore<string, any>) => {
 								const entries = await store.log.log.toArray();
@@ -2656,16 +2613,6 @@ testSetups.forEach((setup) => {
 									}
 								}
 								expect(replicated3Times).equal(entryCount);
-							};
-							const getJoinRepairDispatches = () => {
-								return [db1, db2, db3].reduce((sum, store) => {
-									const metrics = (store.log as any)._repairMetrics;
-									return (
-										sum +
-										(metrics?.["join-warmup"]?.dispatches ?? 0) +
-										(metrics?.["join-authoritative"]?.dispatches ?? 0)
-									);
-								}, 0);
 							};
 
 							await waitForResolved(async () => {
@@ -2681,71 +2628,6 @@ testSetups.forEach((setup) => {
 								// proves whether the pre-join history converged correctly.
 								await check(db3);
 							}, commitReplicationWait);
-							// This focused regression keeps the product-side self-heal path under
-							// coverage: late historical backfill must now come from SharedLog's own
-							// join repair dispatches, not from a test-driven `rebalanceAll()`.
-							expect(getJoinRepairDispatches()).greaterThan(0);
-						});
-
-						it("control per commmit put before join recovers through scheduled authoritative repair when warmup is dropped", async () => {
-							const entryCount = 12;
-							let droppedWarmupEntries = 0;
-							let authoritativeDispatches = 0;
-							let dispatchStub: sinon.SinonStub | undefined;
-
-							try {
-								await init({
-									min: 1,
-									beforeOther: async () => {
-										for (let i = 0; i < entryCount; i++) {
-											await db1.add("hello", {
-												replicas: new AbsoluteReplicas(3),
-												meta: { next: [] },
-											});
-										}
-									},
-									beforeOpenJoiners: () => {
-										const originalDispatch = (
-											db1.log as any
-										).dispatchMaybeMissingEntries.bind(db1.log);
-										dispatchStub = sinon
-											.stub(db1.log as any, "dispatchMaybeMissingEntries")
-											.callsFake((...args: any[]) => {
-												const [target, entries, options] = args as [
-													string,
-													Map<string, any>,
-													{ mode?: string },
-												];
-												if (options?.mode === "join-warmup") {
-													droppedWarmupEntries += entries.size;
-													return;
-												}
-												if (options?.mode === "join-authoritative") {
-													authoritativeDispatches += 1;
-												}
-												return originalDispatch(target, entries, options);
-											});
-									},
-								});
-
-								await waitForDb1Replicators();
-								await waitForResolved(() => {
-									expect(authoritativeDispatches).greaterThan(0);
-								}, commitReplicationWait);
-
-								const check = async (store: EventStore<string, any>) => {
-									const entries = await store.log.log.toArray();
-									expect(entries.length).equal(entryCount);
-									for (const entry of entries) {
-										expect(decodeReplicas(entry).getValue(store.log)).equal(3);
-									}
-								};
-								await waitForResolved(() => check(db2), commitReplicationWait);
-								await waitForResolved(() => check(db3), commitReplicationWait);
-								expect(droppedWarmupEntries).greaterThan(0);
-							} finally {
-								dispatchStub?.restore();
-							}
 						});
 
 						it("control per commmit put before join converges under deterministic delayed repair traffic", async () => {
@@ -2899,520 +2781,6 @@ testSetups.forEach((setup) => {
 								}
 							},
 						);
-
-						(setup.name === "u64-iblt" ? it : it.skip)(
-							"control per commmit put before join repairs when joiner request responses are dropped",
-							async () => {
-								const entryCount = 12;
-								let dispatchStub: sinon.SinonStub | undefined;
-								let droppedResponses = 0;
-								let db3SendStub: sinon.SinonStub | undefined;
-
-								try {
-									await init({
-										min: 1,
-										beforeOther: async () => {
-											const value = "hello";
-											for (let i = 0; i < entryCount; i++) {
-												await db1.add(value, {
-													replicas: new AbsoluteReplicas(3),
-													meta: { next: [] },
-												});
-											}
-										},
-										beforeOpenJoiners: () => {
-											dispatchStub = sinon
-												.stub(db1.log as any, "dispatchMaybeMissingEntries")
-												.callsFake(() => undefined);
-										},
-									});
-
-									await waitForDb1Replicators();
-									dispatchStub?.restore();
-									dispatchStub = undefined;
-
-									const originalDb3Send = db3.log.rpc.send.bind(db3.log.rpc);
-									db3SendStub = sinon
-										.stub(db3.log.rpc, "send")
-										.callsFake((msg: any, options: any) => {
-											if (msg instanceof ResponseMaybeSync) {
-												droppedResponses += 1;
-												return Promise.resolve();
-											}
-											return originalDb3Send(msg, options);
-										});
-
-									(db1.log as any).scheduleRepairSweep({
-										mode: "join-authoritative",
-										peers: new Set([
-											session.peers[2].identity.publicKey.hashcode(),
-										]),
-									});
-
-									await waitForResolved(async () => {
-										const entries = await db3.log.log.toArray();
-										expect(entries.length).equal(entryCount);
-										for (const entry of entries) {
-											expect(decodeReplicas(entry).getValue(db3.log)).equal(3);
-										}
-									}, commitReplicationWait);
-									expect(droppedResponses).greaterThan(0);
-								} finally {
-									db3SendStub?.restore();
-									dispatchStub?.restore();
-								}
-							},
-						);
-
-						it("control per commmit put before join uses receipts instead of known-peer hints for authoritative repair", async () => {
-							const entryCount = 12;
-							let dispatchStub: sinon.SinonStub | undefined;
-							let pushStub: sinon.SinonStub | undefined;
-							let sendNowStub: sinon.SinonStub | undefined;
-
-							try {
-								await init({
-									min: 1,
-									beforeOther: async () => {
-										const value = "hello";
-										for (let i = 0; i < entryCount; i++) {
-											await db1.add(value, {
-												replicas: new AbsoluteReplicas(3),
-												meta: { next: [] },
-											});
-										}
-									},
-									beforeOpenJoiners: () => {
-										const originalDispatch = (db1.log as any).dispatchMaybeMissingEntries.bind(db1.log);
-										dispatchStub = sinon
-											.stub(db1.log as any, "dispatchMaybeMissingEntries")
-											.callsFake((...args: any[]) => {
-												const [_target, _entries, options] = args as [string, Map<string, any>, { mode?: string }];
-												if (
-													options?.mode === "join-warmup" ||
-													options?.mode === "join-authoritative"
-												) {
-													return;
-												}
-												return originalDispatch(...args);
-											});
-									},
-								});
-
-								await waitForDb1Replicators();
-								dispatchStub?.restore();
-								dispatchStub = undefined;
-
-								const target =
-									session.peers[1].identity.publicKey.hashcode();
-								const log = db1.log as any;
-								const entries = new Map(
-									(await db1.log.log.toArray()).map((entry) => [
-										entry.hash,
-										entry,
-									]),
-								);
-								expect(entries.size).equal(entryCount);
-
-								// A local known-peer hint is only an optimization. Authoritative
-								// join repair is receipt-driven and must still send until the target
-								// confirms the hashes.
-								log.markEntriesKnownByPeer(entries.keys(), target);
-
-								const pushed = new Set<string>();
-								pushStub = sinon
-									.stub(log, "pushRepairEntries")
-									.callsFake(async (...args: any[]) => {
-										const [sentTarget, sentEntries] = args as [
-											string,
-											Map<string, any>,
-										];
-										if (sentTarget !== target) {
-											return;
-										}
-										for (const hash of sentEntries.keys()) {
-											pushed.add(hash);
-										}
-									});
-								await log.sendMaybeMissingEntriesNow(target, entries, {
-									bypassKnownPeerHints: true,
-									bypassRecentDedupe: true,
-									mode: "join-authoritative",
-									transport: "simple",
-								});
-								expect(pushed.size).equal(entryCount);
-								pushStub.restore();
-								pushStub = undefined;
-
-								const frontier = log._repairFrontierByMode.get(
-									"join-authoritative",
-								);
-								frontier.delete(target);
-								sendNowStub = sinon
-									.stub(log, "sendMaybeMissingEntriesNow")
-									.callsFake(() => Promise.resolve());
-								log.scheduleRepairSweep({
-									mode: "join-authoritative",
-									peers: new Set([target]),
-								});
-
-								await waitForResolved(async () => {
-									expect(frontier.get(target)?.size ?? 0).equal(entryCount);
-								}, commitReplicationWait);
-							} finally {
-								sendNowStub?.restore();
-								pushStub?.restore();
-								dispatchStub?.restore();
-							}
-						});
-
-						it("control per commmit put before join keeps the full authoritative repair frontier across sweep flushes", async () => {
-							const entryCount = 40;
-							const repairSweepTargetBufferSize = 8;
-							let joinWarmupEntriesSuppressed = 0;
-							let joinAuthoritativeDispatches = 0;
-							let dispatchStub: sinon.SinonStub | undefined;
-							let sendStub: sinon.SinonStub | undefined;
-
-							try {
-								await init({
-									min: 1,
-									sync: { repairSweepTargetBufferSize },
-									beforeOther: async () => {
-										const value = "hello";
-										for (let i = 0; i < entryCount; i++) {
-											await db1.add(value, {
-												replicas: new AbsoluteReplicas(3),
-												meta: { next: [] },
-											});
-										}
-									},
-									beforeOpenJoiners: () => {
-										const originalDispatch = (db1.log as any).dispatchMaybeMissingEntries.bind(db1.log);
-										dispatchStub = sinon
-											.stub(db1.log as any, "dispatchMaybeMissingEntries")
-											.callsFake((...args: any[]) => {
-												const [target, entries, options] = args as [string, Map<string, any>, { mode?: string }];
-												if (options?.mode === "join-warmup") {
-													joinWarmupEntriesSuppressed += entries.size;
-													return;
-												}
-												return originalDispatch(target, entries, options);
-											});
-
-										// Keep the regression focused on frontier bookkeeping. Suppress the
-										// actual join-authoritative send so receipt confirmations cannot clear
-										// the frontier before we inspect it. The old bug left only the last
-										// flushed chunk in the frontier when the sweep buffer rolled over.
-										sendStub = sinon
-											.stub(db1.log as any, "sendMaybeMissingEntriesNow")
-											.callsFake((...args: unknown[]) => {
-												const [_target, _entries, options] = args as [string, Map<string, any>, { mode?: string }];
-												if (options?.mode === "join-authoritative") {
-													joinAuthoritativeDispatches += 1;
-												}
-												return Promise.resolve();
-											});
-									},
-								});
-
-								await waitForDb1Replicators();
-
-								const joiner1 = session.peers[1].identity.publicKey.hashcode();
-								const joiner2 = session.peers[2].identity.publicKey.hashcode();
-								const getFrontierSize = (target: string) =>
-									((db1.log as any)._repairFrontierByMode
-										?.get("join-authoritative")
-										?.get(target) as Map<string, any> | undefined)?.size ?? 0;
-
-								await waitForResolved(async () => {
-									expect(getFrontierSize(joiner1)).equal(entryCount);
-									expect(getFrontierSize(joiner2)).equal(entryCount);
-								}, commitReplicationWait);
-
-								// This regression forces authoritative repair to span multiple buffered
-								// flushes. The old bug overwrote the pending frontier with the last
-								// flushed batch, which left a late joiner stuck with only a trailing
-								// subset of the historical backfill.
-								expect(joinWarmupEntriesSuppressed).greaterThan(repairSweepTargetBufferSize);
-								expect(joinAuthoritativeDispatches).greaterThan(1);
-							} finally {
-								sendStub?.restore();
-								dispatchStub?.restore();
-							}
-						});
-
-						it("control per commmit put before join preserves pending authoritative frontier across partial follow-up sweeps", async () => {
-							const entryCount = 24;
-							const repairSweepTargetBufferSize = 8;
-							let partialSweepActive = false;
-							let partialFindCalls = 0;
-							let dispatchStub: sinon.SinonStub | undefined;
-							let sendStub: sinon.SinonStub | undefined;
-							let findLeadersStub: sinon.SinonStub | undefined;
-
-							try {
-								await init({
-									min: 1,
-									sync: { repairSweepTargetBufferSize },
-									beforeOther: async () => {
-										const value = "hello";
-										for (let i = 0; i < entryCount; i++) {
-											await db1.add(value, {
-												replicas: new AbsoluteReplicas(3),
-												meta: { next: [] },
-											});
-										}
-									},
-									beforeOpenJoiners: () => {
-										const originalDispatch = (db1.log as any).dispatchMaybeMissingEntries.bind(db1.log);
-										dispatchStub = sinon
-											.stub(db1.log as any, "dispatchMaybeMissingEntries")
-											.callsFake((...args: any[]) => {
-												const [target, entries, options] = args as [string, Map<string, any>, { mode?: string }];
-												if (options?.mode === "join-warmup") {
-													return;
-												}
-												return originalDispatch(target, entries, options);
-											});
-
-										sendStub = sinon
-											.stub(db1.log as any, "sendMaybeMissingEntriesNow")
-											.callsFake(() => Promise.resolve());
-
-										const originalFindLeaders = (db1.log as any).findLeaders.bind(db1.log);
-										findLeadersStub = sinon
-											.stub(db1.log as any, "findLeaders")
-											.callsFake((...args: any[]) => {
-												if (partialSweepActive) {
-													partialFindCalls += 1;
-													return Promise.resolve(new Map());
-												}
-												return originalFindLeaders(...args);
-											});
-									},
-								});
-
-								await waitForDb1Replicators();
-
-								const joiner = session.peers[1].identity.publicKey.hashcode();
-								const getFrontierSize = () =>
-									((db1.log as any)._repairFrontierByMode
-										?.get("join-authoritative")
-										?.get(joiner) as Map<string, any> | undefined)?.size ?? 0;
-
-								await waitForResolved(async () => {
-									expect(getFrontierSize()).equal(entryCount);
-								}, commitReplicationWait);
-
-								partialSweepActive = true;
-								(db1.log as any).scheduleRepairSweep({
-									mode: "join-authoritative",
-									peers: new Set([joiner]),
-								});
-
-								await waitForResolved(async () => {
-									expect(partialFindCalls).greaterThan(0);
-								}, commitReplicationWait);
-
-								expect(getFrontierSize()).equal(entryCount);
-							} finally {
-								findLeadersStub?.restore();
-								sendStub?.restore();
-								dispatchStub?.restore();
-							}
-						});
-
-						it("control per commmit put before join queues full-replica history despite empty transient leader view", async () => {
-							const entryCount = 24;
-							const repairSweepTargetBufferSize = 8;
-							let dispatchStub: sinon.SinonStub | undefined;
-							let sendStub: sinon.SinonStub | undefined;
-							let findLeadersStub: sinon.SinonStub | undefined;
-							let subscribersStub: sinon.SinonStub | undefined;
-
-							try {
-								await init({
-									min: 1,
-									sync: { repairSweepTargetBufferSize },
-									beforeOther: async () => {
-										const value = "hello";
-										for (let i = 0; i < entryCount; i++) {
-											await db1.add(value, {
-												replicas: new AbsoluteReplicas(3),
-												meta: { next: [] },
-											});
-										}
-									},
-									beforeOpenJoiners: () => {
-										(db1.log as any).uniqueReplicators.add(
-											"synthetic-stale-replicator",
-										);
-										const originalGetTopicSubscribers = (db1.log as any)._getTopicSubscribers.bind(db1.log);
-										subscribersStub = sinon
-											.stub(db1.log as any, "_getTopicSubscribers")
-											.callsFake(async (...args: any[]) => [
-												...(await originalGetTopicSubscribers(...args)),
-												{ hashcode: () => "synthetic-stale-subscriber" },
-											]);
-
-										const originalDispatch = (db1.log as any).dispatchMaybeMissingEntries.bind(db1.log);
-										dispatchStub = sinon
-											.stub(db1.log as any, "dispatchMaybeMissingEntries")
-											.callsFake((...args: any[]) => {
-												const [_target, _entries, options] = args as [string, Map<string, any>, { mode?: string }];
-												if (options?.mode === "join-warmup") {
-													return;
-												}
-												return originalDispatch(...args);
-											});
-
-										sendStub = sinon
-											.stub(db1.log as any, "sendMaybeMissingEntriesNow")
-											.callsFake(() => Promise.resolve());
-
-										findLeadersStub = sinon
-											.stub(db1.log as any, "findLeaders")
-											.callsFake(() => Promise.resolve(new Map()));
-									},
-								});
-
-								await waitForDb1Replicators();
-
-								const joiner1 = session.peers[1].identity.publicKey.hashcode();
-								const joiner2 = session.peers[2].identity.publicKey.hashcode();
-								const getFrontierSize = (target: string) =>
-									((db1.log as any)._repairFrontierByMode
-										?.get("join-authoritative")
-										?.get(target) as Map<string, any> | undefined)?.size ?? 0;
-
-								await waitForResolved(async () => {
-									expect(getFrontierSize(joiner1)).equal(entryCount);
-									expect(getFrontierSize(joiner2)).equal(entryCount);
-								}, commitReplicationWait);
-							} finally {
-								findLeadersStub?.restore();
-								subscribersStub?.restore();
-								sendStub?.restore();
-								dispatchStub?.restore();
-							}
-						});
-
-						it("control per commmit put before join widens authoritative frontier on later sweeps", async () => {
-							const entryCount = 24;
-							const repairSweepTargetBufferSize = 8;
-							let partialSweepActive = true;
-							let partialSweepQueued = 0;
-							const partialAllowedHashes = new Set<string>();
-							let dispatchStub: sinon.SinonStub | undefined;
-							let sendStub: sinon.SinonStub | undefined;
-							let findLeadersStub: sinon.SinonStub | undefined;
-							let fullReplicaCandidatesStub: sinon.SinonStub | undefined;
-
-							try {
-								await init({
-									min: 1,
-									sync: { repairSweepTargetBufferSize },
-									beforeOther: async () => {
-										const value = "hello";
-										for (let i = 0; i < entryCount; i++) {
-											await db1.add(value, {
-												replicas: new AbsoluteReplicas(3),
-												meta: { next: [] },
-											});
-										}
-									},
-									beforeOpenJoiners: () => {
-										const joiner = session.peers[1].identity.publicKey.hashcode();
-										fullReplicaCandidatesStub = sinon
-											.stub(db1.log as any, "getFullReplicaRepairCandidates")
-											.callsFake(async (...args: any[]) => {
-												const extraPeers = args[0] as Iterable<string> | undefined;
-												const candidates = new Set<string>([
-													session.peers[0].identity.publicKey.hashcode(),
-													...(extraPeers ?? []),
-													"synthetic-full-replica-candidate",
-													"synthetic-full-replica-candidate-2",
-												]);
-												return candidates;
-											});
-										const originalDispatch = (db1.log as any).dispatchMaybeMissingEntries.bind(db1.log);
-										dispatchStub = sinon
-											.stub(db1.log as any, "dispatchMaybeMissingEntries")
-											.callsFake((...args: any[]) => {
-												const [target, entries, options] = args as [string, Map<string, any>, { mode?: string }];
-												if (options?.mode === "join-warmup") {
-													return;
-												}
-												if (
-													options?.mode === "join-authoritative" &&
-													target === joiner
-												) {
-													partialSweepQueued += entries.size;
-												}
-												return originalDispatch(target, entries, options);
-											});
-
-										sendStub = sinon
-											.stub(db1.log as any, "sendMaybeMissingEntriesNow")
-											.callsFake(() => Promise.resolve());
-
-										const originalFindLeaders = (db1.log as any).findLeaders.bind(db1.log);
-										findLeadersStub = sinon
-											.stub(db1.log as any, "findLeaders")
-											.callsFake(async (...args: any[]) => {
-												const leaders = await originalFindLeaders(...args);
-												if (!partialSweepActive) {
-													return leaders;
-												}
-												const entry = args[1] as { hash?: string };
-												if (!entry?.hash) {
-													return leaders;
-												}
-												if (partialAllowedHashes.size < Math.floor(entryCount / 2)) {
-													partialAllowedHashes.add(entry.hash);
-													return leaders;
-												}
-												if (!partialAllowedHashes.has(entry.hash)) {
-													const narrowed = new Map(leaders);
-													narrowed.delete(joiner);
-													return narrowed;
-												}
-												return leaders;
-											});
-									},
-								});
-
-								await waitForDb1Replicators();
-
-								const joiner = session.peers[1].identity.publicKey.hashcode();
-								const getFrontierSize = () =>
-									((db1.log as any)._repairFrontierByMode
-										?.get("join-authoritative")
-										?.get(joiner) as Map<string, any> | undefined)?.size ?? 0;
-
-								await waitForResolved(async () => {
-									expect(getFrontierSize()).greaterThan(0);
-									expect(getFrontierSize()).lessThan(entryCount);
-								}, commitReplicationWait);
-
-								partialSweepActive = false;
-								(db1.log as any).scheduleRepairSweep({
-									mode: "join-authoritative",
-									peers: new Set([joiner]),
-								});
-
-								await waitForResolved(async () => {
-									expect(getFrontierSize()).equal(entryCount);
-								}, commitReplicationWait);
-								expect(partialSweepQueued).greaterThan(0);
-							} finally {
-								fullReplicaCandidatesStub?.restore();
-								findLeadersStub?.restore();
-								sendStub?.restore();
-								dispatchStub?.restore();
-							}
-						});
 
 						it("control per commmit", async () => {
 							const entryCount = 100;

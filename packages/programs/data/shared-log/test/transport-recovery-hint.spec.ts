@@ -79,8 +79,10 @@ describe("receive admission transport recovery hint lifecycle", () => {
 		expect(proof).not.to.equal(undefined);
 		const sender = sinon.spy(log._v2Send, "resumeAfterTransportRecovery");
 		const receiver = sinon.spy(log._v2Receive, "resumeAfterTransportRecovery");
+		const repair = sinon.spy(log._repair, "connected");
 		expect(listeners).to.have.length(1);
 		pubsub.dispatchEvent(event());
+		expect(repair.calledOnceWithExactly(peerHash)).to.equal(true);
 		expect(sender.calledOnceWithExactly(peerHash, peerSession)).to.equal(true);
 		expect(
 			receiver.calledOnceWithExactly({ peerHash, peerSession, receiveEpoch }),
@@ -93,6 +95,7 @@ describe("receive admission transport recovery hint lifecycle", () => {
 
 		sender.resetHistory();
 		receiver.resetHistory();
+		repair.resetHistory();
 		pubsub.dispatchEvent(
 			new CustomEvent(eventName, {
 				detail: new Ed25519PublicKey({
@@ -103,6 +106,7 @@ describe("receive admission transport recovery hint lifecycle", () => {
 		log._peerSessions.rotate(peerHash, "departing");
 		pubsub.dispatchEvent(event());
 		expect(sender.notCalled && receiver.notCalled).to.equal(true);
+		expect(repair.notCalled).to.equal(true);
 
 		const oldListener = listeners[0];
 		await store.close();
