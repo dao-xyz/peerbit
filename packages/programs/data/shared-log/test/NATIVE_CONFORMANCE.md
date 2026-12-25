@@ -75,7 +75,7 @@ once" assertion measures the same thing on both backends. The companion
 repair-hint filter these tests use to exclude legitimate re-sends was likewise
 made backend-agnostic (`isRepairHintExchangeHeadsMessage`, recognizing the
 `EXCHANGE_HEADS_REPAIR_HINT` reserved bit on both message types), since the
-product tags that bit identically on both paths (`pushRepairEntries` in
+product tags that bit identically on both paths (`pushEntryHashes` in
 `src/index.ts`). Both changes are test-only and no-ops for the default (JS) count.
 
 `start/stop replicate on connect` is the single test lifted from the otherwise
