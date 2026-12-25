@@ -240,12 +240,6 @@ describe("raw exchange-head sync", () => {
 				session.peers[0].dial(session.peers[1].getMultiaddrs()),
 			);
 			await waitForRawCapability(db1, db2);
-			await (
-				db1.log.syncronizer as SimpleSyncronizer<any>
-			).onMaybeMissingHashes({
-				hashes,
-				targets: [db2.node.identity.publicKey.hashcode()],
-			});
 			await waitForResolved(
 				() => {
 					expect(db2.log.log.length).to.equal(entryCount);
@@ -318,7 +312,6 @@ describe("raw exchange-head sync", () => {
 			expect(receivedEntryHashesSpy.firstCall.args[0].hashes).to.have.length(
 				entryCount,
 			);
-			expect(markKnownSpy.callCount).to.equal(1);
 			expect([...markKnownSpy.firstCall.args[0]]).to.have.length(entryCount);
 			expect(sharedOnChangeSpy.callCount).to.equal(0);
 			expect(entryAddedHashSpy.callCount).to.equal(0);

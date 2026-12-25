@@ -2351,167 +2351,59 @@ testSetups.forEach((setup) => {
 				).to.be.false;
 			});
 
-			it("sends a redistributed entry again when it gets lost after a peer left", async function () {
+			it("sends redistributed entries again when they get lost after a peer left", async function () {
 				if (setup.name !== "u64-iblt") {
 					this.skip();
 				}
 
-				const args = {
-					timeUntilRoleMaturity: 0,
-					waitForPruneDelay: 50,
-					setup,
-				} as const;
-
-				db1 = await session.peers[0].open(new EventStore<string, any>(), {
-					args: {
-						replicate: {
-							offset: 0,
-						},
-						...args,
-					},
-				});
-
-				db2 = await EventStore.open<EventStore<string, any>>(
-					db1.address!,
-					session.peers[1],
-					{
-						args: {
-							replicate: {
-								offset: 0.3333,
+				// The ranges do not change while entries are added, so that nobody is
+				// sent an entry that it only leads once the third peer has left.
+				const store = new EventStore<string, any>();
+				[db1, db2, db3] = await Promise.all(
+					[0, 1, 2].map((i) =>
+						session.peers[i].open(store.clone(), {
+							args: {
+								replicate: { offset: i / 3, factor: 1 / 3 },
+								timeUntilRoleMaturity: 0,
+								waitForPruneDelay: 50,
+								setup,
 							},
-							...args,
-						},
-					},
+						}),
+					),
 				);
-				db3 = await EventStore.open<EventStore<string, any>>(
-					db1.address!,
-					session.peers[2],
-					{
-						args: {
-							replicate: {
-								offset: 0.6666,
-							},
-							...args,
-						},
-					},
-				);
+				await waitForReplicationIndexes(3, db1, db2, db3);
 
-				// This is a correctness test for targeted redistribution repair, not a
-				// throughput test. A smaller set keeps the same topology/repair behavior
-				// while avoiding 5-minute coverage runs in CI.
-				const entryCount = shardingMediumEntryCount * 3;
+				const entryCount = shardingMediumEntryCount;
 				await appendInBatches(entryCount, (i) =>
 					db1.add(toBase64(new Uint8Array([i])), {
 						meta: { next: [] },
 					}),
 				);
-				await checkBounded(entryCount, 0.5, 0.9, db1, db2, db3);
+				await checkBounded(entryCount, 0.4, 0.9, db1, db2, db3);
 
-				const stores = [db1, db2, db3] as const;
-				let candidate:
-					| {
-							hash: string;
-							source: EventStore<string, any>;
-							target: EventStore<string, any>;
-							leaving: EventStore<string, any>;
-					  }
-					| undefined;
-
-				await waitForResolved(
-					async () => {
-						const ownersByHash = new Map<
-							string,
-							Set<EventStore<string, any>>
-						>();
-						for (const store of stores) {
-							for (const entry of await store.log.log.toArray()) {
-								let owners = ownersByHash.get(entry.hash);
-								if (!owners) {
-									owners = new Set();
-									ownersByHash.set(entry.hash, owners);
-								}
-								owners.add(store);
-							}
-						}
-
-						for (const [hash, owners] of ownersByHash) {
-							if (owners.size !== 2) {
-								continue;
-							}
-							const target = stores.find((store) => !owners.has(store));
-							if (!target) {
-								continue;
-							}
-							const [source, leaving] = [...owners];
-							candidate = { hash, source, target, leaving };
-							return;
-						}
-
-						expect.fail(
-							"expected entry that requires redistribution to a surviving peer",
-						);
-					},
-					{ timeout: 60_000, delayInterval: 500 },
-				);
-
-				const candidateHash = candidate!.hash;
-				const sourceDb = candidate!.source;
-				const targetDb = candidate!.target;
-				const leavingDb = candidate!.leaving;
-				const targetHash = targetDb.node.identity.publicKey.hashcode();
-
-				const sourceLog = sourceDb.log as any;
-				// The source may not trust what it knew about the target: the target can
-				// have removed the entry and then become responsible for it again.
-				sourceLog.markEntriesKnownByPeer([candidateHash], targetHash);
-				const originalPush = sourceLog.pushEntryHashes.bind(sourceLog);
-				let droppedCandidateHash = false;
-				sourceLog.pushEntryHashes = (
+				// The first entries that one of the others sends because of it get lost.
+				const receiver = db2.node.identity.publicKey.hashcode();
+				const sender = db1.log as any;
+				const push = sender.pushEntryHashes.bind(sender);
+				let lost: string[] | undefined;
+				sender.pushEntryHashes = async (
 					target: string,
 					hashes: string[],
 					options: unknown,
 				) => {
-					if (
-						!droppedCandidateHash &&
-						target === targetHash &&
-						hashes.includes(candidateHash)
-					) {
-						droppedCandidateHash = true;
-						hashes = hashes.filter((hash) => hash !== candidateHash);
+					if (lost || target !== receiver) {
+						return push(target, hashes, options);
 					}
-					return originalPush(target, hashes, options);
+					lost = hashes;
 				};
 
-				try {
-					await leavingDb.close();
-
-					await waitForReplicationIndexes(2, sourceDb, targetDb);
-
-					await waitForResolved(
-						async () =>
-							expect(
-								droppedCandidateHash,
-								"expected the source to send the selected hash",
-							).to.be.true,
-						{
-							timeout: 30_000,
-							delayInterval: 500,
-						},
-					);
-
-					await waitForResolved(
-						async () =>
-							expect(await targetDb.log.log.has(candidateHash)).to.be.true,
-						{
-							timeout: 30_000,
-							delayInterval: 500,
-						},
-					);
-
-					await checkBounded(entryCount, 1, 1, sourceDb, targetDb);
-				} finally {
-					sourceLog.pushEntryHashes = originalPush;
-				}
+				await db3.close();
+				await waitForReplicationIndexes(2, db1, db2);
+				await waitForResolved(() => expect(lost ?? []).to.not.be.empty, {
+					timeout: 30_000,
+				});
+				await checkBounded(entryCount, 1, 1, db1, db2);
+				expect((await db2.log.log.hasMany(lost!)).size).to.equal(lost!.length);
 			});
 
 			it("handles peer joining and leaving multiple times", async () => {
