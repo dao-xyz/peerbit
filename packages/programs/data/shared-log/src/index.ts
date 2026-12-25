@@ -9411,6 +9411,14 @@ export class SharedLog<
 				return [];
 			}
 
+			const owned =
+				reset || rangeArgs.some((rangeArg) => rangeArg.offset == null)
+					? await this.getMyReplicationSegments()
+					: [];
+			this.throwIfReplicationOwnershipLifecycleInactive(
+				replicationOwnershipLifecycleController,
+			);
+
 			for (const rangeArg of rangeArgs) {
 				let timestamp: bigint | undefined = undefined;
 				if (rangeArg.id != null) {
@@ -9441,25 +9449,36 @@ export class SharedLog<
 				let factorDenormalized = !normalized
 					? factor
 					: this.indexableDomain.numbers.denormalize(factor as number);
-				rangesToReplicate.push(
-					new this.indexableDomain.constructorRange({
-						id: rangeArg.id,
-						// @ts-ignore
-						offset: offset,
-						// @ts-ignore
-						width: (factor === "all"
-							? fullWidth
-							: factor === "right"
-								? // @ts-ignore
-									fullWidth - offset
-								: factorDenormalized) as NumberFromType<R>,
-						publicKeyHash: this.node.identity.publicKey.hashcode(),
-						mode: rangeArg.strict
-							? ReplicationIntent.Strict
-							: ReplicationIntent.NonStrict, // automatic means that this range might be reused later for dynamic replication behaviour
-						timestamp: timestamp ?? BigInt(+new Date()),
-					}),
-				);
+				const range = new this.indexableDomain.constructorRange({
+					id: rangeArg.id,
+					// @ts-ignore
+					offset: offset,
+					// @ts-ignore
+					width: (factor === "all"
+						? fullWidth
+						: factor === "right"
+							? // @ts-ignore
+								fullWidth - offset
+							: factorDenormalized) as NumberFromType<R>,
+					publicKeyHash: this.node.identity.publicKey.hashcode(),
+					mode: rangeArg.strict
+						? ReplicationIntent.Strict
+						: ReplicationIntent.NonStrict, // automatic means that this range might be reused later for dynamic replication behaviour
+					timestamp: timestamp ?? BigInt(+new Date()),
+				});
+				// Asking again for what is already replicated, as every restart does,
+				// keeps that range. A new one makes this log and its peers examine
+				// every entry, and at another offset it also moves data.
+				const kept =
+					rangeArg.id == null
+						? owned.findIndex((existing) =>
+								rangeArg.offset == null
+									? existing.width === range.width &&
+										existing.mode === range.mode
+									: existing.equalRange(range),
+							)
+						: -1;
+				rangesToReplicate.push(kept === -1 ? range : owned.splice(kept, 1)[0]!);
 			}
 
 			if (mergeSegments) {
@@ -11272,7 +11291,7 @@ export class SharedLog<
 			// announcing both would send the same range id twice, which receivers
 			// correctly reject as an ambiguous ownership announcement.
 			const added = change.filter((x) => x.type === "added");
-			if (added.length > 0) {
+			if (range.length > 0) {
 				// Provider discovery keep-alive (best-effort). This enables bounded targeted fetches
 				// without relying on any global subscriber list.
 				try {
@@ -11283,7 +11302,8 @@ export class SharedLog<
 				} catch {
 					// Best-effort only.
 				}
-
+			}
+			if (added.length > 0) {
 				let message:
 					| FullReplicationInfoMutation
 					| AddedReplicationInfoMutation
@@ -20694,6 +20714,12 @@ export class SharedLog<
 			syncronizer: options?.syncronizer,
 		});
 
+		// A restarted replicator is new again: it may have missed what its peers wrote.
+		// Its ranges say so before any peer can ask for them.
+		if (hasIndexedReplicationInfo) {
+			await this.updateTimestampOfOwnedReplicationRanges();
+		}
+
 		// Open for communcation
 		this._onSubscriptionFn =
 			this._onSubscriptionFn ||
@@ -20777,17 +20803,10 @@ export class SharedLog<
 		});
 
 		const providerChannelStartedAt = syncProfileStart(openProfile);
-		const fanoutOpenPromise = this._openFanoutChannel(options?.fanout);
-		// Mark previously-owned replication ranges as "new" only when they already exist.
-		// Fresh opens have nothing to touch here, so skip the extra scan/write entirely.
-		const updateOwnedReplicationPromise = hasIndexedReplicationInfo
-			? this.updateTimestampOfOwnedReplicationRanges()
-			: Promise.resolve();
-		await Promise.all([fanoutOpenPromise, updateOwnedReplicationPromise]);
+		await this._openFanoutChannel(options?.fanout);
 		emitAdvisorySyncProfileDuration(openProfile, providerChannelStartedAt, {
-			name: "sharedLog.open.providerAndOwnership",
+			name: "sharedLog.open.providerChannel",
 			component: "shared-log",
-			details: { indexedReplicationInfo: hasIndexedReplicationInfo },
 		});
 
 		// if we had a previous session with replication info, and new replication info dictates that we unreplicate
