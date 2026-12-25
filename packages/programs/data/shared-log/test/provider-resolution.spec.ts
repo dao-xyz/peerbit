@@ -230,7 +230,7 @@ describe("join provider resolution", () => {
 			"sharedLog.open.remoteBlocks",
 			"sharedLog.open.lowerLog",
 			"sharedLog.open.rpcSubscriptions",
-			"sharedLog.open.providerAndOwnership",
+			"sharedLog.open.providerChannel",
 			"sharedLog.open.replication",
 			"sharedLog.open.synchronizer",
 			"sharedLog.open.total",

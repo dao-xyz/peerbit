@@ -957,6 +957,71 @@ describe(`replicate`, () => {
 				expect(segments).to.have.length(1);
 			});
 
+			for (const replicate of [
+				{ factor: 1 },
+				{ factor: 0.4 },
+				{ factor: 0.4, strict: true },
+				{ factor: 0.2, offset: 0.6 },
+				[
+					{ factor: 0.1, offset: 0.2 },
+					{ factor: 0.1, offset: 0.5 },
+				],
+			]) {
+				it(`restart with ${JSON.stringify(replicate)} keeps its ranges`, async () => {
+					const open = async (store: EventStore<string, any>) => {
+						// Every range that this open examines entries for
+						const rebalanced: string[] = [];
+						const onReplicationChange = store.log.onReplicationChange;
+						store.log.onReplicationChange = function (changes) {
+							rebalanced.push(
+								...changes.flat().map((change) => change.range.idString),
+							);
+							return onReplicationChange.call(this, changes);
+						};
+						// The age of its ranges when peers first can ask for them
+						const openedAt = Date.now();
+						let ages: number[] = [];
+						const openRpc = store.log.rpc.open;
+						store.log.rpc.open = async function (args) {
+							ages = (await store.log.getMyReplicationSegments()).map(
+								(range) => openedAt - Number(range.timestamp),
+							);
+							return openRpc.call(this, args);
+						};
+						db1 = await session.peers[0].open(store, {
+							args: { replicate, timeUntilRoleMaturity: 100 },
+						});
+						await db1.log.waitForReplicator(
+							session.peers[0].identity.publicKey,
+						);
+						await delay(500); // role maturity, and the debounced pass after it
+						return {
+							ages,
+							rebalanced,
+							ranges: (await db1.log.getMyReplicationSegments())
+								.map((range) => [range.idString, String(range.start1)])
+								.sort(),
+						};
+					};
+					const first = await open(new EventStore<string, any>());
+					expect(first.rebalanced).to.not.be.empty;
+					await db1.add("a");
+					await db1.close();
+
+					const second = await open(db1.clone());
+					expect(second.ranges).to.deep.equal(first.ranges);
+					expect(second.rebalanced).to.be.empty;
+					expect(second.ages).to.have.length(first.ranges.length);
+					expect(Math.max(...second.ages)).to.be.at.most(0);
+
+					await db1.log.replicate({ factor: 0.3 }, { reset: true });
+					const [changed] = await db1.log.getMyReplicationSegments();
+					expect(first.ranges.map(([id]) => id)).to.not.include(
+						changed!.idString,
+					);
+				});
+			}
+
 			describe("pruneOfflineReplicators", () => {
 				it("will re-check replication segments on restart and prune offline", async () => {
 					// make sure non-reachable peers are not included in the replication segments
