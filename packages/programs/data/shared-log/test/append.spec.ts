@@ -1,5 +1,6 @@
 import { create as createRustIndexer } from "@peerbit/indexer-rust";
 import { TestSession } from "@peerbit/test-utils";
+import { waitForResolved } from "@peerbit/time";
 import { expect } from "chai";
 import sinon from "sinon";
 import { EventStore } from "./utils/stores/index.js";
@@ -51,6 +52,25 @@ describe("append", () => {
 
 	afterEach(async () => {
 		await session.stop();
+	});
+
+	it("waits for no tracker to open a log, to append to it or to receive", async () => {
+		session = await TestSession.connected(2);
+		for (const peer of session.peers) {
+			sinon
+				.stub((peer.services as any).fanout, "queryProviders")
+				.returns(new Promise(() => {}));
+		}
+		const [writer, reader] = session.peers;
+		const args = { replicate: { factor: 1 } };
+		const source = await writer.open(new EventStore<string, any>(), { args });
+		const target = await reader.open(source.clone(), { args });
+		await source.log.waitForReplicator(reader.identity.publicKey);
+
+		const { entry } = await source.add("hello");
+		await waitForResolved(
+			async () => expect(await target.log.log.has(entry.hash)).to.be.true,
+		);
 	});
 
 	it("canAppend checked once", async () => {
@@ -803,8 +823,8 @@ describe("append", () => {
 		expect(backbone).to.exist;
 		const nativePlanSpy = sinon.spy(backbone, "planAppendForGid");
 		const subscribersStub = sinon
-			.stub(store.log as any, "_getTopicSubscribers")
-			.resolves([]);
+			.stub(store.log as any, "getReachablePeers")
+			.resolves(new Set());
 		try {
 			await (store.log as any).appendLocallyPrepared(
 				{ op: "ADD", value: "a" },
