@@ -11000,11 +11000,15 @@ export class SharedLog<
 		});
 	}
 
-	/** Offers an entry that is on its way to a peer unless the peer confirms it. */
+	/**
+	 * Offers an entry that is on its way to a peer unless the peer confirms it.
+	 * If the peer lacks it, so may those that follow.
+	 */
 	private queueAppendBackfill(
 		target: string,
-		entry: Entry<T>,
+		entry: ShallowOrFullEntry<T>,
 		repairLifecycleController: AbortController,
+		following?: string[],
 	) {
 		if (this.isRepairLifecycleActive(repairLifecycleController)) {
 			this._repair?.offer(
@@ -11016,7 +11020,49 @@ export class SharedLog<
 					}),
 				],
 				APPEND_CONFIRMATION_MS,
+				following,
 			);
+		}
+	}
+
+	/**
+	 * Whoever sends entries that it does not lead will not keep them, and may not
+	 * know every leader. So a leader that gets such an entry offers it to the one
+	 * after it, in the order of their hashes. If that one lacks it, it is offered
+	 * to the next one as well, and so on.
+	 */
+	private async offerToNextLeaders(
+		entries: ShallowOrFullEntry<T>[],
+		from: string,
+		ownershipLifecycleController: AbortController,
+	): Promise<void> {
+		const selfHash = this.node.identity.publicKey.hashcode();
+		const isOther = (peer: string) => peer !== selfHash && peer !== from;
+		if (!entries.length || ![...this.uniqueReplicators].some(isOther)) return;
+		const plans = await this.planEntryLeaderBatch(
+			entries.map((entry) => ({
+				entry,
+				replicas: maxReplicas(this, [entry]),
+				options: { roleAge: 0, persist: false },
+			})),
+			ownershipLifecycleController,
+		);
+		for (const [i, entry] of entries.entries()) {
+			const leaders = [...plans[i]!.leaders.keys()].sort();
+			const position = leaders.indexOf(selfHash);
+			if (position < 0 || leaders.includes(from)) continue;
+			const [next, ...following] = [
+				...leaders.slice(position + 1),
+				...leaders.slice(0, position),
+			];
+			if (next) {
+				this.queueAppendBackfill(
+					next,
+					entry,
+					ownershipLifecycleController,
+					following,
+				);
+			}
 		}
 	}
 
@@ -22471,6 +22517,16 @@ export class SharedLog<
 								messages: 1,
 							});
 						}
+						await this.offerToNextLeaders(
+							receiveGroups
+								.filter((group) => !group.fromIsLeader)
+								.flatMap((group) =>
+									group.entries.map(getReceiveHeadShallowOrEntry),
+								)
+								.filter((entry) => admittedMergeHashes.has(entry.hash)),
+							contextFromHash,
+							receiveOwnershipLifecycleController,
+						);
 					}
 				}
 			} else {
