@@ -140,8 +140,9 @@ describe("native network e2e", function () {
 			await documentsOf(source).put(
 				new Document({ id: "native-e2e-live-1to2", name: "live-1to2" }),
 			);
-			await documentsOf(target).put(
-				new Document({ id: "native-e2e-live-2to1", name: "live-2to1" }),
+			await documentsOf(target).putMany(
+				[new Document({ id: "native-e2e-live-2to1", name: "live-2to1" })],
+				{ unique: true },
 			);
 			await waitForResolved(
 				async () => {

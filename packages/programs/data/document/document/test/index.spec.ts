@@ -13830,13 +13830,12 @@ describe("index", () => {
 						// this allows use to test sorting where data is determenstically distributed
 						// i.e put(1,123) will put a document at store 1 with id 123, and will never leave that store
 						// store 0 and 2 who want to fetch all data will always have to ask node 1
-						await waitForResolved(
-							() =>
-								expect(
-									stores[i].docs.log.syncronizer.syncInFlight
-										.get(stores[storeIndex].node.identity.publicKey.hashcode())
-										?.has(resp.entry.hash),
-								).to.be.true,
+						await waitForResolved(() =>
+							expect([
+								...(stores[i].docs.log as any)._repair.senders(),
+							]).to.include(
+								stores[storeIndex].node.identity.publicKey.hashcode(),
+							),
 						);
 					}
 					return resp;

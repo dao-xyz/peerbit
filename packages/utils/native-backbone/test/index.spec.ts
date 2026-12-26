@@ -2261,7 +2261,7 @@ describe("native peerbit backbone", () => {
 			prepared.hashDigestBytes!.buffer,
 			prepared.hashDigestBytes!.byteOffset,
 			prepared.hashDigestBytes!.byteLength,
-		).getBigUint64(0, true);
+		).getBigUint64(0);
 		expect(facts.hashNumber).to.equal(String(expectedHashNumber));
 		const expectedColumns = target.prepareRawReceiveColumnsBatch(
 			[prepared.bytes],

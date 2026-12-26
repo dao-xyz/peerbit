@@ -705,6 +705,7 @@ type NativePeerbitBackboneHandle = {
 	full_replica_candidates_for: (
 		minReplicas: number,
 		selfHash: string,
+		includeStrict: boolean,
 	) => string[];
 	get_routing_full_replica_leaders?: (
 		replicas: number,
@@ -7470,8 +7471,16 @@ export class NativePeerbitBackbone {
 	}
 
 	/** @internal */
-	fullReplicaCandidatesFor(minReplicas: number, selfHash: string): string[] {
-		return this.native.full_replica_candidates_for(minReplicas, selfHash);
+	fullReplicaCandidatesFor(
+		minReplicas: number,
+		selfHash: string,
+		includeStrict = true,
+	): string[] {
+		return this.native.full_replica_candidates_for(
+			minReplicas,
+			selfHash,
+			includeStrict,
+		);
 	}
 
 	getRoutingFullReplicaLeaders(

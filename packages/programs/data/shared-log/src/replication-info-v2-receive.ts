@@ -264,8 +264,7 @@ export class ReplicationInfoV2ReceiveCoordinator {
 	 * "resync" instead of "awaiting-full"), and capability refresh (the
 	 * preserveCutover decision, which keeps the memory only when a re-advert
 	 * arrives under the same session with a ready sender). The third is
-	 * hasCommittedFull, which gates SharedLog's reconnect entry inventory wake:
-	 * dropping a session's memory also stops that session's inventory pass at
+	 * hasCommittedFull: after its memory is dropped, a session is not compared at
 	 * its later transport edges.
 	 */
 	_cutoverPeerSessions!: WeakSet<object>;
@@ -1870,7 +1869,7 @@ export class ReplicationInfoV2ReceiveCoordinator {
 	 * True once a Full for this exact PeerSession has committed (the only write
 	 * is in commit) and until its resync memory is dropped: clearPeer,
 	 * revokePeerCapability, or an observeCapability that cannot keep it. An
-	 * empty Full counts. SharedLog's reconnect entry inventory wake reads this.
+	 * empty Full counts.
 	 */
 	hasCommittedFull(peerSession: object): boolean {
 		return this._cutoverPeerSessions.has(peerSession);

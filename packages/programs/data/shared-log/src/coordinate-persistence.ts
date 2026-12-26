@@ -1,12 +1,14 @@
 import type { RemoteBlocks } from "@peerbit/blocks";
 import type { Cache } from "@peerbit/cache";
 import {
+	Compare,
 	type DeleteOptions,
 	type Index,
-	type IndexKeyScan,
-	type IndexKeyScanOptions,
-	type IndexKeyScanPage,
+	IntegerCompare,
 	Or,
+	type ReturnTypeFromShape,
+	type Shape,
+	Sort,
 	StringMatch,
 	toId,
 } from "@peerbit/indexer-interface";
@@ -43,12 +45,11 @@ import type {
 	NativeBackboneReceiveCoordinateRow,
 	PreparedCoordinatePersistence,
 	PutAndDeleteIndex,
-	RepairDispatchEntry,
 	ResidentCoordinateEntry,
 	ReusableReceiveCoordinatePlan,
 	SharedLogCoordinateNativeFields,
 } from "./index.js";
-import type { NumberFromType } from "./integers.js";
+import { MAX_U32, MAX_U64, type NumberFromType } from "./integers.js";
 import {
 	type EntryReplicated,
 	isEntryReplicated,
@@ -964,10 +965,10 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		}
 	}
 
-	// Another receive may have committed some of our entries and already
-	// superseded them. Recheck lower head state under the same locks as both
-	// persistence paths; admission alone isn't authority to restore a row.
-	async persistBorrowedReceiveHeads(
+	// Someone else may have superseded or removed some of the entries. Recheck
+	// lower head state under the same locks as both persistence paths; admission
+	// alone isn't authority to restore a row.
+	async persistHeads(
 		items: CoordinatePersistBatchItem<R>[],
 		nativeHashes?: Set<string>,
 	) {
@@ -1503,213 +1504,73 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		return (await this.deps.entryCoordinatesIndex().get(toId(hash)))?.value;
 	}
 
-	/** Same authority as the inventory getter, without materializing a coordinate. */
-	hasAuthoritativeCoordinateForInventory(hash: string): MaybePromise<boolean> {
-		this.deps.captureReplicationOwnershipLifecycle();
+	async countRows(): Promise<number> {
+		return this.deps.canUseNativeBackboneResidentCoordinateState()
+			? this._residentEntryCoordinatesByHash!.size
+			: this.deps.entryCoordinatesIndex().count();
+	}
+
+	/** Rows with a hash number in [from, to), ordered by it. */
+	async rowsByHashNumber<S extends Shape | undefined = undefined>(
+		from: bigint,
+		to: bigint | undefined,
+		options?: { limit?: number; shape?: S },
+	): Promise<ReturnTypeFromShape<EntryReplicated<R>, S>[]> {
 		if (this.deps.canUseNativeBackboneResidentCoordinateState()) {
-			return this._residentEntryCoordinatesByHash?.has(hash) === true;
+			return this.residentRowsByHashNumber(
+				from,
+				to,
+				options?.limit,
+			) as ReturnTypeFromShape<EntryReplicated<R>, S>[];
 		}
-		return mapMaybePromise(
-			this.deps.entryCoordinatesIndex().get(toId(hash), {
-				shape: { hash: true },
-			}),
-			(row) => row?.value != null,
-		);
-	}
-
-	/** Non-durable presence, including runtime-only native coordinate state. */
-	getAuthoritativeCoordinateEntryForInventory(
-		hash: string,
-	): MaybePromise<EntryReplicated<R> | undefined> {
-		this.deps.captureReplicationOwnershipLifecycle();
-		if (this.deps.canUseNativeBackboneResidentCoordinateState()) {
-			const resident = this._residentEntryCoordinatesByHash?.get(hash);
-			return resident
-				? this.materializeResidentCoordinateEntry(resident)
-				: undefined;
-		}
-		return mapMaybePromise(
-			this.deps.entryCoordinatesIndex().get(toId(hash)),
-			(row) => row?.value,
-		);
-	}
-
-	/**
-	 * Bounded, provisional held-coordinate membership. Native admission spans
-	 * resident changes through lower durable finalization, so neither a partially
-	 * committed mirror nor a backend page can complete across that boundary.
-	 * No generic query fallback: absent raw-scan support remains unsupported.
-	 */
-	scanAuthoritativeCoordinateKeys({
-		pageSize,
-		signal,
-	}: IndexKeyScanOptions): IndexKeyScan | undefined {
-		if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 4096) {
-			throw new RangeError(
-				"Key scan pageSize must be an integer from 1 to 4096",
-			);
-		}
-		const lifecycle = this.deps.captureReplicationOwnershipLifecycle();
-		const native = this.deps.canUseNativeBackboneResidentCoordinateState();
-		const coordinateIndex = native
-			? undefined
-			: this.deps.entryCoordinatesIndex();
-		if (!native && !coordinateIndex!.scanKeyPrimitives) return undefined;
-		let state:
-			| {
-					owner: CoordinatePersistenceCoordinator<R>;
-					index: Log<any>["entryIndex"];
-					lifecycle: AbortController;
-					coordinateIndex: typeof coordinateIndex;
-					rows: Map<string, ResidentCoordinateEntry<R>> | undefined;
-					backbone: NativePeerbitBackbone | undefined;
-			  }
-			| undefined = {
-			owner: this,
-			index: this.deps.log().entryIndex,
-			lifecycle,
-			coordinateIndex,
-			rows: native ? this._residentEntryCoordinatesByHash : undefined,
-			backbone: native ? this.deps.nativeBackbone() : undefined,
-		};
-		const generation = state.index.captureMutationGeneration();
-		let remaining = state.rows?.size ?? 0;
-		let cursor: MapIterator<string> | undefined;
-		let delegate: IndexKeyScan | undefined;
-		let terminal: Exclude<IndexKeyScanPage["status"], "more"> | undefined;
-		let cleanup: Promise<void> | undefined;
-		const finish = (status: NonNullable<typeof terminal>) => {
-			if (!terminal) {
-				terminal = status;
-				signal?.removeEventListener("abort", onAbort);
-				state?.lifecycle.signal.removeEventListener("abort", onClose);
-				state = undefined;
-				cursor = undefined;
-				const closing = delegate;
-				delegate = undefined;
-				cleanup = Promise.resolve().then(() => closing?.close());
-				// Abort callbacks have no rejection channel; next/close still await
-				// the original cleanup promise and report any release error.
-				void cleanup.catch(() => {});
-			}
-			return cleanup;
-		};
-		const onAbort = () => {
-			void finish("aborted");
-		};
-		const onClose = () => {
-			void finish("closed");
-		};
-		const check = () => {
-			if (terminal) return;
-			if (signal?.aborted) return finish("aborted");
-			const current = state!;
-			current.owner.deps.throwIfReplicationOwnershipPoisoned();
-			if (current.lifecycle.signal.aborted) return finish("closed");
-			current.owner.deps.throwIfReplicationOwnershipLifecycleInactive(
-				current.lifecycle,
-			);
-			if (
-				current.owner.deps.log().entryIndex !== current.index ||
-				generation === undefined ||
-				!current.index.isMutationGenerationCurrent(generation) ||
-				current.owner.deps.canUseNativeBackboneResidentCoordinateState() !==
-					native ||
-				(native
-					? current.owner._residentEntryCoordinatesByHash !== current.rows ||
-						current.owner.deps.nativeBackbone() !== current.backbone
-					: current.owner.deps.entryCoordinatesIndex() !==
-						current.coordinateIndex)
-			)
-				return finish("invalidated");
-		};
-		check();
-		if (!terminal) {
-			try {
-				if (native) {
-					if (!state!.rows)
-						throw new Error(
-							"Authoritative native coordinate state is unavailable",
-						);
-					cursor = state!.rows.keys();
-				} else
-					delegate = coordinateIndex!.scanKeyPrimitives!({ pageSize, signal });
-				signal?.addEventListener("abort", onAbort, { once: true });
-				lifecycle.signal.addEventListener("abort", onClose, { once: true });
-				// A custom delegate may synchronously abort or admit mutation while
-				// constructing its cursor, before these listeners are registered.
-				check();
-			} catch (error) {
-				void finish("failed");
-				throw error;
-			}
-		}
-		let pending = Promise.resolve();
-		const next = async (): Promise<IndexKeyScanPage> => {
-			try {
-				check();
-				if (terminal) {
-					await cleanup;
-					return { status: terminal, keys: [] };
-				}
-				let page: IndexKeyScanPage;
-				if (delegate) page = await delegate.next();
-				else {
-					const keys: string[] = [];
-					while (keys.length < pageSize && remaining > 0) {
-						const item = cursor!.next();
-						if (item.done)
-							throw new Error(
-								"Coordinate key scan ended before its captured size",
-							);
-						keys.push(item.value);
-						remaining--;
-					}
-					page = { status: remaining === 0 ? "complete" : "more", keys };
-				}
-				check();
-				if (terminal) {
-					await cleanup;
-					return { status: terminal, keys: [] };
-				}
-				if (page.status !== "more") await finish(page.status);
-				return page;
-			} catch (error) {
-				await finish("failed")?.catch(() => {});
-				terminal = "failed";
-				cleanup = undefined;
-				throw error;
-			}
-		};
-		return {
-			next: () => {
-				const result = pending.then(next);
-				pending = result.then(
-					() => {},
-					() => {},
-				);
-				return result;
+		const isU32 = this.deps.domain().resolution === "u32";
+		const compare = (compare: Compare, value: bigint) =>
+			new IntegerCompare({
+				key: "hashNumber",
+				compare,
+				value: isU32 ? Number(value) : value,
+			});
+		const iterator = this.deps.entryCoordinatesIndex().iterate(
+			{
+				query: [
+					compare(Compare.GreaterOrEqual, from),
+					...(to === undefined ? [] : [compare(Compare.Less, to)]),
+				],
+				sort: new Sort({ key: "hashNumber" }),
 			},
-			close: async () => {
-				try {
-					await finish("closed");
-				} catch (error) {
-					terminal = "failed";
-					cleanup = undefined;
-					throw error;
-				}
-			},
-		};
+			{ shape: options?.shape },
+		);
+		try {
+			const rows =
+				options?.limit === undefined
+					? await iterator.all()
+					: await iterator.next(options.limit);
+			return rows.map(({ value }) => value);
+		} finally {
+			await iterator.close();
+		}
 	}
 
-	materializeRepairDispatchEntries(
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-	): Map<string, EntryReplicated<R>> {
-		const materialized = new Map<string, EntryReplicated<R>>();
-		for (const [hash, entry] of entries) {
-			materialized.set(hash, this.materializeResidentCoordinateEntry(entry));
-		}
-		return materialized;
+	private residentRowsByHashNumber(
+		from: bigint,
+		to: bigint | undefined,
+		limit = MAX_U32,
+	): EntryReplicated<R>[] {
+		const native = this.deps.nativeBackbone()!;
+		// A range ends before its end, so the last number needs its own.
+		const max = this.deps.domain().resolution === "u32" ? MAX_U32 : MAX_U64;
+		const numbers = native.getEntryHashNumbersInRangeU64Limited({
+			start1: from,
+			end1: to ?? max,
+			start2: to === undefined ? max : 0,
+			end2: 0,
+			limit,
+		})!;
+		return native
+			.getEntryHashListForHashNumbersU64(numbers)!
+			.map((hash) => this._residentEntryCoordinatesByHash!.get(hash)!)
+			.filter(Boolean)
+			.map((row) => this.materializeResidentCoordinateEntry(row));
 	}
 
 	snapshotResidentCoordinateEntries(

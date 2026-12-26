@@ -275,7 +275,9 @@ describe("native shared-log range planner", () => {
 			for (const intersecting of [false, true]) {
 				const cursors = intersecting ? [50, 75] : [70, 75];
 				const expected = new Map<string, { intersecting: boolean }>();
-				if (includeStrictFullReplica) expected.set("a", { intersecting: true });
+				if (includeStrictFullReplica) {
+					expected.set("a", { intersecting: false });
+				}
 				if (intersecting) expected.set("b", { intersecting: true });
 				expect(planner.findLeaders(cursors, 2, options)).to.deep.equal(
 					expected,
@@ -390,14 +392,14 @@ describe("native shared-log range planner", () => {
 		planner.put(range({ id: "b", hash: "peer-b", start1: 20, end1: 30 }));
 
 		expect(
-			planner.findLeaders([50, 75], 2, {
+			planner.findLeaders([5, 75], 2, {
 				now: 1_000,
 				fullReplicaFallback: true,
 			}),
 		).to.deep.equal(
 			new Map([
 				["peer-a", { intersecting: true }],
-				["peer-b", { intersecting: true }],
+				["peer-b", { intersecting: false }],
 			]),
 		);
 	});
@@ -1353,8 +1355,8 @@ describe("native shared-log range planner", () => {
 			}),
 		).to.deep.equal(
 			new Map([
-				["peer-a", { intersecting: true }],
-				["peer-b", { intersecting: true }],
+				["peer-a", { intersecting: false }],
+				["peer-b", { intersecting: false }],
 			]),
 		);
 	});

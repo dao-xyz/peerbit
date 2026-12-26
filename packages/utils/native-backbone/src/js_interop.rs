@@ -450,13 +450,13 @@ pub(crate) fn hash_number_u64(resolution: &str, digest: &[u8]) -> Result<u64, Ba
             if digest.len() < 4 {
                 return Err(BackboneError::HashDigestTooShortU32);
             }
-            Ok(u32::from_le_bytes(digest[0..4].try_into().unwrap()) as u64)
+            Ok(u32::from_be_bytes(digest[0..4].try_into().unwrap()) as u64)
         }
         "u64" => {
             if digest.len() < 8 {
                 return Err(BackboneError::HashDigestTooShortU64);
             }
-            Ok(u64::from_le_bytes(digest[0..8].try_into().unwrap()))
+            Ok(u64::from_be_bytes(digest[0..8].try_into().unwrap()))
         }
         _ => Err(BackboneError::ResolutionMustBeU32OrU64),
     }
@@ -477,9 +477,9 @@ mod tests {
 
     #[test]
     fn decodes_hash_numbers_like_shared_log_integer_helpers() {
-        let bytes = [1, 0, 0, 0, 2, 0, 0, 0];
+        let bytes = [0, 0, 0, 1, 0, 0, 0, 2];
         assert_eq!(hash_number_u64("u32", &bytes).unwrap(), 1);
-        assert_eq!(hash_number_u64("u64", &bytes).unwrap(), 8_589_934_593);
+        assert_eq!(hash_number_u64("u64", &bytes).unwrap(), 4_294_967_298);
     }
 
     #[test]

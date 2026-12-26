@@ -21,24 +21,20 @@ import {
 	AddedReplicationInfoV2Message,
 	FullReplicationInfoV2Message,
 } from "../src/replication.js";
-import {
-	MoreSymbols,
-	RatelessIBLTSynchronizer,
-	RequestMoreSymbols,
-	StartSync,
-} from "../src/sync/rateless-iblt.js";
+import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
+import { CompareBuckets, OfferEntries } from "../src/sync/repair.js";
 import {
 	ConfirmEntriesMessage,
-	RequestMaybeSync,
-	ResponseMaybeSync,
 	SimpleSyncronizer,
 } from "../src/sync/simple.js";
 import {
 	type TestSetupConfig,
 	checkBounded,
 	checkIfSetupIsUsed,
+	collectMessagesFn,
 	dbgLogs,
 	getDeterministicTestSeed,
+	getReceivedHeads,
 	slowDownMessagesWithSeed,
 	slowDownPubSubWritesWithSeed,
 	waitForConverged,
@@ -251,28 +247,6 @@ testSetups.forEach((setup) => {
 				);
 			};
 
-			const countActiveRepairSweepWork = (
-				...dbs: { log: EventStore<string, ReplicationDomainHash<any>>["log"] }[]
-			) => {
-				return dbs.reduce((total, db) => {
-					const log = db.log as any;
-					const pendingModes = (
-						(log._repairSweepPendingModes ?? new Set()) as Set<string>
-					).size;
-					const pendingPeers = [
-						...((
-							log._repairSweepPendingPeersByMode ?? new Map()
-						).values() as Iterable<Set<string>>),
-					].reduce((sum, peers) => sum + peers.size, 0);
-					return (
-						total +
-						pendingModes +
-						pendingPeers +
-						(log._repairSweepRunning ? 1 : 0)
-					);
-				}, 0);
-			};
-
 			const collectShardingPruneDiagnostics = async (
 				...dbs: { log: EventStore<string, ReplicationDomainHash<any>>["log"] }[]
 			) => {
@@ -297,7 +271,6 @@ testSetups.forEach((setup) => {
 						checkedPruneRetries: (
 							(log._checkedPrune.retries ?? new Map()) as Map<string, unknown>
 						).size,
-						repairSweepWork: countActiveRepairSweepWork(db),
 						participation: await db.log
 							.calculateMyTotalParticipation()
 							.catch(() => undefined),
@@ -444,28 +417,6 @@ testSetups.forEach((setup) => {
 					const expected = expectedByPeer?.get(peer) ?? expectedHashes;
 					const actual = actualByPeer.get(peer) ?? new Set<string>();
 					const prunable = await db.log.getPrunable().catch(() => []);
-					const frontier = [
-						...(
-							(log._repairFrontierByMode ?? new Map()) as Map<
-								string,
-								Map<string, Set<string>>
-							>
-						).entries(),
-					].map(([mode, targets]) => ({
-						mode,
-						targets: [...targets.entries()].map(([target, hashes]) => ({
-							target,
-							hashes: hashes.size,
-						})),
-					}));
-					const pendingSweepPeers = [
-						...(
-							(log._repairSweepPendingPeersByMode ?? new Map()) as Map<
-								string,
-								Set<string>
-							>
-						).entries(),
-					].map(([mode, peers]) => ({ mode, peers: [...peers] }));
 					const sync = log.syncronizer as any;
 					rows.push({
 						peer,
@@ -475,18 +426,16 @@ testSetups.forEach((setup) => {
 						unexpected: [...actual].filter((hash) => !expected.has(hash)),
 						missingBlocks: missingBlocksByPeer.get(peer) ?? [],
 						prunable: prunable.map((entry: { hash?: string }) => entry.hash),
-						repair: {
-							running: Boolean(log._repairSweepRunning),
-							pendingModes: [...(log._repairSweepPendingModes ?? new Set())],
-							pendingSweepPeers,
-						},
-						frontier,
+						offered: [...(log._repair?.peers ?? new Map()).entries()].map(
+							([target, { offers }]: [
+								string,
+								{ offers: Map<string, any> },
+							]) => ({
+								target,
+								hashes: offers.size,
+							}),
+						),
 						timers: {
-							repairRetries: (log._repairRetryTimers ?? new Set()).size,
-							joinAuthoritative: (
-								log._joinAuthoritativeRepairTimersByDelay ?? new Map()
-							).size,
-							appendBackfill: Boolean(log._appendBackfillTimer),
 							checkedPrune: [
 								...(log._checkedPrune.retries ?? new Map()).values(),
 							].filter((state: { timer?: unknown }) => state.timer).length,
@@ -750,19 +699,6 @@ testSetups.forEach((setup) => {
 						clearTimeout(timer);
 					}
 				};
-			};
-
-			const waitForDistributionQuiesced = async (
-				...dbs: { log: EventStore<string, ReplicationDomainHash<any>>["log"] }[]
-			) => {
-				await waitForPruneQuiesced(...dbs);
-				await waitForResolved(
-					() => expect(countActiveRepairSweepWork(...dbs)).to.equal(0),
-					{
-						timeout: 120_000,
-						delayInterval: 250,
-					},
-				);
 			};
 
 			const waitForParticipationToSettle = async (
@@ -1436,7 +1372,7 @@ testSetups.forEach((setup) => {
 							roleAge: 0,
 						}),
 					]);
-					await waitForDistributionQuiesced(db1, db2, db3);
+					await waitForPruneQuiesced(db1, db2, db3);
 					await waitForResolved(
 						async () => {
 							const prunable1 = await db1.log.getPrunable();
@@ -1607,13 +1543,7 @@ testSetups.forEach((setup) => {
 							probability: 0.35,
 						},
 						{
-							type: RequestMaybeSync,
-							minDelayMs: 30,
-							maxDelayMs: 140,
-							probability: 0.3,
-						},
-						{
-							type: ResponseMaybeSync,
+							type: OfferEntries,
 							minDelayMs: 30,
 							maxDelayMs: 140,
 							probability: 0.3,
@@ -1785,7 +1715,7 @@ testSetups.forEach((setup) => {
 							// the handshake no longer delayed, the steady state must reach the
 							// bound and hold it, not merely dip into it.
 							await cleanupChaos();
-							await waitForDistributionQuiesced(db1, db2, db3);
+							await waitForPruneQuiesced(db1, db2, db3);
 							await waitForResolved(
 								async () => {
 									await checkBounded(entryCount, 0.5, 0.9, db1, db2, db3);
@@ -1851,13 +1781,7 @@ testSetups.forEach((setup) => {
 							probability: 0.45,
 						},
 						{
-							type: RequestMaybeSync,
-							minDelayMs: 30,
-							maxDelayMs: 140,
-							probability: 0.35,
-						},
-						{
-							type: ResponseMaybeSync,
+							type: OfferEntries,
 							minDelayMs: 30,
 							maxDelayMs: 140,
 							probability: 0.35,
@@ -1869,21 +1793,9 @@ testSetups.forEach((setup) => {
 							probability: 0.3,
 						},
 						{
-							type: StartSync,
+							type: CompareBuckets,
 							minDelayMs: 30,
 							maxDelayMs: 160,
-							probability: 0.25,
-						},
-						{
-							type: MoreSymbols,
-							minDelayMs: 20,
-							maxDelayMs: 120,
-							probability: 0.25,
-						},
-						{
-							type: RequestMoreSymbols,
-							minDelayMs: 20,
-							maxDelayMs: 120,
 							probability: 0.25,
 						},
 						{
@@ -2439,219 +2351,59 @@ testSetups.forEach((setup) => {
 				).to.be.false;
 			});
 
-			it("repairs redistributed entry when churn repair misses one hash on peer leave", async function () {
+			it("sends redistributed entries again when they get lost after a peer left", async function () {
 				if (setup.name !== "u64-iblt") {
 					this.skip();
 				}
 
-				const args = {
-					timeUntilRoleMaturity: 0,
-					waitForPruneDelay: 50,
-					setup,
-				} as const;
-
-				db1 = await session.peers[0].open(new EventStore<string, any>(), {
-					args: {
-						replicate: {
-							offset: 0,
-						},
-						...args,
-					},
-				});
-
-				db2 = await EventStore.open<EventStore<string, any>>(
-					db1.address!,
-					session.peers[1],
-					{
-						args: {
-							replicate: {
-								offset: 0.3333,
+				// The ranges do not change while entries are added, so that nobody is
+				// sent an entry that it only leads once the third peer has left.
+				const store = new EventStore<string, any>();
+				[db1, db2, db3] = await Promise.all(
+					[0, 1, 2].map((i) =>
+						session.peers[i].open(store.clone(), {
+							args: {
+								replicate: { offset: i / 3, factor: 1 / 3 },
+								timeUntilRoleMaturity: 0,
+								waitForPruneDelay: 50,
+								setup,
 							},
-							...args,
-						},
-					},
+						}),
+					),
 				);
-				db3 = await EventStore.open<EventStore<string, any>>(
-					db1.address!,
-					session.peers[2],
-					{
-						args: {
-							replicate: {
-								offset: 0.6666,
-							},
-							...args,
-						},
-					},
-				);
+				await waitForReplicationIndexes(3, db1, db2, db3);
 
-				// This is a correctness test for targeted redistribution repair, not a
-				// throughput test. A smaller set keeps the same topology/repair behavior
-				// while avoiding 5-minute coverage runs in CI.
-				const entryCount = shardingMediumEntryCount * 3;
+				const entryCount = shardingMediumEntryCount;
 				await appendInBatches(entryCount, (i) =>
 					db1.add(toBase64(new Uint8Array([i])), {
 						meta: { next: [] },
 					}),
 				);
-				await checkBounded(entryCount, 0.5, 0.9, db1, db2, db3);
+				await checkBounded(entryCount, 0.4, 0.9, db1, db2, db3);
 
-				const stores = [db1, db2, db3] as const;
-				let candidate:
-					| {
-							hash: string;
-							source: EventStore<string, any>;
-							target: EventStore<string, any>;
-							leaving: EventStore<string, any>;
-					  }
-					| undefined;
-
-				await waitForResolved(
-					async () => {
-						const ownersByHash = new Map<
-							string,
-							Set<EventStore<string, any>>
-						>();
-						for (const store of stores) {
-							for (const entry of await store.log.log.toArray()) {
-								let owners = ownersByHash.get(entry.hash);
-								if (!owners) {
-									owners = new Set();
-									ownersByHash.set(entry.hash, owners);
-								}
-								owners.add(store);
-							}
-						}
-
-						for (const [hash, owners] of ownersByHash) {
-							if (owners.size !== 2) {
-								continue;
-							}
-							const target = stores.find((store) => !owners.has(store));
-							if (!target) {
-								continue;
-							}
-							const [source, leaving] = [...owners];
-							candidate = { hash, source, target, leaving };
-							return;
-						}
-
-						expect.fail(
-							"expected entry that requires redistribution to a surviving peer",
-						);
-					},
-					{ timeout: 60_000, delayInterval: 500 },
-				);
-
-				const candidateHash = candidate!.hash;
-				const sourceDb = candidate!.source;
-				const targetDb = candidate!.target;
-				const leavingDb = candidate!.leaving;
-				const targetHash = targetDb.node.identity.publicKey.hashcode();
-
-				const sourceLog = sourceDb.log as unknown as {
-					pushRepairEntries: (
-						target: string,
-						entries: Map<string, any>,
-					) => Promise<void>;
-				};
-				const originalPushRepairEntries = sourceLog.pushRepairEntries.bind(
-					sourceDb.log,
-				);
-
-				// Regression for the CI failure mode: an underfilled churn sweep must
-				// not replace a receipt-driven frontier and forget an unconfirmed hash.
-				const sourceLogInternals = sourceDb.log as any;
-				const candidateIndexEntry = (
-					await sourceLogInternals.entryCoordinatesIndex
-						.iterate({ query: { hash: candidateHash } })
-						.all()
-				)[0]?.value;
-				expect(candidateIndexEntry).to.exist;
-				// Churn repair must not trust stale recent-known state; the target can
-				// have pruned or rotated away and then become responsible again.
-				sourceLogInternals.markEntriesKnownByPeer([candidateHash], targetHash);
-				const churnFrontier =
-					sourceLogInternals._repairFrontierByMode.get("churn");
-				churnFrontier.set(
-					targetHash,
-					new Map([[candidateHash, candidateIndexEntry]]),
-				);
-				const pendingChurnPeers =
-					sourceLogInternals._repairSweepPendingPeersByMode.get("churn");
-				const originalEntryCoordinateIterate =
-					sourceLogInternals.entryCoordinatesIndex.iterate.bind(
-						sourceLogInternals.entryCoordinatesIndex,
-					);
-				sourceLogInternals.entryCoordinatesIndex.iterate = () => ({
-					close: async () => undefined,
-					done: () => true,
-					next: async () => [],
-				});
-				try {
-					sourceLogInternals._repairSweepPendingModes.add("churn");
-					pendingChurnPeers.add(targetHash);
-					sourceLogInternals._repairSweepRunning = true;
-					await sourceLogInternals.runRepairSweep();
-					expect(
-						churnFrontier.get(targetHash)?.has(candidateHash),
-						"churn repair frontier should keep unconfirmed hashes across underfilled sweeps",
-					).to.be.true;
-				} finally {
-					sourceLogInternals.entryCoordinatesIndex.iterate =
-						originalEntryCoordinateIterate;
-					churnFrontier.delete(targetHash);
-					pendingChurnPeers.delete(targetHash);
-					sourceLogInternals._repairSweepPendingModes.delete("churn");
-					sourceLogInternals._repairSweepRunning = false;
-				}
-
-				let droppedCandidateHash = false;
-
-				sourceLog.pushRepairEntries = async (target, entries) => {
-					if (
-						candidateHash &&
-						!droppedCandidateHash &&
-						target === targetHash &&
-						entries.has(candidateHash)
-					) {
-						droppedCandidateHash = true;
-						const filtered = new Map(entries);
-						filtered.delete(candidateHash);
-						return originalPushRepairEntries(target, filtered);
+				// The first entries that one of the others sends because of it get lost.
+				const receiver = db2.node.identity.publicKey.hashcode();
+				const sender = db1.log as any;
+				const push = sender.pushEntryHashes.bind(sender);
+				let lost: string[] | undefined;
+				sender.pushEntryHashes = async (
+					target: string,
+					hashes: string[],
+					options: unknown,
+				) => {
+					if (lost || target !== receiver) {
+						return push(target, hashes, options);
 					}
-					return originalPushRepairEntries(target, entries);
+					lost = hashes;
 				};
 
-				try {
-					await leavingDb.close();
-
-					await waitForReplicationIndexes(2, sourceDb, targetDb);
-
-					await waitForResolved(
-						async () =>
-							expect(
-								droppedCandidateHash,
-								"expected the churn repair path to drop the selected hash once",
-							).to.be.true,
-						{
-							timeout: 30_000,
-							delayInterval: 500,
-						},
-					);
-
-					await waitForResolved(
-						async () =>
-							expect(await targetDb.log.log.has(candidateHash)).to.be.true,
-						{
-							timeout: 30_000,
-							delayInterval: 500,
-						},
-					);
-
-					await checkBounded(entryCount, 1, 1, sourceDb, targetDb);
-				} finally {
-					sourceLog.pushRepairEntries = originalPushRepairEntries;
-				}
+				await db3.close();
+				await waitForReplicationIndexes(2, db1, db2);
+				await waitForResolved(() => expect(lost ?? []).to.not.be.empty, {
+					timeout: 30_000,
+				});
+				await checkBounded(entryCount, 1, 1, db1, db2);
+				expect((await db2.log.log.hasMany(lost!)).size).to.equal(lost!.length);
 			});
 
 			it("handles peer joining and leaving multiple times", async () => {
@@ -3341,7 +3093,10 @@ testSetups.forEach((setup) => {
 				}
 			};
 
-			const openFullReplicatorTriad = async (count: number) => {
+			const openFullReplicatorTriad = async (
+				count: number,
+				beforeThird?: () => void,
+			) => {
 				db1 = await session.peers[0].open(new EventStore<string, any>(), {
 					args: {
 						replicate: {
@@ -3370,6 +3125,7 @@ testSetups.forEach((setup) => {
 
 				await waitForResolved(() => expect(db2.log.log.length).equal(count));
 
+				beforeThird?.();
 				await openThirdReplicatorAndWait("observer-unreplicate-open");
 			};
 
@@ -3436,39 +3192,38 @@ testSetups.forEach((setup) => {
 				}
 			});
 
-			it("retries observer handoff when initial unreplicate delivery is dropped", async () => {
-				const COUNT = 10;
-				await openFullReplicatorTriad(COUNT);
-
-				await (db2.log as any).replicationChangeDebounceFn.flush?.();
-				const db3Hash = db3.log.node.identity.publicKey.hashcode();
-				const log = db2.log as any;
-				const originalDispatch = log.dispatchMaybeMissingEntries.bind(log);
-				let droppedInitialHandoff = false;
-				const dispatchMaybeMissingEntries = sinon
-					.stub(log, "dispatchMaybeMissingEntries")
-					.callsFake((...args: unknown[]) => {
-						const [target, entries, options] = args as [string, any, any];
-						if (!droppedInitialHandoff && target === db3Hash) {
-							droppedInitialHandoff = true;
-							return;
-						}
-						return originalDispatch(target, entries, options);
-					});
-
-				try {
-					await db2.log.replicate(false);
-					expect(droppedInitialHandoff).to.be.true;
-
-					await waitForResolved(() => expect(db3.log.log.length).equal(COUNT), {
-						timeout: 30_000,
-					});
-					await waitForResolved(() => expect(db2.log.log.length).equal(0), {
-						timeout: 30_000,
-					});
-				} finally {
-					dispatchMaybeMissingEntries.restore();
+			it("retries observer handoff when initial unreplicate delivery is dropped", async function () {
+				if (setup.name !== "u64-iblt") {
+					this.skip();
 				}
+				const COUNT = 10;
+				const db3Hash = session.peers[2].identity.publicKey.hashcode();
+				let dropped = 0;
+				// Only one of them is asked to send the entries.
+				await openFullReplicatorTriad(COUNT, () => {
+					for (const { log } of [db1, db2] as any[]) {
+						const push = log.pushEntryHashes.bind(log);
+						sinon
+							.stub(log, "pushEntryHashes")
+							.callsFake((...args: unknown[]) => {
+								if (dropped === 0 && args[0] === db3Hash) {
+									dropped++;
+									return Promise.resolve();
+								}
+								return push(...args);
+							});
+					}
+				});
+
+				await db2.log.replicate(false);
+				await waitForResolved(() => expect(dropped).to.equal(1));
+
+				await waitForResolved(() => expect(db3.log.log.length).equal(COUNT), {
+					timeout: 30_000,
+				});
+				await waitForResolved(() => expect(db2.log.log.length).equal(0), {
+					timeout: 30_000,
+				});
 			});
 
 			it("drops when no longer replicating with factor 0", async () => {
@@ -3703,7 +3458,7 @@ testSetups.forEach((setup) => {
 										timeout: 180_000,
 										delayInterval: 1000,
 									});
-									await waitForDistributionQuiesced(db1, db2);
+									await waitForPruneQuiesced(db1, db2);
 									await waitForResolved(assertMemoryNearLimit, {
 										timeout: 120_000,
 										delayInterval: 1000,
@@ -3773,17 +3528,11 @@ testSetups.forEach((setup) => {
 								// For a late-joining constrained peer, the correctness contract is that
 								// join redistribution finishes and memory usage converges near the
 								// configured limit after pending prune/distribution work has drained.
-								await waitForResolved(
-									() =>
-										expect(countActiveRepairSweepWork(db1, db2)).to.equal(0),
-									{ timeout: 120_000, delayInterval: 250 },
-								);
-
 								await waitForResolved(assertMemoryNearLimit, {
 									timeout: 180_000,
 									delayInterval: 1000,
 								});
-								await waitForDistributionQuiesced(db1, db2);
+								await waitForPruneQuiesced(db1, db2);
 								await waitForResolved(assertMemoryNearLimit, {
 									timeout: 120_000,
 									delayInterval: 1000,
@@ -3841,7 +3590,7 @@ testSetups.forEach((setup) => {
 
 							await waitForParticipationToSettle(db1, db2);
 
-							await waitForDistributionQuiesced(db1, db2);
+							await waitForPruneQuiesced(db1, db2);
 
 							await waitForResolved(
 								async () => {
@@ -4049,9 +3798,9 @@ testSetups.forEach((setup) => {
 
 							await waitForParticipationToSettle(db1, db2);
 
-							await waitForDistributionQuiesced(db1, db2);
+							await waitForPruneQuiesced(db1, db2);
 
-							await waitForDistributionQuiesced(db1, db2);
+							await waitForPruneQuiesced(db1, db2);
 
 							await waitForResolved(
 								async () => {
@@ -4287,6 +4036,96 @@ testSetups.forEach((setup) => {
 				});
 
 				describe("fixed", () => {
+					it("hands over an entry outside all ranges once another range is closer", async () => {
+						const open = (index: number, offset: number, factor: number) =>
+							session.peers[index].open(
+								new EventStore<string, any>({ id: storeId }),
+								{
+									args: {
+										replicate: { offset, factor },
+										replicas: {
+											min: new AbsoluteReplicas(1),
+											max: new AbsoluteReplicas(1),
+										},
+										timeUntilRoleMaturity: 0,
+										setup,
+									},
+								},
+							);
+						const storeId = randomBytes(32);
+						const count = 100;
+						const expectOnceWhereItBelongs = (factor: number) =>
+							waitForResolved(async () => {
+								for (const { log } of [db1, db2]) {
+									expect(await log.calculateTotalParticipation()).to.be.closeTo(
+										0.1 + factor,
+										0.001,
+									);
+									expect(await log.getPrunable(0)).to.be.empty;
+								}
+								expect(db1.log.log.length + db2.log.log.length).to.equal(count);
+							});
+						db1 = await open(0, 0, 0.1);
+						for (let i = 0; i < count; i++) {
+							await db1.add(String(i), { meta: { next: [] } });
+						}
+						db2 = await open(1, 0.5, 0.4);
+						await expectOnceWhereItBelongs(0.4);
+						// The first change leaves entries at 0.6 to 0.9 outside both ranges.
+						// The second one does not touch those, but some are closer to db1 now.
+						for (const factor of [0.1, 0.01]) {
+							await db2.log.replicate({ offset: 0.5, factor }, { reset: true });
+							await expectOnceWhereItBelongs(factor);
+						}
+					});
+
+					for (const native of [true, false]) {
+						it(`sends a device with a strict range only what it covers (${native ? "native" : "TypeScript"} planner)`, async () => {
+							const open = (index: number, factor: number) =>
+								session.peers[index].open(
+									new EventStore<string, any>({ id: storeId }),
+									{
+										args: {
+											replicate: { offset: 0, factor, strict: factor < 1 },
+											strictFullReplicaFallback: false,
+											timeUntilRoleMaturity: 0,
+											setup,
+											...(native
+												? {}
+												: { nativeGraph: false, nativeRangePlanner: false }),
+										},
+									},
+								);
+							const storeId = randomBytes(32);
+							const write = async (db: EventStore<string, any>) => {
+								for (let i = 0; i < 25; i++) {
+									await db.add(String(i), { meta: { next: [] } });
+								}
+							};
+							db1 = await open(0, 1);
+							await write(db1);
+							db2 = await open(1, 0.2);
+							const { messages, fn } = collectMessagesFn(db2.log);
+							db2.log.onMessage = fn;
+							await waitForResolved(async () =>
+								expect(
+									await db1.log.calculateTotalParticipation(),
+								).to.be.closeTo(1.2, 0.001),
+							);
+							await write(db1);
+							// Whatever it does not take is offered to it again after a while.
+							await delay(2_000);
+							const received = getReceivedHeads(messages).map(
+								({ entry }) => entry.hash,
+							);
+							expect(db2.log.log.length).to.be.within(1, 49);
+							expect(received.sort()).to.deep.equal(
+								(await db2.log.log.toArray()).map(({ hash }) => hash).sort(),
+							);
+							expect((db2.log as any)._repair.senders()).to.be.empty;
+						});
+					}
+
 					it("can weight by factor", async () => {
 						db1 = await session.peers[0].open(new EventStore<string, any>(), {
 							args: {

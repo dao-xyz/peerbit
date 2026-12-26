@@ -60,101 +60,6 @@ describe("lifecycle", () => {
 			expect(closeLog.called).to.be.true;
 		});
 
-		it("starts a reopened warmup independently of a blocked old send", async () => {
-			session = await TestSession.connected(1);
-			const db = await session.peers[0].open(new EventStore());
-			const sharedLog = db.log as any;
-			let releaseOldSimple: (() => void) | undefined;
-			let markOldSimpleStarted!: () => void;
-			const oldSimpleStarted = new Promise<void>((resolve) => {
-				markOldSimpleStarted = resolve;
-			});
-			let activeSimpleSends = 0;
-			let maxActiveSimpleSends = 0;
-			const simpleEntryBatches: string[][] = [];
-			const send = sinon
-				.stub(sharedLog, "sendRepairEntriesWithTransport")
-				.callsFake(async (...args: unknown[]) => {
-					if (args[2] !== "simple") {
-						return;
-					}
-					activeSimpleSends += 1;
-					maxActiveSimpleSends = Math.max(
-						maxActiveSimpleSends,
-						activeSimpleSends,
-					);
-					simpleEntryBatches.push([
-						...(args[1] as Map<string, unknown>).keys(),
-					]);
-					try {
-						if (simpleEntryBatches.length === 1) {
-							markOldSimpleStarted();
-							await new Promise<void>((resolve) => {
-								releaseOldSimple = resolve;
-							});
-						}
-					} finally {
-						activeSimpleSends -= 1;
-					}
-				});
-
-			try {
-				sharedLog.dispatchMaybeMissingEntries(
-					"target",
-					new Map([["old", { hash: "old" }]]),
-					{
-						bypassRecentDedupe: true,
-						mode: "join-warmup",
-						retryScheduleMs: [0, 1],
-					},
-				);
-				await oldSimpleStarted;
-				const runningState =
-					sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target");
-				const oldGeneration = runningState.session;
-
-				sharedLog.poisonReplicationOwnership(
-					new Error("forced ownership poison"),
-				);
-				await db.close();
-				expect(
-					sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target"),
-				).to.equal(runningState);
-				await session.peers[0].open(db);
-				expect(sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target"))
-					.to.be.undefined;
-
-				sharedLog.dispatchMaybeMissingEntries(
-					"target",
-					new Map([["new", { hash: "new" }]]),
-					{
-						bypassRecentDedupe: true,
-						mode: "join-warmup",
-						retryScheduleMs: [0, 1],
-					},
-				);
-				await waitForResolved(() =>
-					expect(simpleEntryBatches).to.deep.equal([["old"], ["new"]]),
-				);
-				const reopenedState =
-					sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target");
-				expect(reopenedState.session).to.not.equal(oldGeneration);
-				expect(
-					sharedLog.joinWarmup._warmupSessionsByTarget.get("target"),
-				).to.equal(reopenedState.session);
-				expect(maxActiveSimpleSends).to.equal(2);
-
-				expect(releaseOldSimple).to.be.a("function");
-				releaseOldSimple!();
-				await delay(20);
-				expect(simpleEntryBatches).to.deep.equal([["old"], ["new"]]);
-			} finally {
-				releaseOldSimple?.();
-				await delay(300);
-				send.restore();
-			}
-		});
-
 		for (const target of [
 			"entry coordinates index",
 			"replication range index",
@@ -294,56 +199,22 @@ describe("lifecycle", () => {
 	}
 
 	for (const operation of ["close", "drop"] as const) {
-		it(`${operation} prevents warmup work while subscription callbacks drain`, async () => {
+		it(`${operation} stops repairing before subscription callbacks drain`, async () => {
 			session = await TestSession.connected(1);
 			const db = await session.peers[0].open(new EventStore());
 			const sharedLog = db.log as any;
-			const target = "late-subscription-target";
-			const drainSubscriptionCallbacks = sinon
+			const repair = sharedLog._repair;
+			const drain = sinon
 				.stub(sharedLog, "drainSubscriptionChangeCallbacks")
 				.callsFake(async () => {
-					const generation = sharedLog.joinWarmup.ensureWarmupSession(target);
-					sharedLog.joinWarmup.scheduleJoinWarmupRetries(
-						target,
-						generation,
-						[60_000],
-						new Map([["late-entry", { hash: "late-entry" }]]),
-						false,
-					);
-					expect(
-						sharedLog.joinWarmup._warmupSessionsByTarget.get(target),
-					).to.equal(generation);
-					expect(
-						sharedLog.joinWarmup._joinWarmupRetryTimersByTarget.has(target),
-					).to.be.false;
-					expect(
-						sharedLog.joinWarmup._joinWarmupScheduledRetriesByTarget.has(
-							target,
-						),
-					).to.be.false;
+					repair.compare("late-subscription-target");
+					expect(repair.peers.size).to.equal(0);
 				});
-			const drainReceiveHandlers = sinon
-				.stub(sharedLog, "drainReceiveHandlers")
-				.callsFake(async () => {
-					expect(sharedLog.joinWarmup._warmupSessionsByTarget.has(target)).to.be
-						.false;
-					expect(
-						sharedLog.joinWarmup._joinWarmupRetryTimersByTarget.has(target),
-					).to.be.false;
-					expect(
-						sharedLog.joinWarmup._joinWarmupScheduledRetriesByTarget.has(
-							target,
-						),
-					).to.be.false;
-				});
-
 			try {
 				await db[operation]();
-				expect(drainSubscriptionCallbacks.calledOnce).to.be.true;
-				expect(drainReceiveHandlers.calledOnce).to.be.true;
+				expect(drain.calledOnce).to.be.true;
 			} finally {
-				drainSubscriptionCallbacks.restore();
-				drainReceiveHandlers.restore();
+				drain.restore();
 			}
 		});
 	}

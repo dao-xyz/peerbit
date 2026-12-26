@@ -254,51 +254,6 @@ describe("rateless-iblt-syncronizer", () => {
 		expect(countMessages(db2Messages.calls, MoreSymbols)).to.equal(0);
 	});
 
-	it("all missing will skip iblt syncing", async () => {
-		const syncedCount = 0;
-		const unsyncedCount = 1000;
-		const oneSided = true;
-
-		await setupLogs(syncedCount, unsyncedCount, oneSided);
-		const db1Messages = await collectMessages(db1);
-		const db2Messages = await collectMessages(db2);
-
-		await session!.connect();
-		await Promise.all([
-			db1.log.waitForReplicator(session!.peers[1].identity.publicKey, {
-				timeout: 15_000,
-				roleAge: 0,
-			}),
-			db2.log.waitForReplicator(session!.peers[0].identity.publicKey, {
-				timeout: 15_000,
-				roleAge: 0,
-			}),
-		]);
-		await waitForResolved(() =>
-			expect(db1.log.log.length).to.equal(unsyncedCount),
-		);
-		await waitForResolved(() =>
-			expect(db2.log.log.length).to.equal(unsyncedCount),
-		);
-
-		await waitForResolved(() => {
-			const totalMoreSymbols =
-				countMessages(db1Messages.calls, MoreSymbols) +
-				countMessages(db2Messages.calls, MoreSymbols);
-			const totalRequestAll =
-				countMessages(db1Messages.calls, RequestAll) +
-				countMessages(db2Messages.calls, RequestAll);
-			const totalStartSync =
-				countMessages(db1Messages.calls, StartSync) +
-				countMessages(db2Messages.calls, StartSync);
-			// Direction can vary with scheduling, but behavior should remain:
-			// no incremental IBLT symbol exchange and at least one fallback/full-sync trigger.
-			expect(totalMoreSymbols).to.equal(0);
-			expect(totalRequestAll).to.be.greaterThan(0);
-			expect(totalStartSync).to.be.greaterThan(0);
-		});
-	});
-
 	it("one missing", async () => {
 		const syncedCount = 1000;
 		const unsyncedCount = 1;

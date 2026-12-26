@@ -386,9 +386,14 @@ impl NativePeerbitBackbone {
         self.clear_coordinate_core();
     }
 
-    pub fn full_replica_candidates_for(&self, min_replicas: usize, self_hash: String) -> Array {
+    pub fn full_replica_candidates_for(
+        &self,
+        min_replicas: usize,
+        self_hash: String,
+        include_strict: bool,
+    ) -> Array {
         self.shared_log
-            .full_replica_candidates_for(min_replicas, self_hash)
+            .full_replica_candidates_for(min_replicas, self_hash, include_strict)
     }
 
     #[allow(clippy::too_many_arguments)]
