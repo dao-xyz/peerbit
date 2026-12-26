@@ -100,6 +100,8 @@ const MAX_SETTLE_MS = 30_000;
 const RETRY_MS = 1_000;
 const MAX_RETRY_MS = 60_000;
 const MAX_COMPARE_AGAIN_MS = 600_000;
+/** Offers that are due at about the same time are made at once. */
+const OFFER_INTERVAL_MS = 250;
 /** A peer that got an entry this many times does not want it. */
 const MAX_SENDS = 5;
 
@@ -142,8 +144,14 @@ export type RepairDeps = {
 
 type PeerState = {
 	controller: AbortController;
-	/** Entries that the peer may lack, and when to offer them. */
-	offers: Map<string, { key: bigint; at: number; sent: number }>;
+	/**
+	 * Entries that the peer may lack, and when to offer them. If it does lack
+	 * one, so may the peers that follow.
+	 */
+	offers: Map<
+		string,
+		{ key: bigint; at: number; sent: number; following?: string[] }
+	>;
 	/** When to compare all entries. */
 	compareAt: number;
 	/** When to compare them again, once the peer has settled. */
@@ -193,11 +201,8 @@ export class Repair {
 		const { offers } = this.peers.get(peer) ?? {};
 		this.stop(peer);
 		this.compare(peer);
-		if (offers) {
-			this.offer(
-				peer,
-				Array.from(offers, ([hash, { key }]) => ({ hash, key })),
-			);
+		for (const [hash, { key, following }] of offers ?? []) {
+			this.offer(peer, [{ hash, key }], undefined, following);
 		}
 	}
 
@@ -211,21 +216,43 @@ export class Repair {
 
 	/**
 	 * The peer may lack these entries. With a delay, they are on their way to it
-	 * and are only offered if it does not confirm them.
+	 * and are only offered if it does not confirm them. Those that it lacks are
+	 * offered to the peers that follow, one after the other.
 	 */
-	offer(peer: string, entries: Iterable<HeldEntry>, delay?: number) {
+	offer(
+		peer: string,
+		entries: Iterable<HeldEntry>,
+		delay?: number,
+		following?: string[],
+	) {
 		const state = this.state(peer);
 		if (!state) return;
-		const at = delay === undefined ? 0 : Date.now() + delay;
+		const at =
+			delay === undefined
+				? 0
+				: Math.ceil((Date.now() + delay) / OFFER_INTERVAL_MS) *
+					OFFER_INTERVAL_MS;
 		for (const { hash, key } of entries) {
+			const known = state.offers.get(hash);
 			// One that was just sent is still on its way.
-			if (state.offers.get(hash)?.sent !== 1) {
-				state.offers.set(hash, { key, at, sent: 0 });
-			}
+			if (known?.sent === 1) continue;
+			state.offers.set(hash, {
+				key,
+				at,
+				sent: 0,
+				following: following ?? known?.following,
+			});
 		}
 		if (state.offers.size > MAX_OFFERED_ENTRIES) {
+			const others = [...state.offers.values()].flatMap(
+				({ following = [] }) => following,
+			);
 			state.offers.clear();
 			this.compareAgain(state);
+			for (const other of new Set(others)) {
+				const otherState = this.state(other);
+				if (otherState) this.compareAgain(otherState);
+			}
 		}
 		this.wake(state, at);
 	}
@@ -531,6 +558,7 @@ export class Repair {
 		state.compareAgainAt =
 			Date.now() +
 			Math.min(RETRY_MS * 2 ** state.comparedAgain++, MAX_COMPARE_AGAIN_MS);
+		this.wake(state, state.compareAgainAt);
 	}
 
 	private async offerDue(peer: string, state: PeerState): Promise<void> {
@@ -572,11 +600,13 @@ export class Repair {
 			);
 			const missing: HeldEntry[] = [];
 			offered.forEach((entry, index) => {
-				const { sent = 0 } = state.offers.get(entry.hash) ?? {};
+				const { sent = 0, following: [next, ...following] = [] } =
+					state.offers.get(entry.hash) ?? {};
 				if (states[index] === HELD || sent === MAX_SENDS) {
 					state.offers.delete(entry.hash);
 				} else if (states[index] === MISSING) {
 					missing.push(entry);
+					if (next) this.offer(next, [entry], undefined, following);
 				} else {
 					complete = false;
 				}
