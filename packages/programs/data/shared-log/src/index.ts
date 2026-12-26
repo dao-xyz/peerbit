@@ -14545,6 +14545,7 @@ export class SharedLog<
 				entries: Entry<T>[];
 				materializeEntries?: Array<() => Entry<T>>;
 				removed: ShallowOrFullEntry<T>[];
+				removedHashes?: string[];
 				appendCommits: PreparedLocalAppendCommit<R>[];
 		  }
 		| undefined
@@ -15242,6 +15243,7 @@ export class SharedLog<
 			},
 			materializeEntries: appended.materializeEntries,
 			removed: appended.removed,
+			removedHashes: appended.removedHashes,
 			appendCommits,
 		};
 	}
@@ -15255,6 +15257,7 @@ export class SharedLog<
 				entries: Entry<T>[];
 				materializeEntries?: Array<() => Entry<T>>;
 				removed: ShallowOrFullEntry<T>[];
+				removedHashes?: string[];
 				appendCommits: PreparedLocalAppendCommit<R>[];
 		  }
 		| undefined

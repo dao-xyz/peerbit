@@ -792,6 +792,8 @@ export type WithContext<I> = {
 	__context: types.Context;
 } & I;
 
+const MAX_HEADS_PER_QUERY = 256;
+
 export const INDEX_CONTEXT_SHAPE = {
 	__context: {
 		created: true,
@@ -1004,19 +1006,6 @@ type ContextHeadIndex<I> = {
 	getByContextHead?: (
 		head: string,
 	) => indexerTypes.IndexedResult<WithContext<I>> | undefined;
-	getByContextHeadBatch?: (
-		heads: string[],
-	) => Array<indexerTypes.IndexedResult<WithContext<I>> | undefined>;
-	getIdByContextHead?: (head: string) => indexerTypes.IdKey | undefined;
-};
-
-type ExactDeleteIndex = {
-	delIdsNoReturn?: (
-		deleteIds: Array<indexerTypes.IdKey | indexerTypes.Ideable>,
-	) => Promise<void> | void;
-	delIds?: (
-		deleteIds: Array<indexerTypes.IdKey | indexerTypes.Ideable>,
-	) => Promise<indexerTypes.IdKey[]> | indexerTypes.IdKey[];
 };
 
 type ContextHeadDeleteIndex = {
@@ -2629,63 +2618,34 @@ export class DocumentIndex<
 		return (this.index as ContextHeadIndex<I>).getByContextHead?.(head);
 	}
 
-	public async getIdentityIndexedKeyByHead(
-		head: string,
-	): Promise<indexerTypes.IdKey | undefined> {
-		const key = this.getIndexedKeyByHead(head);
-		if (key) {
-			return key;
-		}
-		const indexed = await this.getIdentityIndexedByHead(head);
-		return indexed?.id;
-	}
-
-	private getIndexedKeyByHead(head: string): indexerTypes.IdKey | undefined {
-		const getIdByHead = (this.index as ContextHeadIndex<I>).getIdByContextHead;
-		return typeof getIdByHead === "function"
-			? getIdByHead.call(this.index, head)
-			: undefined;
-	}
-
-	public getIndexedKeysByHeads(
+	/** The ids of the rows that show one of these entries. */
+	public async getIdsByHead(
 		heads: string[],
-	): Array<indexerTypes.IdKey | undefined> | undefined {
-		const getIdByHead = (this.index as ContextHeadIndex<I>).getIdByContextHead;
-		if (typeof getIdByHead !== "function") {
-			return;
+	): Promise<{ id: indexerTypes.IdKey; head: string }[]> {
+		const rows: { id: indexerTypes.IdKey; head: string }[] = [];
+		try {
+			for (let i = 0; i < heads.length; i += MAX_HEADS_PER_QUERY) {
+				const query = heads.slice(i, i + MAX_HEADS_PER_QUERY).map(
+					(value) =>
+						new indexerTypes.StringMatch({
+							key: ["__context", "head"],
+							value,
+						}),
+				);
+				const found = await this.index
+					.iterate(
+						{ query: new indexerTypes.Or(query) },
+						{ shape: INDEX_CONTEXT_SHAPE },
+					)
+					.all();
+				for (const { id, value } of found) {
+					rows.push({ id, head: value.__context.head });
+				}
+			}
+		} catch (error) {
+			this.recoverClosedRemoval(error);
 		}
-		return heads.map((head) => getIdByHead.call(this.index, head));
-	}
-
-	public tryGetIdentityIndexedKeyByHead(head: string): {
-		supported: boolean;
-		key?: indexerTypes.IdKey;
-	} {
-		const getIdByHead = (this.index as ContextHeadIndex<I>).getIdByContextHead;
-		if (typeof getIdByHead !== "function") {
-			return { supported: false };
-		}
-		return {
-			supported: true,
-			key: getIdByHead.call(this.index, head),
-		};
-	}
-
-	public async getIdentityIndexedByHeads(
-		heads: string[],
-	): Promise<
-		Array<indexerTypes.IndexedResult<WithContext<I>> | undefined> | undefined
-	> {
-		if (!this.canGetIdentityIndexedByHead()) {
-			return;
-		}
-		const batch = (this.index as ContextHeadIndex<I>).getByContextHeadBatch;
-		if (batch) {
-			return batch.call(this.index, heads);
-		}
-		return Promise.all(
-			heads.map((head) => this.getIdentityIndexedByHead(head)),
-		);
+		return rows;
 	}
 
 	public canGetIdentityIndexedByHead(): boolean {
@@ -2694,14 +2654,6 @@ export class DocumentIndex<
 			this.indexedTypeIsDocumentType &&
 			!this.isProgramValued &&
 			typeof (this.index as ContextHeadIndex<I>).getByContextHead === "function"
-		);
-	}
-
-	public canGetIndexedKeyByHead(): boolean {
-		return (
-			!this.isProgramValued &&
-			typeof (this.index as ContextHeadIndex<I>).getIdByContextHead ===
-				"function"
 		);
 	}
 
@@ -3412,13 +3364,6 @@ export class DocumentIndex<
 		};
 	}
 
-	public del(key: indexerTypes.IdKey) {
-		this.deleteResolvedCacheForKey(key);
-		return this.index.del({
-			query: [indexerTypes.getMatcher(this.indexBy, key.key)],
-		});
-	}
-
 	/**
 	 * Remove `key`'s row only while its `__context.head` is `head`.
 	 *
@@ -3493,64 +3438,9 @@ export class DocumentIndex<
 		throw error;
 	}
 
-	public async delMany(keys: indexerTypes.IdKey[]): Promise<void> {
-		if (keys.length === 0) {
-			return;
-		}
-		for (const key of keys) {
-			this.deleteResolvedCacheForKey(key);
-		}
-		try {
-			const delIdsNoReturn = (this.index as ExactDeleteIndex).delIdsNoReturn;
-			if (delIdsNoReturn) {
-				await delIdsNoReturn.call(this.index, keys);
-				return;
-			}
-			const delIds = (this.index as ExactDeleteIndex).delIds;
-			if (delIds) {
-				await delIds.call(this.index, keys);
-				return;
-			}
-			await Promise.all(keys.map((key) => this.del(key)));
-		} catch (error) {
-			this.recoverClosedRemoval(error);
-		}
-	}
-
 	public clearResolvedCacheForKeys(keys: indexerTypes.IdKey[]): void {
 		for (const key of keys) {
 			this.deleteResolvedCacheForKey(key);
-		}
-	}
-
-	public delManyMaybe(keys: indexerTypes.IdKey[]): MaybePromise<void> {
-		if (keys.length === 0) {
-			return;
-		}
-		for (const key of keys) {
-			this.deleteResolvedCacheForKey(key);
-		}
-		// The native index answers synchronously and may throw synchronously, so
-		// both shapes need the guard - see recoverClosedRemoval.
-		const guard = (result: MaybePromise<unknown>): MaybePromise<void> =>
-			isPromiseLike(result)
-				? result.then(
-						() => undefined,
-						(error: unknown) => this.recoverClosedRemoval(error),
-					)
-				: undefined;
-		try {
-			const delIdsNoReturn = (this.index as ExactDeleteIndex).delIdsNoReturn;
-			if (delIdsNoReturn) {
-				return guard(delIdsNoReturn.call(this.index, keys));
-			}
-			const delIds = (this.index as ExactDeleteIndex).delIds;
-			if (delIds) {
-				return guard(delIds.call(this.index, keys));
-			}
-			return guard(Promise.all(keys.map((key) => this.del(key))));
-		} catch (error) {
-			return this.recoverClosedRemoval(error);
 		}
 	}
 

@@ -276,6 +276,15 @@ type PutChangeReference<T, I extends Record<string, any>> = {
 		| undefined;
 };
 
+/** The entries that left the log with a commit. */
+const getRemovedHashes = (commit: {
+	removed: { hash: string }[];
+	removedHashes?: string[];
+}): string[] =>
+	commit.removed.length > 0
+		? commit.removed.map(({ hash }) => hash)
+		: (commit.removedHashes ?? []);
+
 /** A version of a document that was added to the log. */
 type DocumentVersion<T> = {
 	value: T;
@@ -476,7 +485,6 @@ type NativeDocumentBackendContext<T, I extends Record<string, any>> = {
 		| undefined;
 	getNativeAppendRequiredPreviousSignerPublicKey(): Uint8Array | undefined;
 	plainPutPolicyNeedsExistingContext(): boolean;
-	shouldResolveTrimmedEntries(): boolean;
 	commitNativeDocumentAppend(
 		input: NativeDocumentAppendCommitInput<T, I>,
 	): MaybePromise<NativeDocumentAppendTransaction<T, I>>;
@@ -580,7 +588,6 @@ class NativeDocumentBackend<T, I extends Record<string, any>>
 					operationPayloadBytes: prepared.operationPayloadBytes,
 					next: next as ShallowEntry[],
 					skipMissingNextJoin: true,
-					resolveTrimmedEntries: this.context.shouldResolveTrimmedEntries(),
 					options: putOptions,
 					unique: putOptions?.unique,
 					useNativeExistingDocumentContext,
@@ -777,7 +784,6 @@ class NativeDocumentBackend<T, I extends Record<string, any>>
 							? undefined
 							: null,
 				})),
-				resolveTrimmedEntries: this.context.shouldResolveTrimmedEntries(),
 				options: putOptions,
 				useNativeExistingDocumentContext,
 				batch,
@@ -828,7 +834,6 @@ type PlainPutCommitPlan<T, I extends Record<string, any>> = {
 	operation?: PutOperation;
 	next: Entry<Operation>[] | ShallowEntry[];
 	skipMissingNextJoin: boolean;
-	resolveTrimmedEntries: boolean;
 	useGenericChangeHandler: boolean;
 	unique?: boolean;
 	existing?:
@@ -907,6 +912,7 @@ type TrustedDocumentSharedLogAppendManyResult = {
 	entries: Entry<Operation>[];
 	materializeEntries?: Array<() => Entry<Operation>>;
 	removed: ShallowOrFullEntry<Operation>[];
+	removedHashes?: string[];
 	appendCommits: LocalAppendCommitFacts[];
 };
 
@@ -1188,7 +1194,6 @@ type NativeDocumentAppendCommitInput<
 > = NativeDocumentAppendCommitFactsInput<T, I> & {
 	next: Entry<Operation>[] | ShallowEntry[];
 	skipMissingNextJoin: boolean;
-	resolveTrimmedEntries: boolean;
 	options?: DocumentPutOptions;
 	useNativeExistingDocumentContext?: boolean;
 };
@@ -1196,7 +1201,6 @@ type NativeDocumentAppendCommitInput<
 type NativeDocumentAppendManyCommitInput<T, I extends Record<string, any>> = {
 	puts: NativeDocumentAppendCommitFactsInput<T, I>[];
 	requireAuthorization?: boolean;
-	resolveTrimmedEntries: boolean;
 	options?: DocumentPutOptions;
 	useNativeExistingDocumentContext?: boolean;
 	batch?: RequiredDocumentBatch<T>;
@@ -1205,6 +1209,7 @@ type NativeDocumentAppendManyCommitInput<T, I extends Record<string, any>> = {
 type DocumentAppendManyCommitFacts<T, I extends Record<string, any>> = {
 	entries: Entry<Operation>[];
 	removed: ShallowOrFullEntry<Operation>[];
+	removedHashes?: string[];
 	commits: NativeDocumentAppendTransaction<T, I>[];
 };
 
@@ -1489,9 +1494,6 @@ export class Documents<
 				this.nativePlainPutPolicyRequiredPreviousSignerPublicKey(),
 			plainPutPolicyNeedsExistingContext: () =>
 				this.nativePlainPutPolicyNeedsPreviousEntries(),
-			shouldResolveTrimmedEntries: () => {
-				return !this._index.canGetIndexedKeyByHead();
-			},
 			commitNativeDocumentAppend: (input) =>
 				this.commitNativeDocumentAppend(input),
 			commitNativeDocumentAppendMany: (input) =>
@@ -3806,7 +3808,6 @@ export class Documents<
 				unique: options?.unique,
 				existing: null,
 			})),
-			resolveTrimmedEntries: !this._index.canGetIdentityIndexedByHead(),
 			options,
 			batch,
 		});
@@ -3968,7 +3969,6 @@ export class Documents<
 				? [indexedContextNext]
 				: [await this._resolveEntry(existingHead)]
 			: [];
-		const canCleanupTrimmedHeads = this._index.canGetIndexedKeyByHead();
 		return {
 			document: prepared.document,
 			encodedDocument: prepared.encodedDocument,
@@ -3980,7 +3980,6 @@ export class Documents<
 			operation: "operation" in prepared ? prepared.operation : undefined,
 			next,
 			skipMissingNextJoin: !options?.checkRemote,
-			resolveTrimmedEntries: !canCleanupTrimmedHeads,
 			useGenericChangeHandler:
 				!options?.unique && existingLocalContext === undefined,
 			unique: options?.unique,
@@ -4004,7 +4003,6 @@ export class Documents<
 				operationPayloadBytes: plan.payloadData,
 				next: plan.next,
 				skipMissingNextJoin: plan.skipMissingNextJoin,
-				resolveTrimmedEntries: plan.resolveTrimmedEntries,
 				options,
 				unique: plan.unique,
 				existing: plan.existing,
@@ -4090,7 +4088,7 @@ export class Documents<
 				}
 				const appendProperties = {
 					skipMissingNextJoin: input.skipMissingNextJoin,
-					resolveTrimmedEntries: input.resolveTrimmedEntries,
+					resolveTrimmedEntries: false,
 					payloadData: input.operationPayloadBytes,
 					useNativeExistingDocumentContext:
 						input.useNativeExistingDocumentContext,
@@ -4232,9 +4230,7 @@ export class Documents<
 				input.unique || input.existing === null
 					? undefined
 					: input.existing?.value.__context.created,
-			deleteTrimmedHeads:
-				!this.hasDocumentChangeConsumers() &&
-				this._index.canGetIndexedKeyByHead(),
+			deleteTrimmedHeads: !this.hasDocumentChangeConsumers(),
 			useLatestContext,
 			requiredPreviousSignerPublicKey: input.requiredPreviousSignerPublicKey,
 		};
@@ -4419,7 +4415,7 @@ export class Documents<
 				payloads,
 				appendOptions,
 				{
-					resolveTrimmedEntries: input.resolveTrimmedEntries,
+					resolveTrimmedEntries: false,
 					nexts,
 					nativeBackboneDocumentIndexes: nativeBackboneDocumentIndexInputs,
 					retainMaterializationBytes: this._hasLogTrim,
@@ -4470,6 +4466,7 @@ export class Documents<
 						return (entries ??= commits.map((commit) => commit.entry));
 					},
 					removed: appended.removed,
+					removedHashes: appended.removedHashes,
 					commits,
 				};
 			},
@@ -4983,152 +4980,70 @@ export class Documents<
 	private handlePreparedPlainPutCommit(
 		commit: DocumentAppendCommitFacts<T, I>,
 	): MaybePromise<void> {
-		const shouldPrepareChange = this.hasDocumentChangeConsumers();
-		const removedAlreadyHandled =
-			commit.nativeBackboneDocumentIndexTrimmedHeadsProcessed === true;
-		const removedHashes = commit.removedHashes ?? [];
-		const hasRemovedFacts =
-			commit.removed.length > 0 || removedHashes.length > 0;
-		const existing =
-			commit.unique || commit.existing === null ? null : commit.existing;
-		const persistNativeBackboneDocumentIndexCommit = (): MaybePromise<
-			boolean | undefined
-		> => {
-			if (!commit.nativeBackboneDocumentIndexCommitted) {
-				return;
-			}
-			if (this._mode === "native") {
-				return true;
-			}
-			return asTrustedDocumentIndex(
-				this._index,
-			)._persistPreparedNativeBackboneDocumentIndexStoredWithContext(
-				commit.key,
-				commit.context,
-				commit.nativeBackboneDocumentIndex,
-				commit.contextualEncodedValueParts,
-				{
-					replace: existing != null,
+		const documentsChanged: DocumentsChange<T, I> | undefined =
+			this.hasDocumentChangeConsumers()
+				? { added: [], removed: [] }
+				: undefined;
+		const removed = commit.nativeBackboneDocumentIndexTrimmedHeadsProcessed
+			? []
+			: getRemovedHashes(commit);
+		const finish = (): MaybePromise<void> =>
+			mapMaybePromise(
+				removed.length > 0
+					? this.removeVersions(removed, documentsChanged)
+					: undefined,
+				() => {
+					if (documentsChanged) {
+						this.dispatchDocumentChangeIfObserved(documentsChanged);
+					}
 				},
 			);
-		};
-		if (
-			!shouldPrepareChange &&
-			(!hasRemovedFacts || removedAlreadyHandled) &&
-			commit.nativeBackboneDocumentIndexCommitted
-		) {
-			if (
-				this.isSuperseded(commit.append.wallTime, existing?.value.__context)
-			) {
-				return;
-			}
-			const finishCommitted = () => {
-				this._index._cacheResolvedIdentityValue(
-					commit.key.primitive,
-					commit.document,
-					commit.append.hash,
-				);
-			};
-			const persisted = persistNativeBackboneDocumentIndexCommit();
-			return persisted === undefined || persisted === false
-				? finishCommitted()
-				: mapMaybePromise(persisted, finishCommitted);
-		}
-
-		const documentsChanged: DocumentsChange<T, I> | undefined =
-			shouldPrepareChange
-				? {
-						added: [],
-						removed: [],
-					}
-				: undefined;
-		const modified: Set<string | number | bigint> = new Set();
-
+		const existing = commit.unique ? undefined : commit.existing;
 		if (this.isSuperseded(commit.append.wallTime, existing?.value.__context)) {
-			modified.add(commit.key.primitive);
+			return finish();
 		}
-
-		const finishRemoved = (): MaybePromise<void> => {
-			if (!shouldPrepareChange) {
-				if (!hasRemovedFacts || removedAlreadyHandled) {
-					return undefined;
-				}
-				if (commit.removed.length === 0 && removedHashes.length > 0) {
-					const handled =
-						this.tryHandlePreparedPlainPutCommitRemovedHashesFromHeads(
-							removedHashes,
-							modified,
+		const replace = existing != null;
+		if (commit.nativeBackboneDocumentIndexCommitted) {
+			return mapMaybePromise(
+				this.isNativeMode()
+					? undefined
+					: asTrustedDocumentIndex(
+							this._index,
+						)._persistPreparedNativeBackboneDocumentIndexStoredWithContext(
+							commit.key,
+							commit.context,
+							commit.nativeBackboneDocumentIndex,
+							commit.contextualEncodedValueParts,
+							{ replace },
+						),
+				() => {
+					this._index._cacheResolvedIdentityValue(
+						commit.key.primitive,
+						commit.document,
+						commit.append.hash,
+					);
+					if (documentsChanged) {
+						const document = coerceWithContext(commit.document, commit.context);
+						const native = commit.nativeBackboneDocumentIndex;
+						documentsChanged.added.push(
+							native?.getIndexable && !native.indexable
+								? coerceWithLazyIndexed(document, native.getIndexable)
+								: coerceWithIndexed(
+										document,
+										native?.indexable ?? (commit.document as unknown as I),
+									),
 						);
-					if (handled !== undefined) {
-						return mapMaybePromise(handled, (handledHeads) => {
-							if (handledHeads.size === removedHashes.length) {
-								return undefined;
-							}
-							const remaining = removedHashes.filter(
-								(hash) => !handledHeads.has(hash),
-							);
-							return remaining.length === 0
-								? undefined
-								: this.handlePreparedPlainPutCommitRemovedHashes(
-										remaining,
-										modified,
-									);
-						});
 					}
-					return this.handlePreparedPlainPutCommitRemovedHashes(
-						removedHashes,
-						modified,
-					);
-				}
-				const handled = this.tryHandlePreparedPlainPutCommitRemovedFromHeads(
-					commit.removed,
-					modified,
-				);
-				if (handled !== undefined) {
-					return mapMaybePromise(handled, (handledHeads) => {
-						if (handledHeads.size === commit.removed.length) {
-							return undefined;
-						}
-						const remaining = commit.removed.filter(
-							(entry) => !handledHeads.has(entry.hash),
-						);
-						return remaining.length === 0
-							? undefined
-							: this.handlePreparedPlainPutCommitRemoved(remaining, modified);
-					});
-				}
-				return this.handlePreparedPlainPutCommitRemoved(
-					commit.removed,
-					modified,
-				);
-			}
-			if (commit.removed.length === 0) {
-				if (removedHashes.length > 0) {
-					return this.handlePreparedPlainPutCommitRemovedHashes(
-						removedHashes,
-						modified,
-						documentsChanged!,
-					);
-				}
-				this.dispatchDocumentChangeIfObserved(documentsChanged!);
-				return;
-			}
-			return this.handlePreparedPlainPutCommitRemoved(
-				commit.removed,
-				modified,
-				documentsChanged!,
+					return finish();
+				},
 			);
-		};
-
+		}
 		const finishIndexed = (
-			indexedDocument: WithIndexedContext<T, I> | undefined,
+			indexed: WithIndexedContext<T, I> | undefined,
 		): MaybePromise<void> => {
-			if (indexedDocument) {
-				if (documentsChanged) {
-					documentsChanged.added.push(indexedDocument);
-				}
-				modified.add(commit.key.primitive);
-				return finishRemoved();
+			if (indexed) {
+				documentsChanged?.added.push(indexed);
+				return finish();
 			}
 			return this.indexVersions(
 				[
@@ -5143,349 +5058,78 @@ export class Documents<
 						unique: commit.unique,
 					},
 				],
-				modified,
 				documentsChanged,
-			).then(() => {
-				modified.add(commit.key.primitive);
-				return finishRemoved();
-			});
+			).then(finish);
 		};
-
-		if (!modified.has(commit.key.primitive)) {
-			if (commit.nativeBackboneDocumentIndexCommitted) {
-				const finishCommitted = (): MaybePromise<void> => {
-					this._index._cacheResolvedIdentityValue(
-						commit.key.primitive,
-						commit.document,
-						commit.append.hash,
-					);
-					if (!shouldPrepareChange) {
-						modified.add(commit.key.primitive);
-						return finishRemoved();
-					}
-					const withContext = coerceWithContext(
-						commit.document,
-						commit.context,
-					);
-					if (commit.nativeBackboneDocumentIndex?.indexable) {
-						return finishIndexed(
-							coerceWithIndexed(
-								withContext,
-								commit.nativeBackboneDocumentIndex.indexable,
-							),
-						);
-					}
-					if (commit.nativeBackboneDocumentIndex?.getIndexable) {
-						return finishIndexed(
-							coerceWithLazyIndexed(
-								withContext,
-								commit.nativeBackboneDocumentIndex.getIndexable,
-							),
-						);
-					}
-					return finishIndexed(
-						coerceWithIndexed(withContext, commit.document as unknown as I),
-					);
-				};
-				const persisted = persistNativeBackboneDocumentIndexCommit();
-				return persisted === undefined || persisted === false
-					? finishCommitted()
-					: mapMaybePromise(persisted, finishCommitted);
-			}
-			if (commit.nativeBackboneDocumentIndex) {
-				const nativePreparedIndexPut = asTrustedDocumentIndex(
-					this._index,
-				)._putPreparedNativeBackboneDocumentIndexWithContext(
-					commit.document,
-					commit.key,
-					commit.context,
-					commit.nativeBackboneDocumentIndex,
-					{
-						replace: existing != null,
-					},
-				);
-				if (nativePreparedIndexPut !== undefined) {
-					return mapMaybePromise(nativePreparedIndexPut, finishIndexed);
-				}
-			}
-			const storedIdentityPut = this._index._putStoredIdentityWithContext(
+		const storedPrepared =
+			commit.nativeBackboneDocumentIndex &&
+			asTrustedDocumentIndex(
+				this._index,
+			)._putPreparedNativeBackboneDocumentIndexWithContext(
 				commit.document,
 				commit.key,
 				commit.context,
-				commit.contextualEncodedValueParts,
-				{
-					replace: existing != null,
-				},
+				commit.nativeBackboneDocumentIndex,
+				{ replace },
 			);
-			if (storedIdentityPut !== undefined) {
-				return mapMaybePromise(storedIdentityPut, finishIndexed);
-			}
-			return mapMaybePromise(
-				this._index._putIdentityWithContext(
-					commit.document,
-					commit.key,
-					commit.context,
-					{
-						replace: existing != null,
-						encodedValueParts: commit.contextualEncodedValueParts,
-						transformFacts: { entryPublicKeys: commit.entry.publicKeys },
-					},
-				),
-				finishIndexed,
-			);
+		if (storedPrepared !== undefined) {
+			return mapMaybePromise(storedPrepared, finishIndexed);
 		}
-
-		return finishRemoved();
-	}
-
-	private tryHandlePreparedPlainPutCommitRemovedFromHeads(
-		removedEntries: ShallowOrFullEntry<Operation>[],
-		modified: Set<string | number | bigint>,
-	): MaybePromise<Set<string>> | undefined {
-		const handled = new Set<string>();
-		const deleteKeys: indexerTypes.IdKey[] = [];
-		for (const removed of removedEntries) {
-			if (removed instanceof Entry) {
-				continue;
-			}
-			const resolved = this._index.tryGetIdentityIndexedKeyByHead(removed.hash);
-			if (!resolved.supported) {
-				return;
-			}
-			if (!resolved.key) {
-				continue;
-			}
-			handled.add(removed.hash);
-			if (modified.has(resolved.key.primitive)) {
-				continue;
-			}
-			deleteKeys.push(resolved.key);
-			modified.add(resolved.key.primitive);
+		const storedIdentity = this._index._putStoredIdentityWithContext(
+			commit.document,
+			commit.key,
+			commit.context,
+			commit.contextualEncodedValueParts,
+			{ replace },
+		);
+		if (storedIdentity !== undefined) {
+			return mapMaybePromise(storedIdentity, finishIndexed);
 		}
-		if (deleteKeys.length === 0) {
-			return handled;
-		}
-		return mapMaybePromise(this._index.delManyMaybe(deleteKeys), () => handled);
-	}
-
-	private tryHandlePreparedPlainPutCommitRemovedHashesFromHeads(
-		removedHashes: string[],
-		modified: Set<string | number | bigint>,
-	): MaybePromise<Set<string>> | undefined {
-		const handled = new Set<string>();
-		const deleteKeys: indexerTypes.IdKey[] = [];
-		for (const hash of removedHashes) {
-			const resolved = this._index.tryGetIdentityIndexedKeyByHead(hash);
-			if (!resolved.supported) {
-				return;
-			}
-			if (!resolved.key) {
-				continue;
-			}
-			handled.add(hash);
-			if (modified.has(resolved.key.primitive)) {
-				continue;
-			}
-			deleteKeys.push(resolved.key);
-			modified.add(resolved.key.primitive);
-		}
-		if (deleteKeys.length === 0) {
-			return handled;
-		}
-		return mapMaybePromise(this._index.delManyMaybe(deleteKeys), () => handled);
-	}
-
-	private async handlePreparedPlainPutCommitRemoved(
-		removedEntries: ShallowOrFullEntry<Operation>[],
-		modified: Set<string | number | bigint>,
-		documentsChanged?: DocumentsChange<T, I>,
-	): Promise<void> {
-		const handledRemovedHeads =
-			await this.collectRemovedDocumentChangesFromIndexedHeads(
-				removedEntries,
-				modified,
-				documentsChanged,
-			);
-		for (const removed of removedEntries) {
-			if (handledRemovedHeads.has(removed.hash)) {
-				continue;
-			}
-			if (
-				!(removed instanceof Entry) &&
-				(await this.collectRemovedDocumentChangeFromIndexedHead(
-					removed.hash,
-					modified,
-					documentsChanged,
-				))
-			) {
-				continue;
-			}
-			const entry =
-				removed instanceof Entry
-					? removed
-					: await this.log.log.entryIndex.get(removed.hash, {
-							type: "full",
-							ignoreMissing: true,
-						});
-			if (!entry) {
-				continue;
-			}
-			try {
-				const payload = await this.getAppendOperation(entry);
-				if (!payload) {
-					continue;
-				}
-				await this.collectRemovedDocumentChange(
-					payload,
-					modified,
-					documentsChanged,
-				);
-			} catch (error) {
-				if (error instanceof AccessError) {
-					continue;
-				}
-				throw error;
-			}
-		}
-
-		if (documentsChanged) {
-			this.dispatchDocumentChangeIfObserved(documentsChanged);
-		}
-	}
-
-	private async handlePreparedPlainPutCommitRemovedHashes(
-		removedHashes: string[],
-		modified: Set<string | number | bigint>,
-		documentsChanged?: DocumentsChange<T, I>,
-	): Promise<void> {
-		const handledRemovedHeads =
-			await this.collectRemovedDocumentChangesFromIndexedHeadHashes(
-				removedHashes,
-				modified,
-				documentsChanged,
-			);
-		for (const hash of removedHashes) {
-			if (handledRemovedHeads.has(hash)) {
-				continue;
-			}
-			const entry = await this.log.log.entryIndex.get(hash, {
-				type: "full",
-				ignoreMissing: true,
-			});
-			if (!entry) {
-				continue;
-			}
-			try {
-				const payload = await this.getAppendOperation(entry);
-				if (!payload) {
-					continue;
-				}
-				await this.collectRemovedDocumentChange(
-					payload,
-					modified,
-					documentsChanged,
-				);
-			} catch (error) {
-				if (error instanceof AccessError) {
-					continue;
-				}
-				throw error;
-			}
-		}
-
-		if (documentsChanged) {
-			this.dispatchDocumentChangeIfObserved(documentsChanged);
-		}
+		return mapMaybePromise(
+			this._index._putIdentityWithContext(
+				commit.document,
+				commit.key,
+				commit.context,
+				{ replace, encodedValueParts: commit.contextualEncodedValueParts },
+			),
+			finishIndexed,
+		);
 	}
 
 	private async handlePreparedPlainPutManyCommit(
 		commit: DocumentAppendManyCommitFacts<T, I>,
 	): Promise<void> {
-		if (!this.hasDocumentChangeConsumers() && commit.removed.length === 0) {
-			const stored = await asTrustedDocumentIndex(
-				this._index,
-			)._putManyPreparedNativeBackboneDocumentIndexStored(
-				commit.commits.map((put) => {
-					const existing =
-						put.unique || put.existing === null ? null : put.existing;
-					return {
-						value: put.document,
-						id: put.key,
-						context: put.context,
-						encodedValueParts: put.contextualEncodedValueParts,
-						nativeDocumentIndex: put.nativeBackboneDocumentIndex,
-						options: {
-							replace: existing != null,
-						},
-					};
-				}),
-			);
-			if (stored === true) {
-				return;
-			}
+		const removed = commit.commits.every(
+			(put) => put.nativeBackboneDocumentIndexTrimmedHeadsProcessed,
+		)
+			? []
+			: getRemovedHashes(commit);
+		const puts = commit.commits.map((put) => ({
+			value: put.document,
+			id: put.key,
+			context: put.context,
+			encodedValueParts: put.contextualEncodedValueParts,
+			nativeDocumentIndex: put.nativeBackboneDocumentIndex,
+			options: {
+				replace: !put.unique && put.existing != null,
+				encodedValueParts: put.contextualEncodedValueParts,
+			},
+		}));
+		const index = asTrustedDocumentIndex(this._index);
+		if (
+			!this.hasDocumentChangeConsumers() &&
+			(await index._putManyPreparedNativeBackboneDocumentIndexStored(puts))
+		) {
+			return this.removeVersions(removed);
 		}
-
-		const documentsChanged: DocumentsChange<T, I> = {
-			added: [],
-			removed: [],
-		};
-		const modified: Set<string | number | bigint> = new Set();
-
-		const putsToIndex: Array<{
-			document: T;
-			encodedDocument?: Uint8Array;
-			key: indexerTypes.IdKey;
-			context: Context;
-			contextualEncodedValueParts?: ContextualEncodedValueParts;
-			nativeBackboneDocumentIndex?: NativeDocumentAppendTransaction<
-				T,
-				I
-			>["nativeBackboneDocumentIndex"];
-			replace: boolean;
-		}> = [];
-		for (const put of commit.commits) {
-			if (modified.has(put.key.primitive)) {
-				continue;
-			}
-			const existing =
-				put.unique || put.existing === null ? null : put.existing;
-			putsToIndex.push({
-				document: put.document,
-				encodedDocument: put.encodedDocument,
-				key: put.key,
-				context: put.context,
-				contextualEncodedValueParts: put.contextualEncodedValueParts,
-				nativeBackboneDocumentIndex: put.nativeBackboneDocumentIndex,
-				replace: existing != null,
-			});
-			modified.add(put.key.primitive);
-		}
-		let indexedDocuments = await this._index._putManyIdentityWithContext(
-			putsToIndex.map((put) => ({
-				value: put.document,
-				id: put.key,
-				context: put.context,
-				options: {
-					replace: put.replace,
-					encodedValueParts: put.contextualEncodedValueParts,
-				},
-			})),
-		);
-		indexedDocuments ??= await asTrustedDocumentIndex(
-			this._index,
-		)._putManyPreparedNativeBackboneDocumentIndexWithContext(
-			putsToIndex.map((put) => ({
-				value: put.document,
-				id: put.key,
-				context: put.context,
-				nativeDocumentIndex: put.nativeBackboneDocumentIndex,
-				options: {
-					replace: put.replace,
-				},
-			})),
-		);
-		if (indexedDocuments) {
-			documentsChanged.added.push(...indexedDocuments);
+		const documentsChanged: DocumentsChange<T, I> = { added: [], removed: [] };
+		const indexed =
+			(await this._index._putManyIdentityWithContext(puts)) ??
+			(await index._putManyPreparedNativeBackboneDocumentIndexWithContext(
+				puts,
+			));
+		if (indexed) {
+			documentsChanged.added.push(...indexed);
 		} else {
 			if (this.isNativeMode()) {
 				throw this.nativeModeError(
@@ -5493,133 +5137,39 @@ export class Documents<
 				);
 			}
 			// Outside native mode, only unique documents are committed together.
-			await this.writeVersions(
-				putsToIndex.map((put) => ({
-					value: put.document,
-					id: put.key,
-					context: put.context,
-					options: { encodedValueParts: put.contextualEncodedValueParts },
-				})),
-				modified,
-				documentsChanged,
-			);
+			await this.writeVersions(puts, documentsChanged);
 		}
-
-		const handledRemovedHeads =
-			await this.collectRemovedDocumentChangesFromIndexedHeads(
-				commit.removed,
-				modified,
-				documentsChanged,
-			);
-		for (const removed of commit.removed) {
-			if (handledRemovedHeads.has(removed.hash)) {
-				continue;
-			}
-			if (
-				!(removed instanceof Entry) &&
-				(await this.collectRemovedDocumentChangeFromIndexedHead(
-					removed.hash,
-					modified,
-					documentsChanged,
-				))
-			) {
-				continue;
-			}
-			const entry =
-				removed instanceof Entry
-					? removed
-					: await this.log.log.entryIndex.get(removed.hash, {
-							type: "full",
-							ignoreMissing: true,
-						});
-			if (!entry) {
-				continue;
-			}
-			try {
-				const payload = await this.getAppendOperation(entry);
-				if (!payload) {
-					continue;
-				}
-				await this.collectRemovedDocumentChange(
-					payload,
-					modified,
-					documentsChanged,
-				);
-			} catch (error) {
-				if (error instanceof AccessError) {
-					continue;
-				}
-				throw error;
-			}
-		}
-
-		this.events.dispatchEvent(
-			new CustomEvent("change", { detail: documentsChanged }),
-		);
+		await this.removeVersions(removed, documentsChanged);
+		this.dispatchDocumentChangeIfObserved(documentsChanged);
 	}
 
-	private async collectRemovedDocumentChangeFromIndexedHead(
-		head: string,
-		modified: Set<string | number | bigint>,
+	/** Removes the rows that show entries which are no longer in the log. */
+	private async removeVersions(
+		heads: string[],
 		documentsChanged?: DocumentsChange<T, I>,
-	): Promise<boolean> {
-		const key = await this._index.getIdentityIndexedKeyByHead(head);
-		if (key) {
-			if (
-				await this.collectRemovedDocumentChangeFromIndexedKey(
-					key,
-					modified,
-					documentsChanged,
-				)
-			) {
-				return true;
-			}
+	): Promise<void> {
+		for (const { id, head } of await this._index.getIdsByHead(heads)) {
+			await this.removeVersion(id, head, documentsChanged);
 		}
-		if (!documentsChanged) {
-			return false;
-		}
-		const indexed = await this._index.getIdentityIndexedByHead(head);
-		if (!indexed) {
-			return false;
-		}
-
-		return this.collectRemovedDocumentChangeFromIndexedKey(
-			indexed.id,
-			modified,
-			documentsChanged,
-			() =>
-				coerceWithIndexed(
-					indexed.value as unknown as WithIndexedContext<T, I>,
-					indexed.value as unknown as I,
-				),
-		);
 	}
 
-	private async collectRemovedDocumentChangeFromIndexedKey(
+	/** Removes the row of a document while it shows the entry `head`. */
+	private async removeVersion(
 		key: indexerTypes.IdKey,
-		modified: Set<string | number | bigint>,
+		head: string,
 		documentsChanged?: DocumentsChange<T, I>,
-		valueProvider?: () => WithIndexedContext<T, I>,
 	): Promise<boolean> {
-		if (modified.has(key.primitive)) {
-			return true;
+		const value = documentsChanged
+			? await this._index.get(key, { local: true, remote: false })
+			: undefined;
+		// The index checks the head where it removes the row, also when its
+		// mutations wait in a queue, so a version indexed since then is kept.
+		if (!(await this._index.delIfHead(key, head))) {
+			return false;
 		}
-
-		let value: WithIndexedContext<T, I> | undefined;
-
-		if (documentsChanged) {
-			value =
-				valueProvider?.() ??
-				(await this._index.get(key, {
-					local: true,
-					remote: false,
-				}));
-			if (!value) {
-				return false;
-			}
-			documentsChanged.removed.push(value);
+		if (value) {
+			documentsChanged!.removed.push(value);
 		}
-
 		if (
 			value instanceof Program &&
 			value.closed !== true &&
@@ -5627,178 +5177,7 @@ export class Documents<
 		) {
 			await value.drop(this);
 		}
-
-		await this._index.delMany([key]);
-		modified.add(key.primitive);
 		return true;
-	}
-
-	private async collectRemovedDocumentChangesFromIndexedHeads(
-		removed: ShallowOrFullEntry<Operation>[],
-		modified: Set<string | number | bigint>,
-		documentsChanged?: DocumentsChange<T, I>,
-	): Promise<Set<string>> {
-		return this.collectRemovedDocumentChangesFromIndexedHeadHashes(
-			removed.map((entry) => entry.hash),
-			modified,
-			documentsChanged,
-		);
-	}
-
-	private async collectRemovedDocumentChangesFromIndexedHeadHashes(
-		removedHashes: string[],
-		modified: Set<string | number | bigint>,
-		documentsChanged?: DocumentsChange<T, I>,
-	): Promise<Set<string>> {
-		if (removedHashes.length === 0) {
-			return new Set();
-		}
-		if (!documentsChanged) {
-			const handled = new Set<string>();
-			const deleteKeys: indexerTypes.IdKey[] = [];
-			for (const hash of removedHashes) {
-				const key = await this._index.getIdentityIndexedKeyByHead(hash);
-				if (!key) {
-					continue;
-				}
-				handled.add(hash);
-				if (modified.has(key.primitive)) {
-					continue;
-				}
-				deleteKeys.push(key);
-				modified.add(key.primitive);
-			}
-			await this._index.delMany(deleteKeys);
-			return handled;
-		}
-		const keyByHead = this._index.getIndexedKeysByHeads(removedHashes);
-		if (keyByHead) {
-			const handled = new Set<string>();
-			const deleteKeys: indexerTypes.IdKey[] = [];
-			for (let i = 0; i < removedHashes.length; i++) {
-				const key = keyByHead[i];
-				if (!key) {
-					continue;
-				}
-				handled.add(removedHashes[i]!);
-				if (modified.has(key.primitive)) {
-					continue;
-				}
-				const value = await this._index.get(key, {
-					local: true,
-					remote: false,
-				});
-				if (!value) {
-					handled.delete(removedHashes[i]!);
-					continue;
-				}
-				documentsChanged.removed.push(value);
-				deleteKeys.push(key);
-				modified.add(key.primitive);
-			}
-			await this._index.delMany(deleteKeys);
-			return handled;
-		}
-		const indexedByHead =
-			await this._index.getIdentityIndexedByHeads(removedHashes);
-		if (!indexedByHead) {
-			return new Set();
-		}
-
-		const handled = new Set<string>();
-		const deleteKeys: indexerTypes.IdKey[] = [];
-		for (let i = 0; i < removedHashes.length; i++) {
-			const indexed = indexedByHead[i];
-			if (!indexed) {
-				continue;
-			}
-			const key = indexed.id;
-			handled.add(removedHashes[i]!);
-			if (modified.has(key.primitive)) {
-				continue;
-			}
-			if (documentsChanged) {
-				const value = coerceWithIndexed(
-					indexed.value as unknown as WithIndexedContext<T, I>,
-					indexed.value as unknown as I,
-				);
-				documentsChanged.removed.push(value);
-			}
-			deleteKeys.push(key);
-			modified.add(key.primitive);
-		}
-		await this._index.delMany(deleteKeys);
-		return handled;
-	}
-
-	private async collectRemovedDocumentChange(
-		payload: Operation,
-		modified: Set<string | number | bigint>,
-		documentsChanged?: DocumentsChange<T, I>,
-	) {
-		let value: WithIndexedContext<T, I> | undefined;
-		let key: indexerTypes.IdKey;
-
-		if (isPutOperation(payload)) {
-			const keyValue = this.isNativeMode()
-				? await this.getNativeDocumentIdFromPutOperation(payload)
-				: undefined;
-			if (this.isNativeMode() && keyValue == null) {
-				throw this.nativeModeError(
-					"requires native document id extraction for removed put",
-				);
-			}
-			key = indexerTypes.toId(
-				keyValue ??
-					this.idResolver(this.index.valueEncoding.decoder(payload.data)),
-			);
-			if (modified.has(key.primitive)) {
-				return;
-			}
-
-			if (documentsChanged) {
-				const document = await this._index.get(key, {
-					local: true,
-					remote: false,
-				});
-				if (!document) {
-					return;
-				}
-				value = document;
-			}
-		} else if (isDeleteOperation(payload)) {
-			key = coerceDeleteOperation(payload).key;
-			if (modified.has(key.primitive)) {
-				return;
-			}
-			if (documentsChanged) {
-				const document = await this._index.get(key, {
-					local: true,
-					remote: false,
-				});
-				if (!document) {
-					return;
-				}
-				value = document;
-			}
-		} else {
-			throw new Error("Unexpected");
-		}
-
-		if (documentsChanged && value) {
-			documentsChanged.removed.push(value);
-		}
-
-		if (
-			value instanceof Program &&
-			value.closed !== true &&
-			value.parents.includes(this)
-		) {
-			await value.drop(this);
-		}
-
-		await this._index.delMany([key]);
-		modified.add(key.primitive);
 	}
 
 	/**
@@ -5840,12 +5219,11 @@ export class Documents<
 	 */
 	private async indexVersions(
 		versions: DocumentVersion<T>[],
-		modified: Set<string | number | bigint>,
 		documentsChanged?: DocumentsChange<T, I>,
 	): Promise<void> {
 		const ids = versions.filter(({ unique }) => !unique).map(({ id }) => id);
 		if (ids.length === 0) {
-			return this.writeVersions(versions, modified, documentsChanged);
+			return this.writeVersions(versions, documentsChanged);
 		}
 		await this.changeInTurn(ids, async () => {
 			const stored = await this.getLocalIndexedContextsForChange(ids);
@@ -5870,17 +5248,12 @@ export class Documents<
 				contexts.set(id.primitive, context);
 				newest.set(id.primitive, version);
 			}
-			await this.writeVersions(
-				[...newest.values()],
-				modified,
-				documentsChanged,
-			);
+			await this.writeVersions([...newest.values()], documentsChanged);
 		});
 	}
 
 	private async writeVersions(
 		versions: DocumentVersion<T>[],
-		modified: Set<string | number | bigint>,
 		documentsChanged?: DocumentsChange<T, I>,
 	): Promise<void> {
 		if (versions.length === 0) {
@@ -5895,8 +5268,7 @@ export class Documents<
 				}
 				return;
 			}
-			const { value, id, context } = versions[i]!;
-			modified.add(id.primitive);
+			const { value, context } = versions[i]!;
 			documentsChanged?.added.push(
 				coerceWithIndexed(
 					coerceWithContext(value, context),
@@ -5916,16 +5288,14 @@ export class Documents<
 	 * Admission checked the same relation, but a newer independent version of
 	 * the key can be indexed after the delete was admitted. A delete must never
 	 * remove a version it did not name.
+	 *
+	 * @returns the head of the row that was removed.
 	 */
 	private async applyAddedDelete(
 		entry: Entry<Operation>,
 		key: indexerTypes.IdKey,
-		modified: Set<string | number | bigint>,
 		documentsChanged?: DocumentsChange<T, I>,
-	): Promise<void> {
-		// This change decides the key even when the row is kept, so a removed
-		// entry of the same key later in the change cannot delete it by key.
-		modified.add(key.primitive);
+	): Promise<string | undefined> {
 		const target = entry.meta.next[0];
 		if (target === undefined) {
 			return;
@@ -5951,29 +5321,9 @@ export class Documents<
 					return;
 				}
 			}
-			const value = documentsChanged
-				? await this._index.get(key, {
-						local: true,
-						remote: false,
-					})
-				: undefined;
-			// The index checks the head where it removes the row, also when its
-			// mutations wait in a queue, so a version indexed after `head` was read
-			// is kept.
-			if (!(await this._index.delIfHead(key, head))) {
-				continue;
+			if (await this.removeVersion(key, head, documentsChanged)) {
+				return head;
 			}
-			if (value) {
-				documentsChanged!.removed.push(value);
-			}
-			if (
-				value instanceof Program &&
-				value.closed !== true &&
-				value.parents.includes(this)
-			) {
-				await value.drop(this);
-			}
-			return;
 		}
 	}
 
@@ -6002,28 +5352,6 @@ export class Documents<
 			current = await this.log.log.get(parent);
 		}
 		return false;
-	}
-
-	private async collectRemovedPutChangeFromNativeId(
-		payload: Operation,
-		modified: Set<string | number | bigint>,
-	): Promise<boolean> {
-		if (!this.isNativeMode() || !isPutOperation(payload)) {
-			return false;
-		}
-		const keyValue = await this.getNativeDocumentIdFromPutOperation(payload);
-		if (keyValue == null) {
-			throw this.nativeModeError(
-				"requires native document id extraction for removed put",
-			);
-		}
-		const key = indexerTypes.toId(keyValue);
-		if (modified.has(key.primitive)) {
-			return true;
-		}
-		await this._index.delMany([key]);
-		modified.add(key.primitive);
-		return true;
 	}
 
 	private putStrictNativeReceivedDocumentIndexWithContext(
@@ -6322,10 +5650,18 @@ export class Documents<
 		if (appended.appendCommit.nativeBackboneDocumentDeleteCommitted) {
 			this._index.clearResolvedCacheForKeys([key]);
 		} else {
-			await this._index.delManyMaybe([key]);
+			await this._index.delIfHead(key, existingContext.head);
 		}
-		if (documentsChanged && removedDocument) {
-			documentsChanged.removed.push(removedDocument);
+		if (removedDocument) {
+			documentsChanged!.removed.push(removedDocument);
+		}
+		await this.removeVersions(
+			getRemovedHashes(appended).filter(
+				(hash) => hash !== existingContext.head,
+			),
+			documentsChanged,
+		);
+		if (documentsChanged?.removed.length) {
 			this.dispatchDocumentChangeIfObserved(documentsChanged);
 		}
 		if (hasPersistedDelivery(deleteOptions)) {
@@ -6343,65 +5679,25 @@ export class Documents<
 		reference?: PutChangeReference<T, I>,
 	): Promise<void> {
 		logger.trace("handleChanges called", change);
-		const isAppendOperation =
-			change?.added.length === 1 ? !!change.added[0] : false;
-		const removedSet = new Map<string, ShallowOrFullEntry<Operation>>();
-
-		for (const r of change.removed) {
-			removedSet.set(r.hash, r);
-		}
-
-		const shouldPrepareDocumentChanges = this.hasDocumentChangeConsumers();
-		const canRemoveByIndexedHead =
-			!shouldPrepareDocumentChanges && this._index.canGetIndexedKeyByHead();
-		const removedEntries = canRemoveByIndexedHead
-			? []
-			: ((await Promise.all(
-					change.removed.map((x) =>
-						x instanceof Entry ? x : this.log.log.entryIndex.get(x.hash),
-					),
-				)) ?? []);
-		const sortedEntries = [
-			...change.added.map((x) => x.entry),
-			...removedEntries,
-		]; // TODO assert sorting
-		/*  const sortedEntries = [...change.added, ...(removed || [])]
-					.sort(this.log.log.sortFn)
-					.reverse(); // sort so we get newest to oldest */
-
-		// There might be a case where change.added and change.removed contains the same document id. Usaully because you use the "trim" option
-		// in combinatpion with inserting the same document. To mitigate this, we loop through the changes and modify the behaviour for this
-
-		let documentsChanged: DocumentsChange<T, I> | undefined =
-			shouldPrepareDocumentChanges
-				? {
-						added: [],
-						removed: [],
-					}
+		const documentsChanged: DocumentsChange<T, I> | undefined =
+			this.hasDocumentChangeConsumers()
+				? { added: [], removed: [] }
 				: undefined;
-
-		// The documents that this change puts or deletes. Entries that it removes
-		// from the log do not change them any more.
-		const modified: Set<string | number | bigint> = new Set();
+		const removed = new Set(change.removed.map(({ hash }) => hash));
 		const puts: DocumentVersion<T>[] = [];
 		const applyPuts = () =>
-			this.indexVersions(puts.splice(0), modified, documentsChanged).catch(
-				(error) => {
-					if (!(error instanceof AccessError)) {
-						throw error;
-					}
-				},
-			);
-		for (const item of sortedEntries) {
-			if (!item) {
+			this.indexVersions(puts.splice(0), documentsChanged).catch((error) => {
+				if (!(error instanceof AccessError)) {
+					throw error;
+				}
+			});
+		for (const { entry: item } of change.added) {
+			if (removed.has(item.hash)) {
 				continue;
 			}
-
 			try {
 				const isReferencedAppendEntry =
-					isAppendOperation &&
-					reference?.operation &&
-					change.added[0]?.entry.hash === item.hash;
+					change.added.length === 1 && reference?.operation;
 				const payload = isReferencedAppendEntry
 					? reference.operation
 					: await this.getAppendOperation(item);
@@ -6409,7 +5705,7 @@ export class Documents<
 					continue;
 				}
 
-				if (isPutOperation(payload) && !removedSet.has(item.hash)) {
+				if (isPutOperation(payload)) {
 					const time = item.meta.clock.timestamp.wallTime;
 					const getNativeExisting = (key: indexerTypes.IdKey) =>
 						reference?.unique || reference?.existing === null
@@ -6434,7 +5730,6 @@ export class Documents<
 									existing,
 								);
 							if (stored) {
-								modified.add(key.primitive);
 								continue;
 							}
 						}
@@ -6473,7 +5768,6 @@ export class Documents<
 							);
 						if (stored) {
 							documentsChanged?.added.push(stored);
-							modified.add(key.primitive);
 							continue;
 						}
 					}
@@ -6501,32 +5795,16 @@ export class Documents<
 						options: { transformFacts: { entryPublicKeys: item.publicKeys } },
 						unique: reference?.unique,
 					});
-				} else if (
-					(isDeleteOperation(payload) && !removedSet.has(item.hash)) ||
-					isPutOperation(payload) ||
-					removedSet.has(item.hash)
-				) {
+				} else if (isDeleteOperation(payload)) {
 					await applyPuts();
-					if (isDeleteOperation(payload) && !removedSet.has(item.hash)) {
-						await this.applyAddedDelete(
-							item,
-							coerceDeleteOperation(payload).key,
-							modified,
-							documentsChanged,
-						);
-						continue;
-					}
-					if (
-						!documentsChanged &&
-						(await this.collectRemovedPutChangeFromNativeId(payload, modified))
-					) {
-						continue;
-					}
-					await this.collectRemovedDocumentChange(
-						payload,
-						modified,
+					const head = await this.applyAddedDelete(
+						item,
+						coerceDeleteOperation(payload).key,
 						documentsChanged,
 					);
+					if (head) {
+						removed.delete(head);
+					}
 				} else {
 					// Unknown operation
 					throw new OperationError("Unknown operation");
@@ -6541,44 +5819,7 @@ export class Documents<
 		}
 
 		await applyPuts();
-		if (canRemoveByIndexedHead && change.removed.length > 0) {
-			const handled = await this.collectRemovedDocumentChangesFromIndexedHeads(
-				change.removed,
-				modified,
-			);
-			const remainingRemoved = change.removed.filter(
-				(entry) => !handled.has(entry.hash),
-			);
-			for (const removed of remainingRemoved) {
-				const entry =
-					removed instanceof Entry
-						? removed
-						: await this.log.log.entryIndex.get(removed.hash, {
-								type: "full",
-								ignoreMissing: true,
-							});
-				if (!entry) {
-					continue;
-				}
-				try {
-					const payload = await this.getAppendOperation(entry);
-					if (!payload) {
-						continue;
-					}
-					if (
-						!(await this.collectRemovedPutChangeFromNativeId(payload, modified))
-					) {
-						await this.collectRemovedDocumentChange(payload, modified);
-					}
-				} catch (error) {
-					if (error instanceof AccessError) {
-						continue;
-					}
-					throw error;
-				}
-			}
-		}
-
+		await this.removeVersions([...removed], documentsChanged);
 		if (documentsChanged) {
 			this.dispatchDocumentChangeIfObserved(documentsChanged);
 		}

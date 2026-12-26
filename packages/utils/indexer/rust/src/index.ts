@@ -214,10 +214,6 @@ type NativeRustIndex<T extends Record<string, any>> = {
 		offset: number,
 		limit: number,
 	) => Array<[types.IdKey, T]>;
-	query_exact_string_first_batch?: (
-		field: number,
-		values: string[],
-	) => Array<[types.IdKey, T] | undefined>;
 	count: (query: Uint8Array) => number;
 	sum: (query: Uint8Array, field: number) => [NativeSumKind, string];
 	delete_matching: (query: Uint8Array) => Array<[types.IdKey, T]>;
@@ -2220,55 +2216,6 @@ export class RustIndex<T extends Record<string, any>, NestedType = any>
 			return;
 		}
 		return this.getNativeExactStringFirst(field, head);
-	}
-
-	getByContextHeadBatch(
-		heads: string[],
-	): Array<types.IndexedResult<T> | undefined> {
-		if (heads.length === 0) {
-			return [];
-		}
-		const field = nativeFieldId(this.fieldDictionary, ["__context", "head"]);
-		const nativeBackbone = this.nativeBackboneDocumentIndex;
-		if (
-			nativeBackbone?.documentExactStringFirstKey &&
-			nativeBackbone.documentValueBytes
-		) {
-			return heads.map(
-				(head) =>
-					this.getNativeBackboneExactStringFirst(field, head) ??
-					(this.nativeBackboneDocumentIndexPrimary
-						? undefined
-						: this.getNativeExactStringFirst(field, head)),
-			);
-		}
-		const native = this.getNative();
-		const nativeBatch = native.query_exact_string_first_batch;
-		if (!nativeBatch) {
-			return heads.map((head) => this.getByContextHead(head));
-		}
-		const rows = nativeBatch.call(native, field, heads);
-		return rows.map((result) =>
-			result
-				? { id: result[0], value: this.decodeNativeStoredValue(result[1]) }
-				: undefined,
-		);
-	}
-
-	getIdByContextHead(head: string): types.IdKey | undefined {
-		const field = nativeFieldId(this.fieldDictionary, ["__context", "head"]);
-		const backbone = this.nativeBackboneDocumentIndex;
-		if (
-			backbone?.documentExactStringFirstKey &&
-			(backbone.documentValueBytes || this.nativeBackboneDocumentIndexPrimary)
-		) {
-			const key = backbone.documentExactStringFirstKey(field, head);
-			return key ? storeKeyToIdKey(key) : undefined;
-		}
-		if (this.nativeBackboneDocumentIndexPrimary) {
-			return;
-		}
-		return this.getNativeExactStringFirst(field, head)?.id;
 	}
 
 	put(
