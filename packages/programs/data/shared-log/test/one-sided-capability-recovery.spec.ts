@@ -293,9 +293,6 @@ describe("receive admission replication-info V2 one-sided topic recovery", funct
 
 	it("re-advertises when the peer dropped the opening advert while departing", async () => {
 		const pair = await openPair();
-		const receiverPeer = session!.peers[1];
-		const senderKey = pair.sender.node.identity.publicKey;
-		const topic = pair.senderLog.topic;
 		expect(await pair.receiver.close()).to.equal(true);
 		await waitForResolved(
 			() =>
@@ -332,25 +329,23 @@ describe("receive admission replication-info V2 one-sided topic recovery", funct
 				}
 				return result;
 			});
-		// The sender's Subscribe reaches the reopened receiver before the receiver
-		// announces its own (in the wild a late shard Subscribe does this). The
-		// receiver opens its session and advertises; the sender's transport ACKs
-		// that advert, but its departing session drops it. Only then does the
-		// receiver's Subscribe open the sender's new session, which solicits the
-		// capability again with the rearm bit.
-		const pubsub = receiverPeer.services.pubsub as any;
-		const announce = pubsub.announceChanges.bind(pubsub);
-		sinon.stub(pubsub, "announceChanges").callsFake(async (changes: any) => {
-			if (changes.has(topic)) {
-				await pubsub.requestSubscribers(topic, senderKey);
+		// The sender hears late that the receiver subscribed again. By then the
+		// receiver knows that the sender is there and advertises; the sender's
+		// transport ACKs that advert, but its departing session drops it. Only then
+		// does the receiver's Subscribe open the sender's new session, which
+		// solicits the capability again with the rearm bit.
+		const pubsub = pair.sender.node.services.pubsub as any;
+		const processSubscribe = pubsub.processSubscribeMessage.bind(pubsub);
+		sinon
+			.stub(pubsub, "processSubscribeMessage")
+			.callsFake(async (...args: any[]) => {
 				await advertDropped.promise;
-			}
-			return announce(changes);
-		});
+				return processSubscribe(...args);
+			});
 
 		const reopened = await EventStore.open<EventStore<string, any>>(
 			pair.sender.address!,
-			receiverPeer,
+			session!.peers[1],
 			{
 				args: {
 					replicas: { min: 2 },
