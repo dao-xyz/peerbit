@@ -124,6 +124,80 @@ describe("Node coordinate persistence sync access", () => {
 		expect(directorySyncs).to.equal(0);
 	});
 
+	for (const failing of ["file sync", "directory close"]) {
+		it(`drains both repeat WAL barriers on ${failing} failure and retries serially`, async () => {
+			// Exercise the stock path; an injected fs stays serial by contract.
+			store = new NativeBackboneNodeCoordinatePersistenceStore(directory);
+			const name = "coordinates.wal";
+			const events: string[] = [];
+			const failure = new Error(failing);
+			const gate = Promise.withResolvers<void>();
+			let overlap = false;
+			const step = async (operation: string) => {
+				events.push(operation);
+				if (overlap) {
+					if (operation === failing) throw failure;
+					await gate.promise;
+				} else {
+					await Promise.resolve();
+				}
+				events.push(operation + " done");
+			};
+			store["nodeFs"] = async () => ({
+				...fs,
+				open: async (path) => {
+					const dir = path === directory;
+					if (dir) events.push("directory open");
+					return {
+						write: async (bytes) => ({ bytesWritten: bytes.byteLength }),
+						sync: async () => {
+							if (dir) events.push("directory sync");
+							else await step("file sync");
+						},
+						close: async () => {
+							if (dir) await step("directory close");
+						},
+					};
+				},
+			});
+			const append = () => store.append(name, new Uint8Array([1]));
+			const serial = async () => {
+				events.length = 0;
+				await store.durableBarrier!(name);
+				expect(events).to.deep.equal([
+					"file sync",
+					"file sync done",
+					"directory open",
+					"directory sync",
+					"directory close",
+					"directory close done",
+				]);
+			};
+			await append();
+			await serial();
+			await append();
+			events.length = 0;
+			overlap = true;
+			let settled = false;
+			const barrier = store.durableBarrier!(name).catch((error) => error);
+			void barrier.then(() => {
+				settled = true;
+			});
+			// All FS calls above are promise-only. Drain their microtasks while
+			// the sibling of the failed operation is still explicitly blocked.
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(events).to.include.members(["file sync", "directory close"]);
+			expect(settled).to.equal(false);
+			gate.resolve();
+			expect(await barrier).to.equal(failure);
+			overlap = false;
+			await serial();
+			await store.remove(name);
+			await append();
+			await serial();
+		});
+	}
+
 	it("retains a custom Node flush before the strict buffered barrier", async () => {
 		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
 			store,

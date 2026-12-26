@@ -8605,6 +8605,9 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		string,
 		Promise<NativeBackboneNodeAppendFileHandle>
 	>();
+	private readonly syncedAppendHandles = new WeakSet<
+		Promise<NativeBackboneNodeAppendFileHandle>
+	>();
 	private readonly filePaths = new Map<string, string>();
 	private directoryEnsured = false;
 	private appendFailure: unknown;
@@ -8952,11 +8955,53 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 			}
 			await handle.sync();
 		};
+		const syncDirectory = async () => {
+			let directoryHandle: NativeBackboneNodeAppendFileHandle | undefined;
+			try {
+				directoryHandle = await fs.open!(this.directory, "r");
+				await syncHandle(directoryHandle, "directory");
+				return true;
+			} catch (error) {
+				if (isNotFoundError(error) || isUnsupportedDirectorySyncError(error)) {
+					return false;
+				}
+				throw error;
+			} finally {
+				await directoryHandle?.close();
+			}
+		};
 		if (name) {
 			const path = await this.filePath(name);
 			const appendHandle = this.appendHandles.get(path);
 			if (appendHandle) {
-				await syncHandle(await appendHandle, `file ${name}`);
+				const handle = await appendHandle;
+				// Only overlap after the file and its directory entry were synced
+				// in order. Replacement, removal and close retire this exact handle.
+				const repeat = this.syncedAppendHandles.delete(appendHandle);
+				const file = syncHandle(handle, `file ${name}`);
+				let synced = false;
+				if (repeat) {
+					// Drain both before releasing the journal queue, even on failure.
+					const [data, directory] = await Promise.allSettled([
+						file,
+						syncDirectory(),
+					]);
+					if (data.status === "rejected") throw data.reason;
+					if (directory.status === "rejected") throw directory.reason;
+					synced = directory.value;
+				} else {
+					await file;
+				}
+				// On a tolerated directory error apply the usual post-file policy.
+				if (!synced) synced = await syncDirectory();
+				if (
+					synced &&
+					!this.fs &&
+					this.appendHandles.get(path) === appendHandle
+				) {
+					this.syncedAppendHandles.add(appendHandle);
+				}
+				return;
 			} else {
 				let handle: NativeBackboneNodeAppendFileHandle | undefined;
 				try {
@@ -8975,17 +9020,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 				),
 			);
 		}
-		let directoryHandle: NativeBackboneNodeAppendFileHandle | undefined;
-		try {
-			directoryHandle = await fs.open(this.directory, "r");
-			await syncHandle(directoryHandle, "directory");
-		} catch (error) {
-			if (!isNotFoundError(error) && !isUnsupportedDirectorySyncError(error)) {
-				throw error;
-			}
-		} finally {
-			await directoryHandle?.close();
-		}
+		await syncDirectory();
 	}
 
 	async close(): Promise<void> {
