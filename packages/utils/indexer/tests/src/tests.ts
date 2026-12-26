@@ -368,6 +368,11 @@ export const tests = (
 				let result = await store.get(toId(docId));
 				expect(result).to.exist;
 				checkDocument(result.value, doc);
+				const twice = await store.getMany([toId(docId), toId(docId)]);
+				expect(twice).to.have.length(2);
+				for (const found of twice) {
+					checkDocument(found?.value, doc);
+				}
 				let deleteQueryObject = {};
 				let current = deleteQueryObject;
 				for (const [i, path] of idProperty.entries()) {
@@ -386,6 +391,10 @@ export const tests = (
 				result = await store.get(toId(docId));
 
 				expect(result).equal(undefined);
+				expect(await store.getMany([toId(docId), toId(docId)])).to.deep.equal([
+					undefined,
+					undefined,
+				]);
 			};
 
 			describe("string", () => {
@@ -452,6 +461,27 @@ export const tests = (
 					expect((await store.get(toId(helloWorld)))?.value.value).equal(
 						helloWorld,
 					);
+				});
+
+				it("gets several by id, in the order of the ids", async () => {
+					const { store } = await setup({ schema: SimpleDocument });
+					for (const id of ["b", "a", "c"]) {
+						await store.put(
+							new SimpleDocument({ id, value: `value of ${id}` }),
+						);
+					}
+					const found = await store.getMany(
+						["c", "missing", "a", "c"].map((id) => toId(id)),
+					);
+					expect(
+						found.map((row) => row && [row.id.primitive, row.value.value]),
+					).to.deep.equal([
+						["c", "value of c"],
+						undefined,
+						["a", "value of a"],
+						["c", "value of c"],
+					]);
+					expect(await store.getMany([])).to.deep.equal([]);
 				});
 
 				it("can StringQuery index", async () => {
@@ -3032,6 +3062,25 @@ export const tests = (
 						expect(doc.value).to.be.instanceOf(DocumentNext);
 					});
 
+					it("gets several versions by id", async () => {
+						const next = new DocumentNext({ anotherField: "hello" });
+						const old = new Document({ id: uuid(), name: "old", tags: [] });
+						await store.put(old);
+						await store.put(next);
+						const found = await store.getMany([
+							toId(next.id),
+							toId("missing"),
+							toId(old.id),
+						]);
+						expect(found.map((row) => row?.value.constructor)).to.deep.equal([
+							DocumentNext,
+							undefined,
+							Document,
+						]);
+						expect(found[0]!.value.anotherField).to.equal("hello");
+						expect(found[2]!.value.name).to.equal("old");
+					});
+
 					it("can query multiple versions at once", async () => {
 						let name = uuid();
 						await store.put(new DocumentNext({ name }));
@@ -3720,6 +3769,8 @@ export const tests = (
 				for (const drawing of [full, sparse]) {
 					for (const got of [
 						(await store.get(toId(drawing.id)))?.value,
+						(await store.getMany([toId("missing"), toId(drawing.id)]))[1]
+							?.value,
 						all.find(({ value }) => value.id === drawing.id)?.value,
 					]) {
 						expect(plain(got)).to.deep.equal(plain(drawing));
@@ -3760,8 +3811,14 @@ export const tests = (
 					segment: { to: { x: true } },
 					layers: [{ segment: { from: { x: true } }, numbers: true }],
 				} as const;
-				const part = async (id: string) =>
-					plain((await store.get(toId(id), { shape: shape as any }))?.value);
+				const part = async (id: string) => {
+					const one = await store.get(toId(id), { shape: shape as any });
+					const many = await store.getMany([toId(id), toId("missing")], {
+						shape: shape as any,
+					});
+					expect(plain(many[0]?.value)).to.deep.equal(plain(one?.value));
+					return plain(one?.value);
+				};
 				expect(await part("full")).to.deep.equal({
 					id: "full",
 					to: { x: 3 },

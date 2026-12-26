@@ -74,6 +74,7 @@ describe("CachedIndex key primitive scan forwarding", () => {
 			stop: raw.stop.bind(raw),
 			drop: raw.drop.bind(raw),
 			get: raw.get.bind(raw),
+			getMany: raw.getMany.bind(raw),
 			put: raw.put.bind(raw),
 			del: raw.del.bind(raw),
 			sum: raw.sum.bind(raw),

@@ -2,6 +2,7 @@
 import type {
 	CountOptions,
 	DeleteOptions,
+	IdKey,
 	Index,
 	IndexEngineInitProperties,
 	IndexIterator,
@@ -94,6 +95,9 @@ export class CachedIndex<T extends Record<string, any>, Nested = unknown>
 
 	get(id: any, o?: { shape: Shape }) {
 		return this.origin.get(id, o);
+	}
+	getMany(ids: IdKey[], o?: { shape: Shape }) {
+		return this.origin.getMany(ids, o);
 	}
 	sum(opts: SumOptions) {
 		return this.origin.sum(opts);

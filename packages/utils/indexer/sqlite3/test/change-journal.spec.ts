@@ -246,10 +246,7 @@ describe("SQLite change journal", () => {
 		try {
 			await store.put(doc("put", { tags: ["a"], values: [1] }));
 			await store.putBatch!(docs("batch", 70));
-			await store.withOrderedWriteSession!(async (session) => {
-				await session.put(doc("ordered-0", { label: "drop" }));
-				await session.put(doc("ordered-1"));
-			});
+			await store.putBatch!([doc("more-0", { label: "drop" }), doc("more-1")]);
 			await store.del({
 				query: [new StringMatch({ key: "label", value: "drop" })],
 			});
@@ -334,7 +331,7 @@ describe("SQLite change journal", () => {
 		});
 	});
 
-	it("records every value of a putBatch across chunk boundaries, one commit per chunk", async () => {
+	it("records every value of a putBatch in one commit", async () => {
 		const { store, journal, database } = await setupDocuments();
 		const reader = journal.register();
 		const values = docs("batch", 130);
@@ -349,30 +346,24 @@ describe("SQLite change journal", () => {
 		} finally {
 			restore();
 		}
-		expect(endAtRelease).to.deep.equal([0, 64, 128]);
+		expect(endAtRelease).to.deep.equal([0]);
 		expect(journal.end).to.equal(130);
 		expect(keysOf(consume(journal, reader).entries)).to.deep.equal(
 			values.map((value) => value.id),
 		);
 	});
 
-	it("drops the keys of a putBatch chunk that rolls back and keeps earlier chunks", async () => {
+	it("drops the keys of a putBatch that rolls back", async () => {
 		const { store, journal } = await setupDocuments();
 		const reader = journal.register();
-		const firstChunk = docs("first", 64);
 		const invalid = { id: "invalid" } as unknown as JournalDocument;
 
 		await expectRejected(
-			Promise.resolve(
-				store.putBatch!([...firstChunk, doc("rolled-back"), invalid]),
-			),
+			Promise.resolve(store.putBatch!([...docs("batch", 65), invalid])),
 		);
-		expect(await store.get(toId("rolled-back"))).to.equal(undefined);
-		expect(await store.getSize()).to.equal(64);
+		expect(await store.getSize()).to.equal(0);
 		expect(journal.staged).to.equal(0);
-		expect(keysOf(consume(journal, reader).entries)).to.deep.equal(
-			firstChunk.map((value) => value.id),
-		);
+		expect(consume(journal, reader).entries).to.deep.equal([]);
 	});
 
 	it("keeps no key of a put that rolls back, whether a nested row or its release fails", async () => {
@@ -438,87 +429,6 @@ describe("SQLite change journal", () => {
 
 		await store.put(doc("later"));
 		expect(consume(journal, reader).entries).to.deep.equal([[0, "later"]]);
-	});
-
-	it("records an ordered session's rows when each chunk commits at a flush", async () => {
-		const { store, journal } = await setupDocuments();
-		const reader = journal.register();
-		const values = docs("ordered", 66);
-		const seen: { end: number; staged: number }[] = [];
-		await store.withOrderedWriteSession!(async (session) => {
-			await session.put(values[0]);
-			seen.push({ end: journal.end, staged: journal.staged });
-			for (const value of values.slice(1, 65)) {
-				await session.put(value);
-			}
-			// The 64th put flushed the first chunk; the 65th is staged.
-			seen.push({ end: journal.end, staged: journal.staged });
-			await session.flush();
-			seen.push({ end: journal.end, staged: journal.staged });
-			await session.put(values[65]);
-			seen.push({ end: journal.end, staged: journal.staged });
-		});
-		expect(seen).to.deep.equal([
-			{ end: 0, staged: 1 },
-			{ end: 64, staged: 1 },
-			{ end: 65, staged: 0 },
-			{ end: 65, staged: 1 },
-		]);
-		expect(journal.end).to.equal(66);
-		expect(keysOf(consume(journal, reader).entries)).to.deep.equal(
-			values.map((value) => value.id),
-		);
-	});
-
-	it("records an ordered session's committed prefix but not its failed row", async () => {
-		const { store, journal } = await setupDocuments();
-		const reader = journal.register();
-		const failure = new Error("nested row failed");
-		const error = await expectRejected(
-			Promise.resolve(
-				store.withOrderedWriteSession!(async (session) => {
-					await session.put(doc("first"));
-					await session.put(failingNestedField(doc("failed"), failure));
-				}),
-			),
-		);
-		expect(error).to.equal(failure);
-		expect(await store.get(toId("first"))).not.to.equal(undefined);
-		expect(await store.get(toId("failed"))).to.equal(undefined);
-		expect(consume(journal, reader).entries).to.deep.equal([[0, "first"]]);
-	});
-
-	it("drops the key of an ordered row whose release fails and rolls back", async () => {
-		const { store, journal, database } = await setupDocuments();
-		const reader = journal.register();
-		const failure = new Error("row release failed");
-		let rowReleases = 0;
-		const restore = hookExec(database, (sql) => {
-			if (
-				sql.startsWith("RELEASE SAVEPOINT peerbit_ordered_row_") &&
-				++rowReleases === 2
-			) {
-				throw failure;
-			}
-		});
-		let error: unknown;
-		try {
-			error = await expectRejected(
-				Promise.resolve(
-					store.withOrderedWriteSession!(async (session) => {
-						await session.put(doc("first"));
-						await session.put(doc("second"));
-					}),
-				),
-			);
-		} finally {
-			restore();
-		}
-		expect(error).to.equal(failure);
-		expect(await store.get(toId("first"))).not.to.equal(undefined);
-		expect(await store.get(toId("second"))).to.equal(undefined);
-		expect(journal.staged).to.equal(0);
-		expect(consume(journal, reader).entries).to.deep.equal([[0, "first"]]);
 	});
 
 	it("publishes the keys of a put savepoint whose rollback fails, after a failed release or nested row", async () => {
@@ -618,106 +528,6 @@ describe("SQLite change journal", () => {
 			});
 			await database.exec("ROLLBACK");
 		}
-	});
-
-	it("publishes the key of an ordered row whose rollback fails, after a failed release or nested row", async () => {
-		const releaseFailure = new Error("row release failed");
-		const nestedFailure = new Error("nested row failed");
-		const rollbackFailure = new Error("row rollback failed");
-		const run = async (
-			second: JournalDocument,
-			fail: (sql: string) => Error | undefined,
-		) => {
-			const { store, journal, database } = await setupDocuments();
-			const reader = journal.register();
-			const restore = hookExec(database, (sql) => {
-				const failure = fail(sql);
-				if (failure) {
-					throw failure;
-				}
-			});
-			let error: unknown;
-			try {
-				error = await expectRejected(
-					Promise.resolve(
-						store.withOrderedWriteSession!(async (session) => {
-							await session.put(doc("first"));
-							await session.put(second);
-						}),
-					),
-				);
-			} finally {
-				restore();
-			}
-			// The flush's RELEASE of the chunk savepoint also released the row
-			// savepoint that never rolled back, so the second row committed.
-			const committed = await store.get(toId(second.id));
-			return {
-				errors: (error as AggregateError).errors,
-				committed: committed !== undefined,
-				end: journal.end,
-				staged: journal.staged,
-				...consume(journal, reader),
-			};
-		};
-
-		// The row was written, then its release and its rollback failed.
-		let rowReleases = 0;
-		let failRowRollback = true;
-		expect(
-			await run(doc("second"), (sql) => {
-				if (
-					sql.startsWith("RELEASE SAVEPOINT peerbit_ordered_row_") &&
-					++rowReleases === 2
-				) {
-					return releaseFailure;
-				}
-				if (
-					failRowRollback &&
-					sql.startsWith("ROLLBACK TO SAVEPOINT peerbit_ordered_row_")
-				) {
-					failRowRollback = false;
-					return rollbackFailure;
-				}
-				return undefined;
-			}),
-		).to.deep.equal({
-			errors: [releaseFailure, rollbackFailure],
-			committed: true,
-			end: 2,
-			staged: 0,
-			rebase: false,
-			entries: [
-				[0, "first"],
-				[0, "second"],
-			],
-		});
-
-		// The root row was written before its nested row failed, then the
-		// rollback failed.
-		let failRollback = true;
-		expect(
-			await run(failingNestedField(doc("failed"), nestedFailure), (sql) => {
-				if (
-					failRollback &&
-					sql.startsWith("ROLLBACK TO SAVEPOINT peerbit_ordered_row_")
-				) {
-					failRollback = false;
-					return rollbackFailure;
-				}
-				return undefined;
-			}),
-		).to.deep.equal({
-			errors: [nestedFailure, rollbackFailure],
-			committed: true,
-			end: 2,
-			staged: 0,
-			rebase: false,
-			entries: [
-				[0, "first"],
-				[0, "failed"],
-			],
-		});
 	});
 
 	it("records the root keys a delete by query removes", async () => {
@@ -1028,7 +838,7 @@ describe("SQLite change journal", () => {
 			second.map((value) => value.id),
 		);
 
-		// One chunk larger than the capacity overflows in a single commit. Every
+		// A batch larger than the capacity overflows in a single commit. Every
 		// reader lost entries, so none is kept.
 		await store.putBatch!(docs("third", 25));
 		expect({
@@ -1048,7 +858,6 @@ describe("SQLite change journal", () => {
 			countCalls(array, ["push"]),
 		);
 		const lookups = countCalls(internals.readersAt, ["has", "get"]);
-		// Three chunk commits: 64, 64 and 2 values.
 		await store.putBatch!(docs("unread", 130));
 		expect({
 			pushes: pushes.map((count) => count()),
@@ -1058,7 +867,7 @@ describe("SQLite change journal", () => {
 			size: journal.size,
 		}).to.deep.equal({
 			pushes: [0, 0],
-			lookups: 3,
+			lookups: 1,
 			start: 167,
 			end: 167,
 			size: 0,

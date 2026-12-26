@@ -3736,7 +3736,9 @@ testSetups.forEach((setup) => {
 											limits: {
 												storage: memoryLimit * 2, // 200kb
 											},
-											offset: 0.3, // we choose 0.3 so this node can cover 0.333 - 1 (66.666%)
+											// Past the end of the other range: together they have
+											// no room for entries that both hold.
+											offset: 0.35,
 										},
 										replicas: {
 											min: new AbsoluteReplicas(1),

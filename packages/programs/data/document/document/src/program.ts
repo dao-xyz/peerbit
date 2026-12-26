@@ -86,8 +86,8 @@ import { isResultIndexedValue } from "./result-shape.js";
 import {
 	type CanRead,
 	type CanSearch,
+	type ContextualPutOptions,
 	DocumentIndex,
-	type DocumentIndexWriteSession,
 	type GetOptions,
 	INDEX_CONTEXT_SHAPE,
 	type IndexedContextOnly,
@@ -274,6 +274,16 @@ type PutChangeReference<T, I extends Record<string, any>> = {
 		| indexerTypes.IndexedResult<IndexedContextOnly<I>>
 		| null
 		| undefined;
+};
+
+/** A version of a document that was added to the log. */
+type DocumentVersion<T> = {
+	value: T;
+	id: indexerTypes.IdKey;
+	context: Context;
+	options: ContextualPutOptions;
+	/** Whether there is no other version of the document. */
+	unique?: boolean;
 };
 
 type DocumentPutOptions = SharedAppendOptions<Operation> & {
@@ -1285,6 +1295,8 @@ export class Documents<
 	private _documentChangeListenerTrackingInitialized = false;
 	private _documentBackend!: DocumentBackend<T>;
 	private _canAppendDecodedDocuments = new WeakMap<PutOperation, T>();
+	/** The last change to each document that is being applied to the index. */
+	private _changing = new Map<indexerTypes.IdPrimitive, Promise<unknown>>();
 	private acceptPutOperation(
 		operation: PutOperation,
 		document: T | undefined,
@@ -2279,18 +2291,6 @@ export class Documents<
 	private getLocalIndexedContext(
 		key: indexerTypes.IdKey,
 	): Promise<indexerTypes.IndexedResult<IndexedContextOnly<I>> | undefined> {
-		const getContextById = (
-			this._index.index as {
-				getContextById?: (key: indexerTypes.IdKey) => Context | undefined;
-			}
-		).getContextById;
-		const context = getContextById?.call(this._index.index, key);
-		if (context) {
-			return Promise.resolve({
-				id: key,
-				value: { __context: context } as IndexedContextOnly<I>,
-			});
-		}
 		return this._index.index.get(key, {
 			shape: INDEX_CONTEXT_SHAPE,
 		}) as Promise<
@@ -2299,75 +2299,32 @@ export class Documents<
 	}
 
 	/**
-	 * The change-delivery variant of `getLocalIndexedContext`, and the ONLY caller
-	 * allowed to treat a closed index as "no prior version".
+	 * The stored versions of documents that a change in the log replaces.
 	 *
-	 * `getLocalIndexedContext` reaches the backing indexer directly, bypassing
-	 * `DocumentIndex`'s guarded wrappers. `terminalChildOrder` now tears the index
-	 * down after the log, but a change can still be delivered against a closed
-	 * index on paths that do not go through that ordering: a `DocumentIndex` closed
-	 * on its own rather than through its parent, and a log teardown that fails,
-	 * which opens the rank gate without having drained. For a change that the log
-	 * has ALREADY committed, "there is no prior version to compare against" is the
-	 * right reading, and the write leg - which already returns without persisting
-	 * once the index is closed, see `DocumentIndex.putWithContext` - drops it.
-	 *
-	 * WHY THIS IS NOT ON THE SHARED HELPER. It was, and that was wrong. The helper
-	 * has five callers and only this one is a post-commit change:
-	 *
-	 *   :2689 resolveCanPerformDeleteValue - feeds the user's canPerform policy
-	 *   :2794 _canAppend PUT   - immutable-overwrite protection
-	 *   :2863 _canAppend DELETE - delete-history validation
-	 *   :3124 putCompatDocumentBackend - the user-initiated put() path
-	 *
-	 * Swallowing there is actively harmful rather than merely broad. On :3124 a
-	 * put() against a closed index returned SUCCESS with the entry committed to the
-	 * log and silently absent from the index - the exact log/index divergence this
-	 * recovery exists to avoid, manufactured on the public write path with no error
-	 * signal. On :2863 a swallowed read reads as "already deleted" and returns
-	 * `assume ok`, turning a REJECT into an ALLOW for inbound remote deletes.
-	 *
-	 * Those callers must keep throwing: outside change delivery, a closed index is
-	 * a caller error, not a state to paper over.
+	 * The log has committed that change, so when the index was closed since then,
+	 * there is nothing left to compare with, and writing does nothing either. What
+	 * runs before a commit must use `getLocalIndexedContext`, which throws then:
+	 * otherwise `put` would succeed without indexing the document, and a delete
+	 * would be admitted as if the document was gone already.
 	 */
-	private getLocalIndexedContextForChange(
-		key: indexerTypes.IdKey,
-		orderedSession?: DocumentIndexWriteSession<I>,
-	): Promise<indexerTypes.IndexedResult<IndexedContextOnly<I>> | undefined> {
-		// Not every backing index resolves asynchronously (the native one answers
-		// synchronously, and may throw synchronously), so guard both shapes without
-		// forcing a promise on the fast path.
-		type LocalIndexedContext =
-			| indexerTypes.IndexedResult<IndexedContextOnly<I>>
-			| undefined;
+	private async getLocalIndexedContextsForChange(
+		keys: indexerTypes.IdKey[],
+	): Promise<
+		Array<indexerTypes.IndexedResult<IndexedContextOnly<I>> | undefined>
+	> {
 		try {
-			const result = (
-				orderedSession
-					? orderedSession.get(key, { shape: INDEX_CONTEXT_SHAPE })
-					: this.getLocalIndexedContext(key)
-			) as MaybePromise<LocalIndexedContext>;
-			return (
-				isPromiseLike(result)
-					? result.catch((error) => this.recoverClosedIndexContextRead(error))
-					: result
-			) as Promise<LocalIndexedContext>;
+			return (await this._index.index.getMany(keys, {
+				shape: INDEX_CONTEXT_SHAPE,
+			})) as Array<
+				indexerTypes.IndexedResult<IndexedContextOnly<I>> | undefined
+			>;
 		} catch (error) {
-			return this.recoverClosedIndexContextRead(
-				error,
-			) as unknown as Promise<LocalIndexedContext>;
+			// An index that breaks while it is open still throws.
+			if (error instanceof indexerTypes.NotStartedError && this._index.closed) {
+				return keys.map(() => undefined);
+			}
+			throw error;
 		}
-	}
-
-	/**
-	 * Deliberately narrow: only `NotStartedError`, and only once the document index
-	 * is actually closed. An indexer that breaks while the index is open still
-	 * throws. Reachable only from `getLocalIndexedContextForChange`.
-	 */
-	private recoverClosedIndexContextRead(error: unknown): undefined {
-		if (error instanceof indexerTypes.NotStartedError && this._index.closed) {
-			return undefined;
-		}
-		throw error;
 	}
 
 	private getNativeEntrySignerPublicKeys(
@@ -2625,6 +2582,7 @@ export class Documents<
 		// Deserialized instances skip constructor/field initializers (borsh creates
 		// objects via Object.create), so re-establish constructor-only state here.
 		this._canAppendDecodedDocuments ??= new WeakMap<PutOperation, T>();
+		this._changing ??= new Map();
 		this._clazz = options.type;
 		this._valueClassIsProgram = Program.isPrototypeOf(this._clazz);
 		this.canOpen = options.canOpen;
@@ -5059,13 +5017,10 @@ export class Documents<
 			(!hasRemovedFacts || removedAlreadyHandled) &&
 			commit.nativeBackboneDocumentIndexCommitted
 		) {
-			if (!this.strictHistory && existing) {
-				const shouldIgnoreChange = this.immutable
-					? existing.value.__context.modified < commit.append.wallTime
-					: existing.value.__context.modified > commit.append.wallTime;
-				if (shouldIgnoreChange) {
-					return;
-				}
+			if (
+				this.isSuperseded(commit.append.wallTime, existing?.value.__context)
+			) {
+				return;
 			}
 			const finishCommitted = () => {
 				this._index._cacheResolvedIdentityValue(
@@ -5089,13 +5044,8 @@ export class Documents<
 				: undefined;
 		const modified: Set<string | number | bigint> = new Set();
 
-		if (!this.strictHistory && existing) {
-			const shouldIgnoreChange = this.immutable
-				? existing.value.__context.modified < commit.append.wallTime
-				: existing.value.__context.modified > commit.append.wallTime;
-			if (shouldIgnoreChange) {
-				modified.add(commit.key.primitive);
-			}
+		if (this.isSuperseded(commit.append.wallTime, existing?.value.__context)) {
+			modified.add(commit.key.primitive);
 		}
 
 		const finishRemoved = (): MaybePromise<void> => {
@@ -5180,30 +5130,25 @@ export class Documents<
 				modified.add(commit.key.primitive);
 				return finishRemoved();
 			}
-			return mapMaybePromise(
-				this._index.putWithContext(
-					commit.document,
-					commit.key,
-					commit.context,
+			return this.indexVersions(
+				[
 					{
-						replace: existing != null,
-						encodedValueParts: commit.contextualEncodedValueParts,
-						transformFacts: { entryPublicKeys: commit.entry.publicKeys },
+						value: commit.document,
+						id: commit.key,
+						context: commit.context,
+						options: {
+							encodedValueParts: commit.contextualEncodedValueParts,
+							transformFacts: { entryPublicKeys: commit.entry.publicKeys },
+						},
+						unique: commit.unique,
 					},
-				),
-				({ indexable }) => {
-					if (documentsChanged) {
-						documentsChanged.added.push(
-							coerceWithIndexed(
-								coerceWithContext(commit.document, commit.context),
-								indexable,
-							),
-						);
-					}
-					modified.add(commit.key.primitive);
-					return finishRemoved();
-				},
-			);
+				],
+				modified,
+				documentsChanged,
+			).then(() => {
+				modified.add(commit.key.primitive);
+				return finishRemoved();
+			});
 		};
 
 		if (!modified.has(commit.key.primitive)) {
@@ -5547,27 +5492,17 @@ export class Documents<
 					"requires native batch document-index commit",
 				);
 			}
-			const indexed = await this._index.putManyWithContext(
+			// Outside native mode, only unique documents are committed together.
+			await this.writeVersions(
 				putsToIndex.map((put) => ({
 					value: put.document,
 					id: put.key,
 					context: put.context,
-					options: {
-						replace: put.replace,
-						encodedValueParts: put.contextualEncodedValueParts,
-					},
+					options: { encodedValueParts: put.contextualEncodedValueParts },
 				})),
+				modified,
+				documentsChanged,
 			);
-			for (let i = 0; i < putsToIndex.length; i++) {
-				const put = putsToIndex[i]!;
-				const { indexable } = indexed[i]!;
-				documentsChanged.added.push(
-					coerceWithIndexed(
-						coerceWithContext(put.document, put.context),
-						indexable,
-					),
-				);
-			}
 		}
 
 		const handledRemovedHeads =
@@ -5867,6 +5802,114 @@ export class Documents<
 	}
 
 	/**
+	 * Runs changes to the same document one after another, so that each one finds
+	 * the version that the one before it stored.
+	 */
+	private async changeInTurn<R>(
+		ids: indexerTypes.IdKey[],
+		change: () => Promise<R>,
+	): Promise<R> {
+		const turn = Promise.allSettled(
+			ids.map((id) => this._changing.get(id.primitive)),
+		).then(change);
+		for (const id of ids) {
+			this._changing.set(id.primitive, turn);
+		}
+		try {
+			return await turn;
+		} finally {
+			for (const id of ids) {
+				if (this._changing.get(id.primitive) === turn) {
+					this._changing.delete(id.primitive);
+				}
+			}
+		}
+	}
+
+	/** Whether the index keeps the version it has when one from `added` arrives. */
+	private isSuperseded(added: bigint, stored?: Context): boolean {
+		if (!stored || this.strictHistory) {
+			return false;
+		}
+		return this.immutable ? stored.modified < added : stored.modified > added;
+	}
+
+	/**
+	 * Brings the index to where it would be after getting these versions one after
+	 * another.
+	 */
+	private async indexVersions(
+		versions: DocumentVersion<T>[],
+		modified: Set<string | number | bigint>,
+		documentsChanged?: DocumentsChange<T, I>,
+	): Promise<void> {
+		const ids = versions.filter(({ unique }) => !unique).map(({ id }) => id);
+		if (ids.length === 0) {
+			return this.writeVersions(versions, modified, documentsChanged);
+		}
+		await this.changeInTurn(ids, async () => {
+			const stored = await this.getLocalIndexedContextsForChange(ids);
+			const contexts = new Map(
+				ids.map((id, i) => [id.primitive, stored[i]?.value.__context]),
+			);
+			const newest = new Map<indexerTypes.IdPrimitive, DocumentVersion<T>>();
+			for (const version of versions) {
+				const { id, context, options } = version;
+				const current = contexts.get(id.primitive);
+				if (this.isSuperseded(context.modified, current)) {
+					continue;
+				}
+				if (current) {
+					options.replace = true;
+					if (context.created !== current.created) {
+						context.created = current.created;
+						// These contain the context.
+						options.encodedValueParts = undefined;
+					}
+				}
+				contexts.set(id.primitive, context);
+				newest.set(id.primitive, version);
+			}
+			await this.writeVersions(
+				[...newest.values()],
+				modified,
+				documentsChanged,
+			);
+		});
+	}
+
+	private async writeVersions(
+		versions: DocumentVersion<T>[],
+		modified: Set<string | number | bigint>,
+		documentsChanged?: DocumentsChange<T, I>,
+	): Promise<void> {
+		if (versions.length === 0) {
+			return;
+		}
+		const results = await this._index.putManyWithContext(versions);
+		let failure: unknown;
+		results.forEach((result, i) => {
+			if (result.status === "rejected") {
+				if (!failure || failure instanceof AccessError) {
+					failure = result.reason;
+				}
+				return;
+			}
+			const { value, id, context } = versions[i]!;
+			modified.add(id.primitive);
+			documentsChanged?.added.push(
+				coerceWithIndexed(
+					coerceWithContext(value, context),
+					result.value.indexable,
+				),
+			);
+		});
+		if (failure) {
+			throw failure;
+		}
+	}
+
+	/**
 	 * Apply an added delete of `key`. It removes the row only while the row's
 	 * head is the version the delete names, or a put that descends from it.
 	 *
@@ -5880,9 +5923,6 @@ export class Documents<
 		modified: Set<string | number | bigint>,
 		documentsChanged?: DocumentsChange<T, I>,
 	): Promise<void> {
-		if (modified.has(key.primitive)) {
-			return;
-		}
 		// This change decides the key even when the row is kept, so a removed
 		// entry of the same key later in the change cannot delete it by key.
 		modified.add(key.primitive);
@@ -5897,7 +5937,7 @@ export class Documents<
 			const head = this.getExistingContext(
 				this.isNativeMode()
 					? this.getNativeModeIndexedContext(key)
-					: await this.getLocalIndexedContextForChange(key),
+					: (await this.getLocalIndexedContextsForChange([key]))[0],
 			)?.head;
 			if (!head) {
 				return;
@@ -6303,24 +6343,6 @@ export class Documents<
 		reference?: PutChangeReference<T, I>,
 	): Promise<void> {
 		logger.trace("handleChanges called", change);
-		if (
-			reference == null &&
-			change.added.length >= 2 &&
-			!this.isNativeMode() &&
-			this._index.canUseOrderedWriteSession()
-		) {
-			return this._index.withOrderedWriteSession((orderedSession) =>
-				this.handleChangesInOrder(change, reference, orderedSession),
-			);
-		}
-		return this.handleChangesInOrder(change, reference);
-	}
-
-	private async handleChangesInOrder(
-		change: Change<Operation>,
-		reference?: PutChangeReference<T, I>,
-		orderedSession?: DocumentIndexWriteSession<I>,
-	): Promise<void> {
 		const isAppendOperation =
 			change?.added.length === 1 ? !!change.added[0] : false;
 		const removedSet = new Map<string, ShallowOrFullEntry<Operation>>();
@@ -6358,10 +6380,20 @@ export class Documents<
 					}
 				: undefined;
 
-		let modified: Set<string | number | bigint> = new Set();
+		// The documents that this change puts or deletes. Entries that it removes
+		// from the log do not change them any more.
+		const modified: Set<string | number | bigint> = new Set();
+		const puts: DocumentVersion<T>[] = [];
+		const applyPuts = () =>
+			this.indexVersions(puts.splice(0), modified, documentsChanged).catch(
+				(error) => {
+					if (!(error instanceof AccessError)) {
+						throw error;
+					}
+				},
+			);
 		for (const item of sortedEntries) {
 			if (!item) {
-				await orderedSession?.flush();
 				continue;
 			}
 
@@ -6374,34 +6406,25 @@ export class Documents<
 					? reference.operation
 					: await this.getAppendOperation(item);
 				if (!payload) {
-					await orderedSession?.flush();
 					continue;
 				}
 
 				if (isPutOperation(payload) && !removedSet.has(item.hash)) {
+					const time = item.meta.clock.timestamp.wallTime;
+					const getNativeExisting = (key: indexerTypes.IdKey) =>
+						reference?.unique || reference?.existing === null
+							? null
+							: isReferencedAppendEntry && reference?.existing !== undefined
+								? reference.existing
+								: this.getNativeModeIndexedContext(key) || null;
 					if (!documentsChanged && this.isNativeMode()) {
 						const keyValue =
 							await this.getNativeDocumentIdFromPutOperation(payload);
 						if (keyValue != null) {
 							const key = indexerTypes.toId(keyValue);
-							if (modified.has(key.primitive)) {
+							const existing = getNativeExisting(key);
+							if (this.isSuperseded(time, existing?.value.__context)) {
 								continue;
-							}
-							const existing =
-								reference?.unique || reference?.existing === null
-									? null
-									: isReferencedAppendEntry && reference?.existing !== undefined
-										? reference.existing
-										: this.getNativeModeIndexedContext(key) || null;
-							if (!this.strictHistory && existing) {
-								const shouldIgnoreChange = this.immutable
-									? existing.value.__context.modified <
-										item.meta.clock.timestamp.wallTime
-									: existing.value.__context.modified >
-										item.meta.clock.timestamp.wallTime;
-								if (shouldIgnoreChange) {
-									continue;
-								}
 							}
 							const stored =
 								await this.putStrictNativeReceivedDocumentIndexStoredWithContext(
@@ -6435,85 +6458,55 @@ export class Documents<
 									),
 								);
 
-					// document is already updated with more recent entry
-					if (modified.has(key.primitive)) {
-						// Duplicate ids deliberately retain the scalar boundary until
-						// their callback and event semantics are proven independently.
-						await orderedSession?.flush();
-						continue;
-					}
-
-					// if no casual ordering is used, use timestamps to order docs
-					let existing =
-						reference?.unique || reference?.existing === null
-							? null
-							: isReferencedAppendEntry && reference?.existing !== undefined
-								? reference.existing
-								: this.isNativeMode()
-									? this.getNativeModeIndexedContext(key) || null
-									: (await this.getLocalIndexedContextForChange(
-											key,
-											orderedSession,
-										)) || null;
-					if (!this.strictHistory && existing) {
-						// if immutable use oldest, else use newest
-						let shouldIgnoreChange = this.immutable
-							? existing.value.__context.modified <
-								item.meta.clock.timestamp.wallTime
-							: existing.value.__context.modified >
-								item.meta.clock.timestamp.wallTime;
-						if (shouldIgnoreChange) {
-							await orderedSession?.flush();
+					if (this.isNativeMode() && payload instanceof PutOperation) {
+						const existing = getNativeExisting(key);
+						if (this.isSuperseded(time, existing?.value.__context)) {
+							continue;
+						}
+						const stored =
+							await this.putStrictNativeReceivedDocumentIndexWithContext(
+								value,
+								key,
+								item,
+								payload,
+								existing,
+							);
+						if (stored) {
+							documentsChanged?.added.push(stored);
+							modified.add(key.primitive);
 							continue;
 						}
 					}
 
-					const useOrderedWrite =
-						orderedSession != null &&
-						existing == null &&
-						!(value instanceof Program);
-					if (!useOrderedWrite) {
-						await orderedSession?.flush();
-					}
-
-					// Program specific
 					if (value instanceof Program) {
+						// Not in the document's turn: opening it may change documents.
+						await applyPuts();
+						const [stored] = await this.getLocalIndexedContextsForChange([key]);
+						if (this.isSuperseded(time, stored?.value.__context)) {
+							continue;
+						}
 						// if replicator, then open
 						value = await this.maybeSubprogramOpen(value);
 					}
-					const nativeStoredIndexed =
-						payload instanceof PutOperation
-							? await this.putStrictNativeReceivedDocumentIndexWithContext(
-									value,
-									key,
-									item,
-									payload,
-									existing,
-								)
-							: undefined;
-					if (nativeStoredIndexed) {
-						documentsChanged?.added.push(nativeStoredIndexed);
-						modified.add(key.primitive);
-						continue;
-					}
-					const { context, indexable } = await this._index.put(
+					puts.push({
 						value,
-						key,
-						item,
-						existing,
-						useOrderedWrite ? orderedSession : undefined,
-					);
-					documentsChanged?.added.push(
-						coerceWithIndexed(coerceWithContext(value, context), indexable),
-					);
-
-					modified.add(key.primitive);
+						id: key,
+						context: new Context({
+							created: time,
+							modified: time,
+							head: item.hash,
+							gid: item.meta.gid,
+							size: item.payload.byteLength,
+						}),
+						options: { transformFacts: { entryPublicKeys: item.publicKeys } },
+						unique: reference?.unique,
+					});
 				} else if (
 					(isDeleteOperation(payload) && !removedSet.has(item.hash)) ||
 					isPutOperation(payload) ||
 					removedSet.has(item.hash)
 				) {
-					await orderedSession?.flush();
+					await applyPuts();
 					if (isDeleteOperation(payload) && !removedSet.has(item.hash)) {
 						await this.applyAddedDelete(
 							item,
@@ -6540,14 +6533,14 @@ export class Documents<
 				}
 			} catch (error) {
 				if (error instanceof AccessError) {
-					await orderedSession?.flush();
 					continue;
 				}
+				await applyPuts();
 				throw error;
 			}
 		}
 
-		await orderedSession?.flush();
+		await applyPuts();
 		if (canRemoveByIndexedHead && change.removed.length > 0) {
 			const handled = await this.collectRemovedDocumentChangesFromIndexedHeads(
 				change.removed,

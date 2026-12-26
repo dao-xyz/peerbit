@@ -1,8 +1,5 @@
 /* eslint-disable no-console */
-import {
-	SQLiteIndex,
-	create as createSqliteIndexer,
-} from "@peerbit/indexer-sqlite3";
+import { create as createSqliteIndexer } from "@peerbit/indexer-sqlite3";
 import {
 	ExchangeHeadsMessage,
 	RawExchangeHeadsMessage,
@@ -32,22 +29,10 @@ const syncMode = process.env.FS_SYNC_MODE ?? "raw";
 if (syncMode !== "raw" && syncMode !== "plain") {
 	throw new Error(`FS_SYNC_MODE must be raw or plain, received ${syncMode}`);
 }
-const orderedSessionMode = process.env.FS_ORDERED_SESSION ?? "enabled";
-if (orderedSessionMode !== "enabled" && orderedSessionMode !== "disabled") {
-	throw new Error(
-		`FS_ORDERED_SESSION must be enabled or disabled, received ${orderedSessionMode}`,
-	);
-}
-if (orderedSessionMode === "disabled") {
-	// This is set before any target index exists, so sync cannot race the A/B
-	// switch. The candidate then follows the same public scalar path as release.
-	(SQLiteIndex.prototype as any).withOrderedWriteSession = undefined;
-}
 
 type SqlCounters = {
+	batches: number;
 	execCalls: number;
-	orderedChunks: number;
-	orderedRows: number;
 	prepareCalls: number;
 	statementRuns: number;
 };
@@ -56,9 +41,8 @@ const instrumentSqlite = async (directory: string) => {
 	const indices = await createSqliteIndexer(directory);
 	const database = indices.properties.db;
 	const counters: SqlCounters = {
+		batches: 0,
 		execCalls: 0,
-		orderedChunks: 0,
-		orderedRows: 0,
 		prepareCalls: 0,
 		statementRuns: 0,
 	};
@@ -80,10 +64,8 @@ const instrumentSqlite = async (directory: string) => {
 	const exec = database.exec.bind(database);
 	database.exec = (sql: string) => {
 		counters.execCalls++;
-		if (sql.startsWith("SAVEPOINT peerbit_ordered_chunk_")) {
-			counters.orderedChunks++;
-		} else if (sql.startsWith("SAVEPOINT peerbit_ordered_row_")) {
-			counters.orderedRows++;
+		if (sql.startsWith("SAVEPOINT peerbit_put_batch_")) {
+			counters.batches++;
 		}
 		return exec(sql);
 	};
@@ -283,20 +265,6 @@ try {
 			`Receive stage mismatch: ${JSON.stringify({ receivedCount, targetLogLength, targetPolicyCalls, targetTransformCalls, eventAdded })}`,
 		);
 	}
-	const shouldUseOrderedProjection =
-		syncMode === "raw" && orderedSessionMode === "enabled";
-	if (
-		(shouldUseOrderedProjection &&
-			(targetSqlite.counters.orderedRows !== documents.length ||
-				targetSqlite.counters.orderedChunks === 0)) ||
-		(!shouldUseOrderedProjection &&
-			(targetSqlite.counters.orderedRows !== 0 ||
-				targetSqlite.counters.orderedChunks !== 0))
-	) {
-		throw new Error(
-			`Unexpected ordered projection statements: ${JSON.stringify(targetSqlite.counters)}`,
-		);
-	}
 	await assertProjectedValues(target, "received");
 	const targetReopen = source.clone();
 	await session.stop();
@@ -334,7 +302,6 @@ try {
 	console.log(
 		JSON.stringify({
 			syncMode,
-			orderedSessionMode,
 			workload: {
 				files: fileCount,
 				chunks: chunkCount,

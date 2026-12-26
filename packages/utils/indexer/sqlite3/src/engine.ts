@@ -102,8 +102,6 @@ const getDatabaseCoordinator = (database: Database): DatabaseCoordinator => {
 	return coordinator;
 };
 
-const PUT_BATCH_CHUNK_SIZE = 64;
-
 /**
  * Keys an iterator reads from its key list per statement, and the most changed
  * keys it re-checks in one call: past that, it lists the keys again.
@@ -1045,6 +1043,42 @@ export class SQLiteIndex<T extends Record<string, any>>
 		return undefined;
 	}
 
+	async getMany(
+		ids: types.IdKey[],
+		options?: { shape: Shape },
+	): Promise<Array<IndexedResult<T> | undefined>> {
+		if (ids.length < 2) {
+			return Promise.all(ids.map((id) => this.get(id, options)));
+		}
+		const none = ids.map(() => undefined);
+		return this.withDatabaseIfOpen(none, async () => {
+			const identity = new KeyIdentity(this._rootTables);
+			const keys = ids.map((id) => normalizeKey(id.key));
+			const found = new Map<string, T>();
+			const missing: ChildRows[] = [];
+			for (const [t, table] of this._rootTables.entries()) {
+				const { sql } = convertKeysToRowsQuery(table, options?.shape);
+				const statement = await this.getOrPrepareStatement(sql, sql);
+				const read = getRowReader(table, this.tables, options?.shape);
+				const stored = keys
+					.map((key) => identity.encode(t, key))
+					.filter((key) => key !== undefined);
+				for (const row of await statement.all([encodeKeyList(stored)])) {
+					const key = convertFromSQLType(
+						row[PRIMARY_KEY_ALIAS],
+						table.primaryField!.from!.type,
+					);
+					found.set(keyString(normalizeKey(key)), read(row, missing));
+				}
+			}
+			await this.readChildRows(missing);
+			return ids.map((id, i) => {
+				const value = found.get(keyString(keys[i]));
+				return value && { value, id };
+			});
+		});
+	}
+
 	async put(
 		value: T,
 		_id?: any,
@@ -1165,9 +1199,9 @@ export class SQLiteIndex<T extends Record<string, any>>
 	 * Stages the key of a root row this admission wrote, as soon as its
 	 * statement succeeded: if a nested row then fails and the rollback fails
 	 * too, the row may still commit. The key is published when the caller's
-	 * transaction commits (see withPutSavepoint and the ordered session's
-	 * flush), and discarded if its savepoint rolls back. Callers check
-	 * `recording` first, inline: it is read once per value.
+	 * transaction commits (see withPutSavepoint), and discarded if its savepoint
+	 * rolls back. Callers check `recording` first, inline: it is read once per
+	 * value.
 	 */
 	private recordRootKey(table: Table, key: unknown): void {
 		this.changeJournal.record(this.journalTableOf(table), key);
@@ -1216,179 +1250,17 @@ export class SQLiteIndex<T extends Record<string, any>>
 	async putBatch(values: T[]): Promise<void> {
 		return this.withKeyMutation(() =>
 			this.withDatabaseIfOpen(undefined, async () => {
-				for (
-					let offset = 0;
-					offset < values.length;
-					offset += PUT_BATCH_CHUNK_SIZE
-				) {
-					await this.withPutSavepoint(async () => {
-						for (const value of values.slice(
-							offset,
-							offset + PUT_BATCH_CHUNK_SIZE,
-						)) {
-							await this.putUnlocked(value);
-						}
-					});
-					this.mutationVersion++;
+				if (values.length === 0) {
+					return;
 				}
+				await this.withPutSavepoint(async () => {
+					for (const value of values) {
+						await this.putUnlocked(value);
+					}
+				});
+				this.mutationVersion++;
 			}),
 		);
-	}
-
-	async withOrderedWriteSession<R>(
-		operation: (session: types.OrderedIndexWriteSession<T>) => Promise<R> | R,
-	): Promise<R> {
-		return this.withKeyMutation(() => this.orderedWriteSession(operation));
-	}
-
-	private async orderedWriteSession<R>(
-		operation: (session: types.OrderedIndexWriteSession<T>) => Promise<R> | R,
-	): Promise<R> {
-		this.assertOpen();
-		let active = true;
-		let releaseAdmission: (() => void) | undefined;
-		let chunkSavepoint: string | undefined;
-		let successfulWrites = 0;
-
-		const assertActive = () => {
-			if (!active) {
-				throw new Error("Ordered index write session is no longer active");
-			}
-		};
-
-		const acquireAdmission = async () => {
-			if (releaseAdmission) {
-				return;
-			}
-			this.assertOpen();
-			const release = await this.acquireDatabaseBarrier();
-			if (this.state !== "open") {
-				release();
-				throw new types.NotStartedError();
-			}
-			releaseAdmission = release;
-		};
-
-		const flush = async () => {
-			const release = releaseAdmission;
-			if (!release) {
-				return;
-			}
-			const savepoint = chunkSavepoint;
-			const writes = successfulWrites;
-			try {
-				if (savepoint) {
-					await this.properties.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-					if (writes > 0) {
-						this.mutationVersion++;
-					}
-				}
-			} finally {
-				// Publish before another admission can read. If the release failed,
-				// the chunk's writes may still commit later: publish them anyway.
-				this.changeJournal.commit();
-				chunkSavepoint = undefined;
-				successfulWrites = 0;
-				releaseAdmission = undefined;
-				release();
-			}
-		};
-
-		const session: types.OrderedIndexWriteSession<T> = {
-			get: async (id, options) => {
-				assertActive();
-				await acquireAdmission();
-				try {
-					return await this.getUnlocked(id, options);
-				} finally {
-					// Match an ordinary scalar get's admission window when there is
-					// no successful prefix whose transaction must remain open.
-					if (!chunkSavepoint) {
-						await flush();
-					}
-				}
-			},
-			put: async (value, _id, options) => {
-				assertActive();
-				await acquireAdmission();
-				if (!chunkSavepoint) {
-					const nextChunkSavepoint = `peerbit_ordered_chunk_${this.databaseCoordinator.nextSavepointId++}`;
-					await this.properties.db.exec(`SAVEPOINT ${nextChunkSavepoint}`);
-					chunkSavepoint = nextChunkSavepoint;
-				}
-
-				const rowSavepoint = `peerbit_ordered_row_${this.databaseCoordinator.nextSavepointId++}`;
-				const journalSavepoint = this.changeJournal.savepoint();
-				let rowOpen = false;
-				try {
-					await this.properties.db.exec(`SAVEPOINT ${rowSavepoint}`);
-					rowOpen = true;
-					await this.putUnlocked(value, options);
-					await this.properties.db.exec(`RELEASE SAVEPOINT ${rowSavepoint}`);
-					rowOpen = false;
-					successfulWrites++;
-					if (successfulWrites >= PUT_BATCH_CHUNK_SIZE) {
-						await flush();
-					}
-				} catch (error) {
-					let cleanupError: unknown;
-					if (rowOpen) {
-						try {
-							await this.properties.db.exec(
-								`ROLLBACK TO SAVEPOINT ${rowSavepoint}`,
-							);
-							await this.properties.db.exec(
-								`RELEASE SAVEPOINT ${rowSavepoint}`,
-							);
-							this.changeJournal.rollback(journalSavepoint);
-						} catch (rollbackError) {
-							cleanupError = rollbackError;
-						}
-					}
-					try {
-						await flush();
-					} catch (flushError) {
-						cleanupError = cleanupError
-							? new AggregateError(
-									[cleanupError, flushError],
-									"SQLite ordered write cleanup failed",
-								)
-							: flushError;
-					}
-					if (cleanupError) {
-						throw new AggregateError(
-							[error, cleanupError],
-							"SQLite ordered write and cleanup both failed",
-						);
-					}
-					throw error;
-				}
-			},
-			flush: async () => {
-				assertActive();
-				await flush();
-			},
-		};
-
-		try {
-			const result = await operation(session);
-			await flush();
-			return result;
-		} catch (error) {
-			try {
-				await flush();
-			} catch (flushError) {
-				throw new AggregateError(
-					[error, flushError],
-					"SQLite ordered callback and prefix commit both failed",
-				);
-			}
-			throw error;
-		} finally {
-			active = false;
-			releaseAdmission?.();
-			releaseAdmission = undefined;
-		}
 	}
 
 	get scanKeyPrimitives(): Index<T>["scanKeyPrimitives"] {

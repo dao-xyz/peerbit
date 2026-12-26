@@ -314,7 +314,7 @@ describe("index", () => {
 					store.docs.index,
 					"_putStoredIdentityWithContext",
 				);
-				const documentPutSpy = sinon.spy(store.docs.index, "putWithContext");
+				const documentPutSpy = sinon.spy(store.docs.index, "putManyWithContext");
 				const backendIndex = store.docs.index.index as any;
 				const originalBackendPutWithContext = backendIndex.putWithContext;
 				const originalBackendPut = backendIndex.put;
@@ -514,10 +514,6 @@ describe("index", () => {
 					store.docs.index,
 					"putManyWithContext",
 				);
-				const documentIndexPutSpy = sinon.spy(
-					store.docs.index,
-					"putWithContext",
-				);
 				const nativeBatchCommitSpy = sinon.spy(
 					store.docs as any,
 					"commitNativeDocumentAppendMany",
@@ -542,7 +538,6 @@ describe("index", () => {
 					expect(nativeBatchCommitSpy.callCount).equal(1);
 					expect(documentBatchIndexSpy.callCount).equal(1);
 					expect(documentGenericBatchIndexSpy.callCount).equal(1);
-					expect(documentIndexPutSpy.callCount).equal(0);
 					expect(appended.entries).to.have.length(3);
 					expect(
 						new Set(appended.entries.map((entry) => entry.meta.gid)).size,
@@ -597,7 +592,6 @@ describe("index", () => {
 					}
 				} finally {
 					nativeBatchCommitSpy.restore();
-					documentIndexPutSpy.restore();
 					documentGenericBatchIndexSpy.restore();
 					documentBatchIndexSpy.restore();
 					appendSpy.restore();
@@ -1584,7 +1578,7 @@ describe("index", () => {
 				);
 				const documentIndexPutSpy = sinon.spy(
 					localStore.docs.index,
-					"putWithContext",
+					"putManyWithContext",
 				);
 				try {
 					const doc = new Document({ id: uuid(), name: "backbone-pick" });
@@ -1700,7 +1694,7 @@ describe("index", () => {
 				);
 				const documentIndexPutSpy = sinon.spy(
 					localStore.docs.index,
-					"putWithContext",
+					"putManyWithContext",
 				);
 				const documentIndexTransformSpy = sinon.spy(
 					localStore.docs.index,
@@ -1828,7 +1822,7 @@ describe("index", () => {
 				);
 				const documentIndexPutSpy = sinon.spy(
 					localStore.docs.index,
-					"putWithContext",
+					"putManyWithContext",
 				);
 				const documentPreparedNativePutSpy = sinon.spy(
 					localStore.docs.index as any,
@@ -3414,7 +3408,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const resolveEntrySpy = sinon.spy(store.docs as any, "_resolveEntry");
 					try {
@@ -3986,7 +3980,7 @@ describe("index", () => {
 						);
 						const contextBatchSpy = sinon.spy(
 							reopenedStore.docs.index.index as any,
-							"getContextByIdBatch",
+							"getMany",
 						);
 						const resolveEntrySpy = sinon.spy(
 							reopenedStore.docs as any,
@@ -5133,7 +5127,7 @@ describe("index", () => {
 					});
 					await rustSession.peers[0].open(source, { args: openArgs() });
 					await rustSession.peers[1].open(target, { args: openArgs() });
-					const documentPutSpy = sinon.spy(target.docs.index, "put");
+					const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 					const documentPreparedNativePutSpy = sinon.spy(
 						target.docs.index as any,
 						"_putPreparedNativeBackboneDocumentIndexWithContext",
@@ -5226,9 +5220,7 @@ describe("index", () => {
 					const contextLookupSpy = backendIndex.getContextById
 						? sinon.spy(backendIndex, "getContextById")
 						: undefined;
-					const contextLookupBatchSpy = backendIndex.getContextByIdBatch
-						? sinon.spy(backendIndex, "getContextByIdBatch")
-						: undefined;
+					const contextLookupBatchSpy = sinon.spy(backendIndex, "getMany");
 					const nativeContextSpy = sinon.spy(
 						store.docs as any,
 						"getNativeIndexedContext",
@@ -5256,7 +5248,7 @@ describe("index", () => {
 							target: "none",
 						});
 						contextLookupSpy?.resetHistory();
-						contextLookupBatchSpy?.resetHistory();
+						contextLookupBatchSpy.resetHistory();
 						nativeContextSpy.resetHistory();
 						documentPreparedNativeStoredPutSpy.resetHistory();
 						decoderSpy.resetHistory();
@@ -5272,7 +5264,7 @@ describe("index", () => {
 
 						expect(nativeContextSpy.callCount).greaterThan(0);
 						expect(contextLookupSpy?.callCount ?? 0).equal(0);
-						expect(contextLookupBatchSpy?.callCount ?? 0).equal(0);
+						expect(contextLookupBatchSpy.callCount).equal(0);
 						expect(decoderSpy.callCount).equal(0);
 						expect(
 							documentPreparedNativeStoredPutSpy.callCount,
@@ -5284,7 +5276,7 @@ describe("index", () => {
 						decoderSpy.restore();
 						documentPreparedNativeStoredPutSpy.restore();
 						nativeContextSpy.restore();
-						contextLookupBatchSpy?.restore();
+						contextLookupBatchSpy.restore();
 						contextLookupSpy?.restore();
 						await rustSession.stop();
 					}
@@ -5315,9 +5307,7 @@ describe("index", () => {
 					const contextLookupSpy = backendIndex.getContextById
 						? sinon.spy(backendIndex, "getContextById")
 						: undefined;
-					const contextLookupBatchSpy = backendIndex.getContextByIdBatch
-						? sinon.spy(backendIndex, "getContextByIdBatch")
-						: undefined;
+					const contextLookupBatchSpy = sinon.spy(backendIndex, "getMany");
 					const nativeContextSpy = sinon.spy(
 						store.docs as any,
 						"getNativeIndexedContext",
@@ -5326,7 +5316,7 @@ describe("index", () => {
 						store.docs.index as any,
 						"_putPreparedNativeBackboneDocumentIndexWithContext",
 					);
-					const documentPutSpy = sinon.spy(store.docs.index, "put");
+					const documentPutSpy = sinon.spy(store.docs.index, "putManyWithContext");
 					const decoderSpy = sinon.spy(
 						store.docs.index.valueEncoding,
 						"decoder",
@@ -5351,7 +5341,7 @@ describe("index", () => {
 						});
 						store.docs.events.addEventListener("change", listener);
 						contextLookupSpy?.resetHistory();
-						contextLookupBatchSpy?.resetHistory();
+						contextLookupBatchSpy.resetHistory();
 						nativeContextSpy.resetHistory();
 						documentPreparedNativePutSpy.resetHistory();
 						documentPutSpy.resetHistory();
@@ -5371,7 +5361,7 @@ describe("index", () => {
 
 						expect(nativeContextSpy.callCount).greaterThan(0);
 						expect(contextLookupSpy?.callCount ?? 0).equal(0);
-						expect(contextLookupBatchSpy?.callCount ?? 0).equal(0);
+						expect(contextLookupBatchSpy.callCount).equal(0);
 						expect(decoderSpy.callCount).equal(0);
 						expect(documentPutSpy.callCount).equal(0);
 						expect(documentPreparedNativePutSpy.callCount).greaterThan(0);
@@ -5385,7 +5375,7 @@ describe("index", () => {
 						documentPutSpy.restore();
 						documentPreparedNativePutSpy.restore();
 						nativeContextSpy.restore();
-						contextLookupBatchSpy?.restore();
+						contextLookupBatchSpy.restore();
 						contextLookupSpy?.restore();
 						await rustSession.stop();
 					}
@@ -5600,7 +5590,7 @@ describe("index", () => {
 					});
 					await rustSession.peers[0].open(source, { args: openArgs() });
 					await rustSession.peers[1].open(target, { args: openArgs() });
-					const documentPutSpy = sinon.spy(target.docs.index, "put");
+					const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 					const documentPreparedNativePutSpy = sinon.spy(
 						target.docs.index as any,
 						"_putPreparedNativeBackboneDocumentIndexWithContext",
@@ -5722,7 +5712,7 @@ describe("index", () => {
 						});
 						await rustSession.peers[0].open(source, { args: openArgs() });
 						await rustSession.peers[1].open(target, { args: openArgs() });
-						const documentPutSpy = sinon.spy(target.docs.index, "put");
+						const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 						const documentPreparedNativePutSpy = sinon.spy(
 							target.docs.index as any,
 							"_putPreparedNativeBackboneDocumentIndexWithContext",
@@ -7510,7 +7500,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					try {
 						const docs = [
@@ -7571,7 +7561,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const latestBatchTransactionSpy = sinon.spy(
 						(store.docs.log as any)._nativeBackbone as any,
@@ -7696,7 +7686,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						localStore.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const nativeContextSignerBatchSpy = sinon.spy(
 						((localStore.docs.log as any)._nativeBackbone as any).native,
@@ -7846,7 +7836,7 @@ describe("index", () => {
 						backbone.documentPreviousSignaturePublicKey;
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const nativeBatchSpy = sinon.spy(
 						store.docs as any,
@@ -8132,7 +8122,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						localStore.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const transformSpy = sinon.spy(localStore.docs.index, "transformer");
 						const latestBatchTransactionSpy = sinon.spy(
