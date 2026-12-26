@@ -389,198 +389,101 @@ describe("stream ACK wait ownership", () => {
 		expect(subject._ackCallbacks.size).to.equal(0);
 	});
 
-	const directFixture = () => {
+	const streamTo = (publicKey: ReturnType<typeof key>) => ({ publicKey });
+
+	const publishing = async (
+		way: "directly" | "through a relay" | "to every neighbour",
+		{ redundancy = 1, relayed = false } = {},
+	) => {
 		const f = fixture();
-		const old = { publicKey: f.target, isClosed: false, isWritable: true };
-		f.subject.peers = new Map([["target", old]]);
-		f.subject.routes = new Routes("self");
-		f.subject.routes.updateSession("target", 1);
-		f.subject.routes.add("self", "target", "target", 0, 1, 1);
+		const old = streamTo(f.target);
+		if (way === "directly") {
+			f.subject.peers = new Map([["target", old]]);
+			f.subject.routes = new Routes("self");
+			f.subject.routes.updateSession("target", 1);
+			f.subject.routes.add("self", "target", "target", 0, 1, 1);
+		} else if (way === "to every neighbour") {
+			f.subject.routes = new Routes("self");
+		}
 		const controller = new AbortController();
-		const publish = (value = f.message(), to?: any[], relayed = false) =>
-			DirectStream.prototype.publishMessage
-				.call(f.subject, f.from as any, value, to, relayed, controller.signal)
-				.catch((error: unknown) => error);
-		const replacement = () => {
-			old.isClosed = true;
-			old.isWritable = false;
-			const current = {
-				publicKey: f.target,
-				isClosed: false,
-				isWritable: true,
-			};
-			f.subject.peers.set("target", current);
-			return current;
-		};
-		return { ...f, old, controller, publish, replacement };
-	};
-
-	it("retires only an unresolved delivery written to the replaced direct owner", async () => {
-		const f = directFixture();
-		const result = f.publish();
+		const message = f.message(redundancy);
+		const result = DirectStream.prototype.publishMessage
+			.call(
+				f.subject,
+				f.from as any,
+				message,
+				undefined,
+				relayed,
+				controller.signal,
+			)
+			.catch((error: unknown) => error);
 		await clock.tickAsync(0);
-		const record = [...f.subject._ackCallbacks.values()][0] as any;
-		expect(f.subject.waitForPeerWrite.firstCall.args[0]).to.equal(f.old);
-		const current = f.replacement();
-		record.onPeerReplacement(current);
-		expect(await result).to.be.instanceOf(DeliveryError);
-		expect(f.subject._ackCallbacks.size).to.equal(0);
-		expect(f.subject.healthChecks.size).to.equal(0);
-		expectNoTimers();
-		expect(f.subject.routes.isReachable("self", "target")).to.equal(true);
-		expect(f.subject.onPeerUnreachable.called).to.equal(false);
-	});
-
-	it("ignores unrelated, non-writable and retired events but follows replacement chains", async () => {
-		const f = directFixture();
-		let settled = false;
-		const result = f.publish().then((value) => {
-			settled = true;
-			return value;
-		});
-		await clock.tickAsync(0);
-		const record = [...f.subject._ackCallbacks.values()][0] as any;
-		const unrelated = { publicKey: key("other"), isWritable: true };
-		f.subject.peers.set("other", unrelated);
-		record.onPeerReplacement(unrelated);
-		record.onPeerReplacement(f.old);
-		f.subject.dispatchEvent(
-			new CustomEvent("peer:unreachable", { detail: f.target }),
-		);
-		const intermediate = f.replacement();
-		intermediate.isWritable = false;
-		record.onPeerReplacement(intermediate);
-		const current = f.replacement();
-		intermediate.isClosed = true;
-		intermediate.isWritable = true; // Late event from an already retired owner.
-		record.onPeerReplacement(intermediate);
-		await clock.tickAsync(0);
-		expect(settled).to.equal(false);
-		record.onPeerReplacement(current);
-		expect(await result).to.be.instanceOf(DeliveryError);
-	});
-
-	for (const mode of [
-		"explicit",
-		"relay",
-		"redundant",
-		"indirect",
-		"flood",
-		"multiple",
-	] as const) {
-		it(`does not retire ${mode} delivery on a direct replacement`, async () => {
-			const f = directFixture();
-			if (mode === "indirect") {
-				f.subject.peers.set("relay", f.relay);
-				f.subject.routes = new Routes("self");
-				f.subject.routes.add("self", "relay", "target", 0, 1, 1);
-			}
-			if (mode === "flood") f.subject.routes = new Routes("self");
-			const value = f.message(mode === "redundant" ? 2 : 1);
-			if (mode === "multiple")
-				(value.header.mode as AcknowledgeDelivery).to.push("other");
-			let settled = false;
-			const result = f
-				.publish(
-					value,
-					mode === "explicit" ? [f.old] : undefined,
-					mode === "relay",
-				)
-				.then((value) => {
-					settled = true;
-					return value;
-				});
-			await clock.tickAsync(0);
-			const record = [...f.subject._ackCallbacks.values()][0] as any;
-			record.onPeerReplacement?.(f.replacement());
-			await clock.tickAsync(0);
-			expect(settled).to.equal(false);
-			f.controller.abort();
-			expect(await result).to.be.instanceOf(AbortError);
-		});
-	}
-
-	it("cannot let a retired replacement callback clear a same-ID successor", async () => {
-		const f = directFixture();
-		const value = f.message();
-		const result = f.publish(value);
-		await clock.tickAsync(0);
-		const oldRecord = [...f.subject._ackCallbacks.values()][0] as any;
-		const current = f.replacement();
-		oldRecord.onPeerReplacement(current);
-		expect(await result).to.be.instanceOf(DeliveryError);
-		const successor = f.publish(value);
-		await clock.tickAsync(0);
-		const newRecord = [...f.subject._ackCallbacks.values()][0];
-		expect(newRecord).not.to.equal(oldRecord);
-		oldRecord.onPeerReplacement(current);
-		expect([...f.subject._ackCallbacks.values()]).to.deep.equal([newRecord]);
-		f.controller.abort();
-		expect(await successor).to.be.instanceOf(AbortError);
-		expect(f.subject._ackCallbacks.size).to.equal(0);
-		expect(f.subject.healthChecks.size).to.equal(0);
-		expectNoTimers();
-	});
-
-	it("does not turn an acknowledged direct delivery into a replacement failure", async () => {
-		const f = directFixture();
-		const result = f.publish();
-		await clock.tickAsync(0);
-		const record = [...f.subject._ackCallbacks.values()][0] as any;
-		record.callback(
-			{
-				header: { signatures: { publicKeys: [f.target] }, session: 1 },
-				seenCounter: 0,
-			},
-			f.old,
-		);
-		expect(await result).to.equal(undefined);
-		record.onPeerReplacement(f.replacement());
-		expect(f.subject._ackCallbacks.size).to.equal(0);
-		expect(f.subject.healthChecks.size).to.equal(0);
-		f.subject.routes.clear(); // ACK route learning has its own cleanup timer.
-		expectNoTimers();
-	});
-
-	for (const directFirst of [true, false]) {
-		it(`preserves a same-ID wait shared with a viable explicit attempt (direct first: ${directFirst})`, async () => {
-			const f = directFixture();
-			const value = f.message();
-			let settled = 0;
-			const first = f
-				.publish(value, directFirst ? undefined : [f.relay])
-				.then((value) => {
-					settled++;
-					return value;
-				});
-			await clock.tickAsync(0);
-			const second = f
-				.publish(value, directFirst ? [f.relay] : undefined)
-				.then((value) => {
-					settled++;
-					return value;
-				});
-			await clock.tickAsync(0);
-			const record = [...f.subject._ackCallbacks.values()][0] as any;
-			expect(f.subject._ackCallbacks.size).to.equal(1);
-			record.onPeerReplacement(f.replacement());
-			await clock.tickAsync(0);
-			expect(settled).to.equal(0);
-			// The relay can still deliver the valid acknowledgement for both callers.
+		const [record] = f.subject._ackCallbacks.values() as any;
+		const writes = f.subject.waitForPeerWrite as sinon.SinonStub;
+		expect(writes.callCount).to.equal(1);
+		const acknowledge = () =>
 			record.callback(
 				{
 					header: { signatures: { publicKeys: [f.target] }, session: 1 },
 					seenCounter: 0,
 				},
-				f.relay,
+				streamTo(f.target),
 			);
-			expect(await Promise.all([first, second])).to.deep.equal([
-				undefined,
-				undefined,
-			]);
-			expect(f.subject._ackCallbacks.size).to.equal(0);
-			f.subject.routes.clear();
-			expectNoTimers();
-		});
+		return { ...f, old, controller, result, record, writes, acknowledge };
+	};
+
+	for (const way of [
+		"directly",
+		"through a relay",
+		"to every neighbour",
+	] as const) {
+		for (const redundancy of [1, 2]) {
+			it(`repeats a message that was sent ${way} on a later stream to its recipient (redundancy: ${redundancy})`, async () => {
+				const f = await publishing(way, { redundancy });
+				const current = streamTo(f.target);
+				f.record.onStreamReady(current);
+				f.record.onStreamReady(current);
+				expect(f.writes.callCount).to.equal(2);
+				expect(f.writes.secondCall.args.slice(0, 2)).to.deep.equal([
+					current,
+					f.writes.firstCall.args[1],
+				]);
+				f.acknowledge();
+				expect(await f.result).to.equal(undefined);
+				f.record.onStreamReady(streamTo(f.target));
+				expect(f.writes.callCount).to.equal(2);
+				f.controller.abort();
+				f.subject.routes.clear(); // ACK route learning has its own cleanup timer.
+			});
+		}
 	}
+
+	it("does not repeat a message where that is of no use", async () => {
+		const sent = await publishing("directly");
+		sent.record.onStreamReady(sent.old);
+		sent.record.onStreamReady(streamTo(key("other")));
+		expect(sent.writes.callCount).to.equal(1);
+		sent.controller.abort();
+		expect(await sent.result).to.be.instanceOf(AbortError);
+		expect(sent.subject._ackCallbacks.size).to.equal(0);
+
+		const relayed = await publishing("through a relay", { relayed: true });
+		relayed.record.onStreamReady(streamTo(relayed.target));
+		expect(relayed.writes.callCount).to.equal(1);
+		relayed.controller.abort();
+		await relayed.result;
+		expectNoTimers();
+	});
+
+	it("keeps waiting for the acknowledgement when a repeat cannot be written", async () => {
+		const f = await publishing("directly");
+		f.writes.onSecondCall().rejects(new AbortError("Closed"));
+		f.record.onStreamReady(streamTo(f.target));
+		await clock.tickAsync(0);
+		expect(f.subject._ackCallbacks.size).to.equal(1);
+		f.acknowledge();
+		expect(await f.result).to.equal(undefined);
+		f.subject.routes.clear();
+		expectNoTimers();
+	});
 });

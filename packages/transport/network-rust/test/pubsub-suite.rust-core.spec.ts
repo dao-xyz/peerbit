@@ -34,6 +34,7 @@ const PUBSUB_SUITE_SPECS = [
 	"fanout-parent-probe-metrics.spec.js",
 	"fanout-tree-sim.spec.js",
 	"pubsub-topic-sim.spec.js",
+	"repeated-delivery.spec.js",
 ];
 
 // This file runs from dist/test (aegir) or test (ts-node); the compiled

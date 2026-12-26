@@ -14,7 +14,6 @@ pub enum SharedLogError {
     ExpectedUnsignedIntegerArray,
     ExpectedOptionalUnsignedInteger,
     ExpectedOptionalStringArray,
-    ExpectedOptionalGidString,
     ExpectedLeaderSampleRow,
     ExpectedLeaderHashString,
     ExpectedLeaderIntersectingBool,
@@ -39,9 +38,6 @@ impl std::fmt::Display for SharedLogError {
             }
             SharedLogError::ExpectedOptionalStringArray => {
                 f.write_str("Expected optional string array")
-            }
-            SharedLogError::ExpectedOptionalGidString => {
-                f.write_str("Expected optional gid string")
             }
             SharedLogError::ExpectedLeaderSampleRow => f.write_str("Expected leader sample row"),
             SharedLogError::ExpectedLeaderHashString => f.write_str("Expected leader hash string"),

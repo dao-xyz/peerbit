@@ -165,7 +165,7 @@ describe("required JS-authorized document batching", function () {
 		const processing = sinon.spy(store.docs.log as any, "processLocalAppend");
 		const ownedPlanning = sinon.spy(
 			store.docs.log as any,
-			"planAndPersistNativeAppendEntries",
+			"planAndPersistAppendEntries",
 		);
 		const planning = sinon.spy(
 			store.docs.log as any,
@@ -717,7 +717,7 @@ describe("required JS-authorized document batching", function () {
 		await assertAbsent(docs);
 	});
 
-	it("compensates a second 64-row metadata chunk failure and reopens with only the prior document", async () => {
+	it("compensates a metadata batch that fails at its end and reopens with only the prior document", async () => {
 		directory = await mkdtemp(join(tmpdir(), "peerbit-required-js-batch-"));
 		await open(() => true, true);
 		const prior = new Document({ id: "prior", name: "unchanged" });
@@ -729,23 +729,23 @@ describe("required JS-authorized document batching", function () {
 			{ length: 65 },
 			(_, index) => new Document({ id: `batch-${index}` }),
 		);
-		const cause = new Error("second metadata chunk rejected");
+		const cause = new Error("metadata batch rejected");
 		const db = (client!.indexer as SQLiteIndices).properties.db;
 		const exec = db.exec.bind(db);
-		let chunks = 0;
-		let released = 0;
+		let isRejected = false;
 		const fault = sinon.stub(db, "exec").callsFake(async (sql) => {
-			if (sql.startsWith("SAVEPOINT peerbit_put_batch_") && ++chunks === 2) {
-				expect(released).equal(1);
+			if (
+				!isRejected &&
+				sql.startsWith("RELEASE SAVEPOINT peerbit_put_batch_")
+			) {
+				isRejected = true;
 				throw cause;
 			}
-			const value = await exec(sql);
-			if (sql.startsWith("RELEASE SAVEPOINT peerbit_put_batch_")) released++;
-			return value;
+			return exec(sql);
 		});
 		const error = await failed(store.docs.putMany(docs, options));
 		fault.restore();
-		expect(chunks).equal(2);
+		expect(isRejected).equal(true);
 		expect(error.cause).equal(cause);
 		expect(error.localCommit).equal("indeterminate");
 		expect(error.retrySafe).equal(false);

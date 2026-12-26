@@ -319,7 +319,6 @@ export type EntryIndexHashMutationLockOwner = {
 type EntryIndexHashMutationLockOwnerState = {
 	locks: Map<string, NativeCommittedAppendFactsHashLock>;
 	exclusive: boolean;
-	disjointInventory?: boolean;
 	releaseAdmission: () => void;
 	released: boolean;
 };
@@ -484,7 +483,6 @@ export type NativeLogGraph = {
 				hashDigestBytes?: Uint8Array;
 				trimmedEntries?: PreparedNativeLogEntry[];
 				trimmedEntryHashes?: string[];
-				trimmedEntryGids?: string[];
 		  }
 		| undefined
 	>;
@@ -715,7 +713,6 @@ export class EntryIndex<T> {
 	>;
 	private hashMutationLockTails: Map<string, Promise<void>>;
 	private sharedMutationAdmissions = 0;
-	private disjointInventoryOwners = 0;
 	private exclusiveMutationAdmission = false;
 	private mutationGeneration = Symbol();
 	private mutationAdmissionQueue: Array<{
@@ -928,42 +925,6 @@ export class EntryIndex<T> {
 	/** Internal: includes queued admission, not just completed index writes. */
 	isMutationGenerationCurrent(generation: symbol): boolean {
 		return this.captureMutationGeneration() === generation;
-	}
-
-	/**
-	 * Internal: opt in only after acquiring a fixed lease covering every entry
-	 * and parent touched through finalization. Never infer this from admission:
-	 * a queued grant can precede its hash claims, and ownerless native
-	 * transactions can extend their claims without a new admission.
-	 */
-	allowDisjointInventory(owner: EntryIndexHashMutationLockOwner) {
-		const state = this.getHashMutationLockOwnerState(owner);
-		if (state.exclusive || !state.locks.size || state.disjointInventory) return;
-		state.disjointInventory = true;
-		this.disjointInventoryOwners++;
-	}
-
-	/** Internal non-durable point presence only, never scans or receipts. */
-	captureDisjointInventory(
-		hashes: readonly string[],
-	): (() => boolean) | undefined {
-		this.throwIfNativeDurableTransactionMutationsFailed();
-		if (
-			!this.initialied ||
-			!this.disjointInventoryOwners ||
-			this.sharedMutationAdmissions !== this.disjointInventoryOwners ||
-			this.exclusiveMutationAdmission ||
-			this.mutationAdmissionQueue.length ||
-			hashes.some((hash) => this.hashMutationLockTails.has(hash))
-		)
-			return undefined;
-		// Existing fixed leases can only leave. Every new admission, even a
-		// queued or already-released no-op, rotates the generation synchronously.
-		const generation = this.mutationGeneration;
-		return () => {
-			this.throwIfNativeDurableTransactionMutationsFailed();
-			return this.initialied && generation === this.mutationGeneration;
-		};
 	}
 
 	private acquireMutationAdmission(exclusive: boolean): MutationAdmission {
@@ -1191,7 +1152,6 @@ export class EntryIndex<T> {
 	releaseHashMutationLocks(owner: EntryIndexHashMutationLockOwner) {
 		const state = this.getHashMutationLockOwnerState(owner);
 		state.released = true;
-		if (state.disjointInventory) this.disjointInventoryOwners--;
 		for (const lock of state.locks.values()) {
 			this.releaseHashMutationLock(lock);
 		}
@@ -2911,21 +2871,13 @@ export class EntryIndex<T> {
 		if (this.properties.nativeGraph) {
 			return this.properties.nativeGraph.graph.has(k);
 		}
-		return this.hasShallowRow(k);
-	}
-
-	/**
-	 * Membership in the same pending or indexed rows as getShallow, without
-	 * materializing metadata. A native graph vertex alone is not a row.
-	 */
-	hasShallowRow(k: string): MaybePromise<boolean> {
 		if (this.pendingIndexWrites.has(k)) {
 			return true;
 		}
-		return mapMaybePromise(
-			this.properties.index.get(toId(k), { shape: { hash: true } }),
-			(row) => row != null,
-		);
+		const result = await this.properties.index.get(toId(k), {
+			shape: { hash: true },
+		});
+		return result != null;
 	}
 
 	async hasMany(hashes: Iterable<string>) {

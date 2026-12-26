@@ -8,8 +8,6 @@ import {
 	elapsed,
 	fingerprint,
 	lifecycleWorkerArgs,
-	mapEdges,
-	optionalSize,
 	runCheckpointedCensus,
 	runJsonWorker,
 	runLifecycleScenario,
@@ -51,12 +49,11 @@ const collectState = async ({
 	newestRetainedIndex,
 	probeHash,
 	retainedProbeHash,
-	liveGids,
 }) => {
 	const log = store.docs.log;
 	const backbone = log._nativeBackbone;
 	if (!backbone) throw new Error("Lifecycle census requires a native backbone");
-	await waitForLifecycleQuiescence(log, { cleanup: false });
+	await waitForLifecycleQuiescence(log);
 	const heads = await log.log
 		.getHeads({ type: "shape", shape: { hash: true } })
 		.all();
@@ -72,8 +69,6 @@ const collectState = async ({
 	const coordinateHashes = backbone.getEntryCoordinateHashes();
 	const rangeResults = await log.replicationIndex.iterate().all();
 	const ranges = rangeResults.map((result) => normalizeRange(result.value));
-	const gidHistory = log._gidPeersHistory;
-	const cleanup = log._gidPeerHistoryCleanupState;
 	const firstDocumentId = `doc-${firstDocumentIndex}`;
 	const oldestRetainedId = `doc-${oldestRetainedIndex}`;
 	const newestRetainedId = `doc-${newestRetainedIndex}`;
@@ -154,19 +149,7 @@ const collectState = async ({
 				}),
 			),
 		),
-		gidHistoryRows: gidHistory.size,
-		gidHistoryEdges: mapEdges(gidHistory),
-		gidHistoryStaleRows: liveGids
-			? [...gidHistory.keys()].filter((gid) => !liveGids.has(gid)).length
-			: null,
-		gidHistoryUntrackedLiveRows: liveGids
-			? [...liveGids].filter((gid) => !gidHistory.has(gid)).length
-			: null,
-		knownPeerRows: optionalSize(log._entryKnownPeers),
-		knownPeerEdges: mapEdges(log._entryKnownPeers),
-		knownPeerObservedRows: optionalSize(log._entryKnownPeerObservedAt),
-		knownPeerObservedEdges: mapEdges(log._entryKnownPeerObservedAt),
-		gidCleanupHighWater: cleanup?.highWater ?? 0,
+		expectedConfirmations: log._expectedConfirmations.size,
 		...collectLifecycleDebt(log, backbone).values,
 		probe: {
 			lowerShallow: (await log.log.getShallow(probeHash)) != null,
@@ -264,25 +247,13 @@ const validateState = ({
 		"unexpectedDocumentRows",
 		"missingDocumentRows",
 		"duplicateDocumentRows",
-		"knownPeerRows",
-		"knownPeerEdges",
-		"knownPeerObservedRows",
-		"knownPeerObservedEdges",
-		"pendingGidCleanup",
+		"expectedConfirmations",
 		"pendingIHave",
 		"pendingIHaveCallbacks",
 		"pendingMaturityOwners",
 		"pendingMaturityRanges",
 		"repairRetryTimers",
-		"repairPendingModes",
-		"repairPendingPeers",
-		"repairFrontierTargets",
-		"repairFrontierActiveTargets",
-		"repairFrontierBypassKnownPeers",
-		"repairOptimisticGids",
-		"repairOptimisticPeers",
-		"appendBackfillTargets",
-		"appendBackfillRows",
+		"repairPeers",
 		"checkedPrunePendingDeletes",
 		"checkedPruneRetries",
 		"writeThroughPendingDurableWrites",
@@ -300,32 +271,6 @@ const validateState = ({
 		if (state[field] !== 0) {
 			failures.push(`${field}=${state[field]}, expected 0`);
 		}
-	}
-	if (state.gidHistoryStaleRows != null && state.gidHistoryStaleRows !== 0) {
-		failures.push(
-			`gidHistoryStaleRows=${state.gidHistoryStaleRows}, expected 0`,
-		);
-	}
-	const expectedHistoryRows = phase === "seed" ? retain : 0;
-	if (state.gidHistoryRows !== expectedHistoryRows) {
-		failures.push(
-			`gidHistoryRows=${state.gidHistoryRows}, expected ${expectedHistoryRows}`,
-		);
-	}
-	if (state.gidHistoryEdges !== expectedHistoryRows) {
-		failures.push(
-			`gidHistoryEdges=${state.gidHistoryEdges}, expected ${expectedHistoryRows}`,
-		);
-	}
-	if (state.gidCleanupHighWater > 4096) {
-		failures.push(
-			`gidCleanupHighWater=${state.gidCleanupHighWater}, exceeds the 4096 cap`,
-		);
-	}
-	if (phase === "seed" && state.gidHistoryUntrackedLiveRows !== 0) {
-		failures.push(
-			`gidHistoryUntrackedLiveRows=${state.gidHistoryUntrackedLiveRows}, expected 0`,
-		);
 	}
 	const probeShouldExist = scenario === "fresh";
 	for (const [field, exists] of Object.entries({
@@ -400,11 +345,9 @@ const seedWorker = async (options) => {
 		options,
 		storeId: STORE_ID,
 		peakRssField: "maxRssBytes",
-		work: async ({ runtime, client, store }) => {
-			const historyPeer = client.identity.publicKey.hashcode();
+		work: async ({ runtime, store }) => {
 			let probeHash;
 			let retainedProbeHash;
-			const liveGidQueue = [];
 			const appendStarted = performance.now();
 			for (let start = 0; start < count; start += options.batchSize) {
 				const end = Math.min(count, start + options.batchSize);
@@ -421,20 +364,9 @@ const seedWorker = async (options) => {
 				for (const entry of result.entries) {
 					probeHash ??= entry.hash;
 					retainedProbeHash = entry.hash;
-					store.docs.log.addPeersToGidPeerHistory(entry.meta.gid, [
-						historyPeer,
-					]);
-					liveGidQueue.push(entry.meta.gid);
-				}
-				if (liveGidQueue.length > options.retain) {
-					liveGidQueue.splice(0, liveGidQueue.length - options.retain);
 				}
 			}
 			const appendMs = elapsed(appendStarted);
-			const cleanupDrainMs = await waitForLifecycleQuiescence(store.docs.log, {
-				storage: false,
-				label: "GID-history cleanup",
-			});
 			const validationStarted = performance.now();
 			const state = await collectState({
 				store,
@@ -443,7 +375,6 @@ const seedWorker = async (options) => {
 				newestRetainedIndex,
 				probeHash,
 				retainedProbeHash,
-				liveGids: new Set(liveGidQueue),
 			});
 			const validation = validateState({
 				state,
@@ -462,7 +393,6 @@ const seedWorker = async (options) => {
 				retainedProbeHash,
 				appendMs,
 				appendOpsPerSecond: Math.round((count / appendMs) * 1000),
-				cleanupDrainMs,
 				validationMs,
 				state,
 				validation,
@@ -491,7 +421,6 @@ const reopenWorker = async (options) => {
 				newestRetainedIndex,
 				probeHash: options.probeHash,
 				retainedProbeHash: options.retainedProbeHash,
-				liveGids: null,
 			});
 			const validation = validateState({
 				state,

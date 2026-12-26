@@ -1,5 +1,6 @@
 use indexmap::{IndexMap, IndexSet};
-use js_sys::{Array, BigUint64Array, Uint8Array};
+use js_sys::{Array, BigUint64Array};
+use peerbit_wasm_allocator as _;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::btree_map::Range as BTreeMapRange;
@@ -699,23 +700,23 @@ impl RangePlanner {
             u64::try_from(self.ranges.len()).expect("range count must fit containment put order");
     }
 
-    /// Materialize owners only when full-replica expansion can actually apply;
-    /// otherwise return no rows so the caller avoids an owner-sized transfer.
-    fn full_replica_candidates_for(&self, min_replicas: usize, self_hash: &str) -> Vec<String> {
-        let candidate_count =
-            self.peer_ranges.len() + usize::from(!self.peer_ranges.contains_key(self_hash));
-        if min_replicas < candidate_count {
+    /// Every peer if there are at most `min_replicas` of them, so that each can hold
+    /// everything, and none otherwise. Without `include_strict`, peers with only
+    /// strict ranges do not count: they lead nothing outside of these.
+    fn full_replica_candidates_for(
+        &self,
+        min_replicas: usize,
+        self_hash: &str,
+        include_strict: bool,
+    ) -> Vec<String> {
+        let others = self.peer_ranges.iter().filter(|(hash, ranges)| {
+            hash.as_str() != self_hash && (include_strict || !ranges.non_strict.is_empty())
+        });
+        let mut candidates = vec![self_hash.to_string()];
+        candidates.extend(others.take(min_replicas).map(|(hash, _)| hash.clone()));
+        if candidates.len() > min_replicas {
             return Vec::new();
         }
-
-        let mut candidates = Vec::with_capacity(candidate_count);
-        candidates.push(self_hash.to_string());
-        candidates.extend(
-            self.peer_ranges
-                .keys()
-                .filter(|hash| hash.as_str() != self_hash)
-                .cloned(),
-        );
         candidates
     }
 
@@ -790,6 +791,20 @@ impl RangePlanner {
             .into_iter()
             .map(|(hash, intersecting)| LeaderSample { hash, intersecting })
             .collect()
+    }
+
+    /// Whether a range of this peer contains one of the points.
+    fn covers_any(&self, hash: &str, points: &[u64]) -> bool {
+        points.iter().any(|&point| {
+            self.visit_containment_candidates(point, |range| {
+                if range.hash == hash && range.contains(point) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .is_some()
+        })
     }
 
     pub fn contains_sample_hash(
@@ -1381,8 +1396,15 @@ fn find_leaders_with_fallback_plan(
     options: &SampleOptions,
     fallback: Option<FullReplicaPlan>,
 ) -> Vec<LeaderSample> {
-    if fallback.as_ref().is_some_and(|plan| plan.complete) {
-        return fallback.unwrap().leaders;
+    let (mut leaders, complete) =
+        fallback.map_or((Vec::new(), false), |plan| (plan.leaders, plan.complete));
+    // These lead every entry only because there are so few of them. If their ranges
+    // do not cover this one, others can lead it instead once there are more.
+    for leader in &mut leaders {
+        leader.intersecting = planner.covers_any(&leader.hash, cursors);
+    }
+    if complete {
+        return leaders;
     }
 
     let mut options = options.clone();
@@ -1391,27 +1413,12 @@ fn find_leaders_with_fallback_plan(
         .as_ref()
         .map(|peers| IndexSet::from_iter(peers.iter().cloned()));
 
-    let samples = planner.get_samples(cursors, &options);
-    let Some(fallback) = fallback else {
-        return samples;
-    };
     // Preserve existing mature global fallback owners (including strict owners),
     // adding only coordinate-selected owners omitted by the incomplete shortcut.
-    let mut leaders: IndexMap<String, bool> = fallback
-        .leaders
-        .into_iter()
-        .map(|leader| (leader.hash, leader.intersecting))
-        .collect();
-    for sample in samples {
-        leaders
-            .entry(sample.hash)
-            .and_modify(|intersecting| *intersecting |= sample.intersecting)
-            .or_insert(sample.intersecting);
-    }
+    let mut samples = planner.get_samples(cursors, &options);
+    samples.retain(|sample| leaders.iter().all(|leader| leader.hash != sample.hash));
+    leaders.extend(samples);
     leaders
-        .into_iter()
-        .map(|(hash, intersecting)| LeaderSample { hash, intersecting })
-        .collect()
 }
 
 fn get_routing_full_replica_leaders(
@@ -1654,21 +1661,6 @@ fn contains_leader_with_batch_caches(
     planner.contains_sample_hash(cursors, &options, self_hash)
 }
 
-struct RepairDispatchBatch {
-    entry_hashes: Vec<String>,
-    entry_gids: Vec<String>,
-    entry_requested_replicas: Vec<usize>,
-    current_leader_batches: Vec<Vec<String>>,
-    known_gid_peer_batches: Vec<Vec<String>>,
-    known_entry_peer_batches: Vec<Vec<String>>,
-    pending_modes: Vec<String>,
-    pending_peers_by_mode: Vec<Vec<String>>,
-    optimistic_peers_by_mode: Vec<Vec<Vec<String>>>,
-    full_replica_repair_candidates: HashSet<String>,
-    full_replica_repair_candidate_count: usize,
-    self_hash: String,
-}
-
 struct AppendDeliveryPlan {
     has_remote_recipients: bool,
     no_peer_error: bool,
@@ -1886,108 +1878,6 @@ fn receive_coordinate_plan_to_row(
     out
 }
 
-fn plan_repair_dispatch_rows(batch: RepairDispatchBatch) -> Result<Array, SharedLogError> {
-    let entry_count = batch.entry_hashes.len();
-
-    ensure_same_len(entry_count, batch.entry_gids.len(), "repair entry gid")?;
-    ensure_same_len(
-        entry_count,
-        batch.entry_requested_replicas.len(),
-        "repair entry replica",
-    )?;
-    ensure_same_len(
-        entry_count,
-        batch.current_leader_batches.len(),
-        "repair current leader",
-    )?;
-    ensure_same_len(
-        entry_count,
-        batch.known_gid_peer_batches.len(),
-        "repair known gid peer",
-    )?;
-    ensure_same_len(
-        entry_count,
-        batch.known_entry_peer_batches.len(),
-        "repair known entry peer",
-    )?;
-    ensure_same_len(
-        batch.pending_modes.len(),
-        batch.pending_peers_by_mode.len(),
-        "repair pending peer mode",
-    )?;
-    ensure_same_len(
-        batch.pending_modes.len(),
-        batch.optimistic_peers_by_mode.len(),
-        "repair optimistic mode",
-    )?;
-    for optimistic_entries in &batch.optimistic_peers_by_mode {
-        ensure_same_len(
-            entry_count,
-            optimistic_entries.len(),
-            "repair optimistic entry",
-        )?;
-    }
-
-    let has_churn = batch.pending_modes.iter().any(|mode| mode == "churn");
-    let mut planned: IndexMap<(String, String), IndexSet<String>> = IndexMap::new();
-
-    for i in 0..entry_count {
-        let hash = &batch.entry_hashes[i];
-        let current_leaders = &batch.current_leader_batches[i];
-        let known_gid_peers = &batch.known_gid_peer_batches[i];
-        let known_entry_peers = &batch.known_entry_peer_batches[i];
-
-        if has_churn {
-            for peer in current_leaders {
-                if peer == &batch.self_hash {
-                    continue;
-                }
-                add_repair_dispatch(&mut planned, "churn", peer, hash);
-            }
-        }
-
-        for (mode_index, mode) in batch.pending_modes.iter().enumerate() {
-            let optimistic_peers = &batch.optimistic_peers_by_mode[mode_index][i];
-            for peer in &batch.pending_peers_by_mode[mode_index] {
-                if !is_receipt_driven_repair_mode(mode) && contains_string(known_entry_peers, peer)
-                {
-                    continue;
-                }
-                let is_current_leader = contains_string(current_leaders, peer);
-                let was_optimistically_assigned = contains_string(optimistic_peers, peer);
-                let is_covered_by_full_replica_repair = mode == "join-authoritative"
-                    && batch.entry_requested_replicas[i]
-                        >= batch.full_replica_repair_candidate_count
-                    && batch.full_replica_repair_candidates.contains(peer.as_str());
-                let should_queue = if mode == "join-authoritative" {
-                    is_current_leader || is_covered_by_full_replica_repair
-                } else {
-                    was_optimistically_assigned
-                        || (is_current_leader && !contains_string(known_gid_peers, peer))
-                };
-
-                if should_queue {
-                    add_repair_dispatch(&mut planned, mode, peer, hash);
-                }
-            }
-        }
-    }
-
-    let out = Array::new();
-    for ((mode, target), hashes) in planned {
-        let row = Array::new();
-        row.push(&JsValue::from_str(&mode));
-        row.push(&JsValue::from_str(&target));
-        row.push(&strings_to_array(hashes.into_iter().collect()));
-        out.push(&row);
-    }
-    Ok(out)
-}
-
-fn is_receipt_driven_repair_mode(mode: &str) -> bool {
-    mode == "join-authoritative" || mode == "churn"
-}
-
 #[wasm_bindgen]
 pub struct NativeRangePlanner {
     inner: RangePlanner,
@@ -1997,8 +1887,6 @@ pub struct SharedLogStateInner {
     range_planner: RangePlanner,
     entry_coordinates: IndexMap<String, EntryCoordinateState>,
     entry_hashes_by_hash_number: BTreeMap<u64, IndexSet<String>>,
-    gid_peers: HashMap<String, IndexSet<String>>,
-    entry_known_peers: HashMap<String, IndexSet<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2039,8 +1927,6 @@ impl SharedLogStateInner {
             range_planner: RangePlanner::new(&resolution),
             entry_coordinates: IndexMap::new(),
             entry_hashes_by_hash_number: BTreeMap::new(),
-            gid_peers: HashMap::new(),
-            entry_known_peers: HashMap::new(),
         }
     }
 
@@ -2048,8 +1934,6 @@ impl SharedLogStateInner {
         self.range_planner.clear();
         self.entry_coordinates.clear();
         self.entry_hashes_by_hash_number.clear();
-        self.gid_peers.clear();
-        self.entry_known_peers.clear();
     }
 
     fn put_range(&mut self, range: ReplicationRange) {
@@ -2083,7 +1967,6 @@ impl SharedLogStateInner {
     }
 }
 
-#[wasm_bindgen]
 pub struct NativeSharedLogState {
     inner: SharedLogStateInner,
 }
@@ -2593,131 +2476,17 @@ impl NativeRangePlanner {
         Ok(strings_to_array(local_hashes))
     }
 
-    pub fn plan_repair_dispatch(
+    pub fn full_replica_candidates_for(
         &self,
-        entry_hashes: Array,
-        entry_gids: Array,
-        entry_requested_replicas: Array,
-        current_leader_batches: Array,
-        known_gid_peer_batches: Array,
-        known_entry_peer_batches: Array,
-        pending_modes: Array,
-        pending_peers_by_mode: Array,
-        optimistic_peers_by_mode: Array,
-        full_replica_repair_candidates: Array,
-        full_replica_repair_candidate_count: usize,
+        min_replicas: usize,
         self_hash: String,
-    ) -> Result<Array, JsValue> {
-        plan_repair_dispatch_rows(RepairDispatchBatch {
-            entry_hashes: strings_from_array(entry_hashes)?,
-            entry_gids: strings_from_array(entry_gids)?,
-            entry_requested_replicas: usize_from_array(entry_requested_replicas)?,
-            current_leader_batches: string_batches_from_array(
-                current_leader_batches,
-                "current leader batches",
-            )?,
-            known_gid_peer_batches: string_batches_from_array(
-                known_gid_peer_batches,
-                "known gid peer batches",
-            )?,
-            known_entry_peer_batches: string_batches_from_array(
-                known_entry_peer_batches,
-                "known entry peer batches",
-            )?,
-            pending_modes: strings_from_array(pending_modes)?,
-            pending_peers_by_mode: string_batches_from_array(
-                pending_peers_by_mode,
-                "pending peers by mode",
-            )?,
-            optimistic_peers_by_mode: string_matrix_from_array(
-                optimistic_peers_by_mode,
-                "optimistic peers by mode",
-            )?,
-            full_replica_repair_candidates: HashSet::<String>::from_iter(strings_from_array(
-                full_replica_repair_candidates,
-            )?),
-            full_replica_repair_candidate_count,
-            self_hash,
-        })
-        .map_err(JsValue::from)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_repair_dispatch_for_entries(
-        &self,
-        entry_hashes: Array,
-        entry_gids: Array,
-        entry_requested_replicas: Array,
-        entry_coordinate_batches: Array,
-        known_gid_peer_batches: Array,
-        known_entry_peer_batches: Array,
-        pending_modes: Array,
-        pending_peers_by_mode: Array,
-        optimistic_peers_by_mode: Array,
-        full_replica_repair_candidates: Array,
-        full_replica_repair_candidate_count: usize,
-        role_age_ms: f64,
-        now: String,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: String,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Array, JsValue> {
-        let entry_coordinate_batches = cursor_batches_from_array(entry_coordinate_batches)?;
-        let options = find_leader_options(role_age_ms, &now, peer_filter)?;
-        let mut prepared_options_by_replicas = HashMap::new();
-        let mut full_replica_leaders_by_replicas = HashMap::new();
-        let mut current_leader_batches = Vec::with_capacity(entry_coordinate_batches.len());
-
-        for coordinates in &entry_coordinate_batches {
-            let replicas = coordinates.len();
-            let leaders = find_leaders_with_batch_caches(
-                &self.inner,
-                coordinates,
-                replicas,
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_leaders_by_replicas,
-                expand_peer_filter,
-                &self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            );
-            current_leader_batches.push(leaders.into_iter().map(|leader| leader.hash).collect());
-        }
-
-        plan_repair_dispatch_rows(RepairDispatchBatch {
-            entry_hashes: strings_from_array(entry_hashes)?,
-            entry_gids: strings_from_array(entry_gids)?,
-            entry_requested_replicas: usize_from_array(entry_requested_replicas)?,
-            current_leader_batches,
-            known_gid_peer_batches: string_batches_from_array(
-                known_gid_peer_batches,
-                "known gid peer batches",
-            )?,
-            known_entry_peer_batches: string_batches_from_array(
-                known_entry_peer_batches,
-                "known entry peer batches",
-            )?,
-            pending_modes: strings_from_array(pending_modes)?,
-            pending_peers_by_mode: string_batches_from_array(
-                pending_peers_by_mode,
-                "pending peers by mode",
-            )?,
-            optimistic_peers_by_mode: string_matrix_from_array(
-                optimistic_peers_by_mode,
-                "optimistic peers by mode",
-            )?,
-            full_replica_repair_candidates: HashSet::<String>::from_iter(strings_from_array(
-                full_replica_repair_candidates,
-            )?),
-            full_replica_repair_candidate_count,
-            self_hash,
-        })
-        .map_err(JsValue::from)
+        include_strict: bool,
+    ) -> Array {
+        strings_to_array(self.inner.full_replica_candidates_for(
+            min_replicas,
+            &self_hash,
+            include_strict,
+        ))
     }
 
     pub fn get_grid(&self, from: String, count: usize) -> Result<Array, JsValue> {
@@ -2932,29 +2701,28 @@ pub fn commit_local_appends_for_gids_compact_core(
     Ok(facts)
 }
 
-#[wasm_bindgen]
 impl NativeSharedLogState {
-    #[wasm_bindgen(constructor)]
     pub fn new(resolution: String) -> Self {
         Self {
             inner: SharedLogStateInner::new(resolution),
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.inner.range_planner.len()
-    }
-
     pub fn clear(&mut self) {
         self.inner.clear_all();
     }
 
-    pub fn full_replica_candidates_for(&self, min_replicas: usize, self_hash: String) -> Array {
-        strings_to_array(
-            self.inner
-                .range_planner
-                .full_replica_candidates_for(min_replicas, &self_hash),
-        )
+    pub fn full_replica_candidates_for(
+        &self,
+        min_replicas: usize,
+        self_hash: String,
+        include_strict: bool,
+    ) -> Array {
+        strings_to_array(self.inner.range_planner.full_replica_candidates_for(
+            min_replicas,
+            &self_hash,
+            include_strict,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3328,66 +3096,6 @@ impl NativeSharedLogState {
         Ok(())
     }
 
-    pub fn commit_entry_coordinates_batch(
-        &mut self,
-        hashes: Array,
-        gids: Array,
-        hash_numbers: Array,
-        coordinate_batches: Array,
-        next_hash_batches: Array,
-        assigned_to_range_boundaries: Uint8Array,
-        requested_replicas: Array,
-    ) -> Result<(), JsValue> {
-        let hashes = strings_from_array(hashes)?;
-        let gids = strings_from_array(gids)?;
-        let hash_numbers = strings_from_array(hash_numbers)?;
-        let coordinate_batches = cursor_batches_from_array(coordinate_batches)?;
-        let next_hash_batches = string_batches_from_array(next_hash_batches, "next hash batch")?;
-        let requested_replicas = usize_from_array(requested_replicas)?;
-        ensure_same_len(hashes.len(), gids.len(), "coordinate commit gid")?;
-        ensure_same_len(
-            hashes.len(),
-            hash_numbers.len(),
-            "coordinate commit hash number",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            coordinate_batches.len(),
-            "coordinate commit coordinates",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            next_hash_batches.len(),
-            "coordinate commit next hashes",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            assigned_to_range_boundaries.length() as usize,
-            "coordinate commit assigned flags",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            requested_replicas.len(),
-            "coordinate commit replica counts",
-        )?;
-
-        let mut entries = Vec::with_capacity(hashes.len());
-        for index in 0..hashes.len() {
-            entries.push(EntryCoordinateCommit {
-                hash: hashes[index].clone(),
-                gid: gids[index].clone(),
-                hash_number: parse_u64(&hash_numbers[index])?,
-                coordinates: coordinate_batches[index].clone(),
-                next_hashes: next_hash_batches[index].clone(),
-                assigned_to_range_boundary: assigned_to_range_boundaries.get_index(index as u32)
-                    != 0,
-                requested_replicas: requested_replicas[index],
-            });
-        }
-        self.commit_entry_coordinates_batch_core(entries);
-        Ok(())
-    }
-
     pub fn count_entry_coordinates_in_ranges(
         &self,
         start1: Array,
@@ -3437,126 +3145,6 @@ impl NativeSharedLogState {
     pub fn clear_entry_coordinates(&mut self) {
         self.inner.entry_coordinates.clear();
         self.inner.entry_hashes_by_hash_number.clear();
-    }
-
-    pub fn add_gid_peers(
-        &mut self,
-        gid: String,
-        peers: Array,
-        reset: bool,
-    ) -> Result<usize, JsValue> {
-        let entry = self.inner.gid_peers.entry(gid).or_default();
-        if reset {
-            entry.clear();
-        }
-        for peer in strings_from_array(peers)? {
-            entry.insert(peer);
-        }
-        Ok(entry.len())
-    }
-
-    pub fn remove_gid_peer(&mut self, peer: &str, gid: JsValue) -> Result<(), JsValue> {
-        if gid.is_undefined() || gid.is_null() {
-            let empty_gids: Vec<String> = self
-                .inner
-                .gid_peers
-                .iter_mut()
-                .filter_map(|(gid, peers)| {
-                    peers.shift_remove(peer);
-                    if peers.is_empty() {
-                        Some(gid.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for gid in empty_gids {
-                self.inner.gid_peers.remove(&gid);
-            }
-            return Ok(());
-        }
-
-        let Some(gid) = gid.as_string() else {
-            return Err(SharedLogError::ExpectedOptionalGidString.into());
-        };
-        if let Some(peers) = self.inner.gid_peers.get_mut(&gid) {
-            peers.shift_remove(peer);
-            if peers.is_empty() {
-                self.inner.gid_peers.remove(&gid);
-            }
-        }
-        Ok(())
-    }
-
-    pub fn remove_gid_peers(&mut self, peer: &str, gids: Array) -> Result<(), JsValue> {
-        let gids = strings_from_array(gids)?;
-        self.remove_gid_peers_core(peer, &gids);
-        Ok(())
-    }
-
-    pub fn delete_gid_peers(&mut self, gid: &str) -> bool {
-        self.inner.gid_peers.remove(gid).is_some()
-    }
-
-    pub fn clear_gid_peers(&mut self) {
-        self.inner.gid_peers.clear();
-    }
-
-    pub fn mark_entries_known_by_peer(
-        &mut self,
-        hashes: Array,
-        peer: String,
-    ) -> Result<(), JsValue> {
-        for hash in strings_from_array(hashes)? {
-            self.inner
-                .entry_known_peers
-                .entry(hash)
-                .or_default()
-                .insert(peer.clone());
-        }
-        Ok(())
-    }
-
-    pub fn remove_entries_known_by_peer(
-        &mut self,
-        hashes: Array,
-        peer: &str,
-    ) -> Result<(), JsValue> {
-        if self.inner.entry_known_peers.is_empty() {
-            return Ok(());
-        }
-        for hash in strings_from_array(hashes)? {
-            if let Some(peers) = self.inner.entry_known_peers.get_mut(&hash) {
-                peers.shift_remove(peer);
-                if peers.is_empty() {
-                    self.inner.entry_known_peers.remove(&hash);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn remove_peer_from_entry_known_peers(&mut self, peer: &str) {
-        let empty_hashes: Vec<String> = self
-            .inner
-            .entry_known_peers
-            .iter_mut()
-            .filter_map(|(hash, peers)| {
-                peers.shift_remove(peer);
-                if peers.is_empty() {
-                    Some(hash.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for hash in empty_hashes {
-            self.inner.entry_known_peers.remove(&hash);
-        }
-    }
-
-    pub fn clear_entry_known_peers(&mut self) {
-        self.inner.entry_known_peers.clear();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3710,75 +3298,6 @@ impl NativeSharedLogState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn plan_local_append_for_gid(
-        &mut self,
-        entry_hash: String,
-        gid: String,
-        entry_hash_number: String,
-        next_hashes: Array,
-        replicas: usize,
-        role_age_ms: f64,
-        now: String,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: String,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Array, JsValue> {
-        let entry_hash_number = parse_u64(&entry_hash_number)?;
-        let next_hashes = strings_from_array(next_hashes)?;
-        let coordinates = self.inner.range_planner.get_gid_coordinates(&gid, replicas);
-        let options = find_leader_options(role_age_ms, &now, peer_filter)?;
-        let leaders = self.inner.range_planner.find_leaders(
-            &coordinates,
-            replicas,
-            &options,
-            expand_peer_filter,
-            &self_hash,
-            include_self,
-            full_replica_fallback,
-            include_strict_full_replica,
-        );
-        let is_leader = leaders.iter().any(|leader| leader.hash == self_hash);
-        let assigned_to_range_boundary = should_assign_to_range_boundary(&leaders, replicas);
-        let coordinate_plan_row = append_coordinate_plan_to_row(
-            &entry_hash,
-            entry_hash_number,
-            &gid,
-            coordinates.clone(),
-            assigned_to_range_boundary,
-            replicas,
-            self.inner.range_planner.resolution,
-        );
-
-        self.inner.put_entry_coordinate_state(
-            entry_hash.clone(),
-            EntryCoordinateState {
-                gid: gid.clone(),
-                hash_number: entry_hash_number,
-                coordinates: coordinates.clone(),
-                assigned_to_range_boundary,
-                requested_replicas: replicas,
-            },
-        );
-        for next_hash in next_hashes {
-            self.inner.delete_entry_coordinate_state(&next_hash);
-        }
-
-        let out = Array::new();
-        out.push(&numbers_to_rows(
-            coordinates,
-            self.inner.range_planner.resolution,
-        ));
-        out.push(&samples_to_rows(leaders));
-        out.push(&JsValue::from_bool(is_leader));
-        out.push(&JsValue::from_bool(assigned_to_range_boundary));
-        out.push(&coordinate_plan_row);
-        Ok(out)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn plan_local_append_for_gid_compact(
         &mut self,
         entry_hash: String,
@@ -3925,45 +3444,6 @@ impl NativeSharedLogState {
         out.push(&JsValue::from_bool(assigned_to_range_boundary));
         out.push(&coordinate_plan_row);
         Ok(out)
-    }
-
-    pub fn plan_append_leaders_for_delivery(
-        &self,
-        leaders: Array,
-        full_replica_candidates: Array,
-        min_replicas: usize,
-    ) -> Result<Array, JsValue> {
-        Ok(samples_to_rows(expand_append_leaders(
-            leader_samples_from_rows(leaders)?,
-            strings_from_array(full_replica_candidates)?,
-            min_replicas,
-        )))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_append_delivery(
-        &self,
-        leaders: Array,
-        fallback_recipients: Array,
-        min_replicas: usize,
-        self_hash: String,
-        is_leader: bool,
-        delivery_enabled: bool,
-        reliability_ack: bool,
-        min_acks: JsValue,
-        require_recipients: bool,
-    ) -> Result<Array, JsValue> {
-        Ok(append_delivery_plan_to_row(plan_append_delivery(
-            leader_samples_from_rows(leaders)?,
-            strings_from_array(fallback_recipients)?,
-            min_replicas,
-            self_hash,
-            is_leader,
-            delivery_enabled,
-            reliability_ack,
-            optional_usize(min_acks)?,
-            require_recipients,
-        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4267,234 +3747,6 @@ impl NativeSharedLogState {
 
         Ok(out)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_repair_dispatch_for_entries(
-        &self,
-        entry_hashes: Array,
-        entry_gids: Array,
-        entry_requested_replicas: Array,
-        entry_coordinate_batches: Array,
-        pending_modes: Array,
-        pending_peers_by_mode: Array,
-        optimistic_peers_by_mode: Array,
-        full_replica_repair_candidates: Array,
-        full_replica_repair_candidate_count: usize,
-        role_age_ms: f64,
-        now: String,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: String,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Array, JsValue> {
-        let entry_hashes = strings_from_array(entry_hashes)?;
-        let entry_gids = strings_from_array(entry_gids)?;
-        let entry_coordinate_batches = cursor_batches_from_array(entry_coordinate_batches)?;
-        let options = find_leader_options(role_age_ms, &now, peer_filter)?;
-        let mut prepared_options_by_replicas = HashMap::new();
-        let mut full_replica_leaders_by_replicas = HashMap::new();
-        let mut current_leader_batches = Vec::with_capacity(entry_coordinate_batches.len());
-
-        for coordinates in &entry_coordinate_batches {
-            let replicas = coordinates.len();
-            let leaders = find_leaders_with_batch_caches(
-                &self.inner.range_planner,
-                coordinates,
-                replicas,
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_leaders_by_replicas,
-                expand_peer_filter,
-                &self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            );
-            current_leader_batches.push(leaders.into_iter().map(|leader| leader.hash).collect());
-        }
-
-        let known_gid_peer_batches = entry_gids
-            .iter()
-            .map(|gid| {
-                self.inner
-                    .gid_peers
-                    .get(gid)
-                    .map(index_set_to_vec)
-                    .unwrap_or_default()
-            })
-            .collect();
-        let known_entry_peer_batches = entry_hashes
-            .iter()
-            .map(|hash| {
-                self.inner
-                    .entry_known_peers
-                    .get(hash)
-                    .map(index_set_to_vec)
-                    .unwrap_or_default()
-            })
-            .collect();
-
-        plan_repair_dispatch_rows(RepairDispatchBatch {
-            entry_hashes,
-            entry_gids,
-            entry_requested_replicas: usize_from_array(entry_requested_replicas)?,
-            current_leader_batches,
-            known_gid_peer_batches,
-            known_entry_peer_batches,
-            pending_modes: strings_from_array(pending_modes)?,
-            pending_peers_by_mode: string_batches_from_array(
-                pending_peers_by_mode,
-                "pending peers by mode",
-            )?,
-            optimistic_peers_by_mode: string_matrix_from_array(
-                optimistic_peers_by_mode,
-                "optimistic peers by mode",
-            )?,
-            full_replica_repair_candidates: HashSet::<String>::from_iter(strings_from_array(
-                full_replica_repair_candidates,
-            )?),
-            full_replica_repair_candidate_count,
-            self_hash,
-        })
-        .map_err(JsValue::from)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_repair_dispatch_for_resident_entries(
-        &self,
-        pending_modes: Array,
-        pending_peers_by_mode: Array,
-        optimistic_gids_by_mode: Array,
-        optimistic_peers_by_gid_by_mode: Array,
-        full_replica_repair_candidates: Array,
-        full_replica_repair_candidate_count: usize,
-        role_age_ms: f64,
-        now: String,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: String,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Array, JsValue> {
-        let pending_modes = strings_from_array(pending_modes)?;
-        let pending_peers_by_mode =
-            string_batches_from_array(pending_peers_by_mode, "pending peers by mode")?;
-        let optimistic_gids_by_mode =
-            string_batches_from_array(optimistic_gids_by_mode, "optimistic gids by mode")?;
-        let optimistic_peers_by_gid_by_mode =
-            string_matrix_from_array(optimistic_peers_by_gid_by_mode, "optimistic peers by gid")?;
-        ensure_same_len(
-            pending_modes.len(),
-            pending_peers_by_mode.len(),
-            "resident repair pending mode",
-        )?;
-        ensure_same_len(
-            pending_modes.len(),
-            optimistic_gids_by_mode.len(),
-            "resident repair optimistic gid mode",
-        )?;
-        ensure_same_len(
-            pending_modes.len(),
-            optimistic_peers_by_gid_by_mode.len(),
-            "resident repair optimistic peer mode",
-        )?;
-
-        let options = find_leader_options(role_age_ms, &now, peer_filter)?;
-        let mut prepared_options_by_replicas = HashMap::new();
-        let mut full_replica_leaders_by_replicas = HashMap::new();
-        let entry_count = self.inner.entry_coordinates.len();
-        let mut entry_hashes = Vec::with_capacity(entry_count);
-        let mut entry_gids = Vec::with_capacity(entry_count);
-        let mut entry_requested_replicas = Vec::with_capacity(entry_count);
-        let mut current_leader_batches = Vec::with_capacity(entry_count);
-        let mut known_gid_peer_batches = Vec::with_capacity(entry_count);
-        let mut known_entry_peer_batches = Vec::with_capacity(entry_count);
-        let mut optimistic_by_gid_by_mode = Vec::with_capacity(pending_modes.len());
-
-        for (mode_index, gids) in optimistic_gids_by_mode.iter().enumerate() {
-            let peer_batches = &optimistic_peers_by_gid_by_mode[mode_index];
-            ensure_same_len(
-                gids.len(),
-                peer_batches.len(),
-                "resident repair optimistic gid peer",
-            )?;
-            optimistic_by_gid_by_mode.push(
-                gids.iter()
-                    .cloned()
-                    .zip(peer_batches.iter().cloned())
-                    .collect::<HashMap<_, _>>(),
-            );
-        }
-
-        let mut optimistic_peers_by_mode: Vec<Vec<Vec<String>>> = pending_modes
-            .iter()
-            .map(|_| Vec::with_capacity(entry_count))
-            .collect();
-
-        for (hash, entry) in &self.inner.entry_coordinates {
-            entry_hashes.push(hash.clone());
-            entry_gids.push(entry.gid.clone());
-            entry_requested_replicas.push(entry.requested_replicas);
-
-            let leaders = find_leaders_with_batch_caches(
-                &self.inner.range_planner,
-                &entry.coordinates,
-                entry.coordinates.len(),
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_leaders_by_replicas,
-                expand_peer_filter,
-                &self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            );
-            current_leader_batches.push(leaders.into_iter().map(|leader| leader.hash).collect());
-            known_gid_peer_batches.push(
-                self.inner
-                    .gid_peers
-                    .get(&entry.gid)
-                    .map(index_set_to_vec)
-                    .unwrap_or_default(),
-            );
-            known_entry_peer_batches.push(
-                self.inner
-                    .entry_known_peers
-                    .get(hash)
-                    .map(index_set_to_vec)
-                    .unwrap_or_default(),
-            );
-            for (mode_index, optimistic_by_gid) in optimistic_by_gid_by_mode.iter().enumerate() {
-                optimistic_peers_by_mode[mode_index].push(
-                    optimistic_by_gid
-                        .get(&entry.gid)
-                        .cloned()
-                        .unwrap_or_default(),
-                );
-            }
-        }
-
-        plan_repair_dispatch_rows(RepairDispatchBatch {
-            entry_hashes,
-            entry_gids,
-            entry_requested_replicas,
-            current_leader_batches,
-            known_gid_peer_batches,
-            known_entry_peer_batches,
-            pending_modes,
-            pending_peers_by_mode,
-            optimistic_peers_by_mode,
-            full_replica_repair_candidates: HashSet::<String>::from_iter(strings_from_array(
-                full_replica_repair_candidates,
-            )?),
-            full_replica_repair_candidate_count,
-            self_hash,
-        })
-        .map_err(JsValue::from)
-    }
 }
 
 impl Default for NativeRangePlanner {
@@ -4517,10 +3769,6 @@ impl NativeSharedLogState {
             .map(|entry| entry.requested_replicas)
     }
 
-    pub fn gid_peer_history_empty_core(&self) -> bool {
-        self.inner.gid_peers.is_empty()
-    }
-
     pub fn put_entry_coordinates_core(
         &mut self,
         hash: String,
@@ -4540,48 +3788,6 @@ impl NativeSharedLogState {
                 requested_replicas,
             },
         );
-    }
-
-    pub fn remove_gid_peers_core(&mut self, peer: &str, gids: &[String]) {
-        if self.inner.gid_peers.is_empty() {
-            return;
-        }
-        for gid in gids {
-            if let Some(peers) = self.inner.gid_peers.get_mut(gid) {
-                peers.shift_remove(peer);
-                if peers.is_empty() {
-                    self.inner.gid_peers.remove(gid);
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn full_replica_self_leader_for_replicas(
-        &self,
-        replicas: usize,
-        role_age_ms: f64,
-        now: &str,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: &str,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Option<bool>, SharedLogError> {
-        let options = find_leader_options(role_age_ms, now, peer_filter)?;
-        Ok(full_replica_self_leader_with_batch_caches(
-            &self.inner.range_planner,
-            replicas,
-            &options,
-            &mut HashMap::new(),
-            &mut HashMap::new(),
-            expand_peer_filter,
-            self_hash,
-            include_self,
-            full_replica_fallback,
-            include_strict_full_replica,
-        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4665,61 +3871,6 @@ impl NativeSharedLogState {
 
         Ok(true)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn local_leader_flags_for_gids_batch(
-        &self,
-        gids: &[String],
-        replica_counts: &[usize],
-        role_age_ms: f64,
-        now: &str,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: &str,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Vec<bool>, SharedLogError> {
-        ensure_same_len(gids.len(), replica_counts.len(), "gid leader batch")?;
-        let options = find_leader_options(role_age_ms, now, peer_filter)?;
-        let mut prepared_options_by_replicas = HashMap::new();
-        let mut full_replica_self_leader_by_replicas = HashMap::new();
-        let mut out = Vec::with_capacity(gids.len());
-
-        for (gid, replicas) in gids.iter().zip(replica_counts.iter().copied()) {
-            if let Some(is_local_leader) = full_replica_self_leader_with_batch_caches(
-                &self.inner.range_planner,
-                replicas,
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_self_leader_by_replicas,
-                expand_peer_filter,
-                self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            ) {
-                out.push(is_local_leader);
-                continue;
-            }
-            let coordinates = self.inner.range_planner.get_gid_coordinates(gid, replicas);
-            out.push(contains_leader_with_batch_caches(
-                &self.inner.range_planner,
-                &coordinates,
-                replicas,
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_self_leader_by_replicas,
-                expand_peer_filter,
-                self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            ));
-        }
-
-        Ok(out)
-    }
 }
 
 fn role_age_ms_from_f64(value: f64) -> u64 {
@@ -4770,20 +3921,6 @@ fn string_batches_from_array(
             return Err(SharedLogError::Expected(label));
         }
         out.push(strings_from_array(Array::from(&value))?);
-    }
-    Ok(out)
-}
-
-fn string_matrix_from_array(
-    values: Array,
-    label: &'static str,
-) -> Result<Vec<Vec<Vec<String>>>, SharedLogError> {
-    let mut out = Vec::with_capacity(values.length() as usize);
-    for value in values.iter() {
-        if !Array::is_array(&value) {
-            return Err(SharedLogError::Expected(label));
-        }
-        out.push(string_batches_from_array(Array::from(&value), label)?);
     }
     Ok(out)
 }
@@ -4848,28 +3985,8 @@ fn ensure_same_len(left: usize, right: usize, label: &'static str) -> Result<(),
     }
 }
 
-fn add_repair_dispatch(
-    planned: &mut IndexMap<(String, String), IndexSet<String>>,
-    mode: &str,
-    target: &str,
-    hash: &str,
-) {
-    planned
-        .entry((mode.to_string(), target.to_string()))
-        .or_default()
-        .insert(hash.to_string());
-}
-
-fn contains_string(values: &[String], target: &str) -> bool {
-    values.iter().any(|value| value == target)
-}
-
 fn should_assign_to_range_boundary(leaders: &[LeaderSample], min_replicas: usize) -> bool {
     leaders.len() < min_replicas || leaders.iter().any(|leader| !leader.intersecting)
-}
-
-fn index_set_to_vec(values: &IndexSet<String>) -> Vec<String> {
-    values.iter().cloned().collect()
 }
 
 fn optional_string_set(value: JsValue) -> Result<Option<Vec<String>>, SharedLogError> {
@@ -4888,24 +4005,6 @@ fn strings_to_array(values: Vec<String>) -> Array {
         out.push(&JsValue::from_str(&value));
     }
     out
-}
-
-fn leader_samples_from_rows(rows: Array) -> Result<Vec<LeaderSample>, SharedLogError> {
-    let mut out = Vec::with_capacity(rows.length() as usize);
-    for row in rows.iter() {
-        if !Array::is_array(&row) {
-            return Err(SharedLogError::ExpectedLeaderSampleRow);
-        }
-        let row = Array::from(&row);
-        let Some(hash) = row.get(0).as_string() else {
-            return Err(SharedLogError::ExpectedLeaderHashString);
-        };
-        let Some(intersecting) = row.get(1).as_bool() else {
-            return Err(SharedLogError::ExpectedLeaderIntersectingBool);
-        };
-        out.push(LeaderSample { hash, intersecting });
-    }
-    Ok(out)
 }
 
 fn number_to_row(value: u64, resolution: Resolution) -> JsValue {
@@ -6078,7 +5177,7 @@ mod tests {
         ));
 
         assert!(planner
-            .full_replica_candidates_for(2, "peer-self")
+            .full_replica_candidates_for(2, "peer-self", true)
             .is_empty());
     }
 
@@ -6107,9 +5206,15 @@ mod tests {
         ));
 
         assert_eq!(
-            planner.full_replica_candidates_for(3, "peer-self"),
+            planner.full_replica_candidates_for(3, "peer-self", true),
             vec!["peer-self", "peer-a", "peer-b"]
         );
+        for min_replicas in [2, 3] {
+            assert_eq!(
+                planner.full_replica_candidates_for(min_replicas, "peer-self", false),
+                vec!["peer-self", "peer-a"]
+            );
+        }
     }
 
     #[test]
@@ -6127,11 +5232,11 @@ mod tests {
 
         assert!(planner.delete("a-1"));
         assert!(planner
-            .full_replica_candidates_for(2, "peer-self")
+            .full_replica_candidates_for(2, "peer-self", true)
             .is_empty());
         assert!(planner.delete("a-2"));
         assert_eq!(
-            planner.full_replica_candidates_for(2, "peer-self"),
+            planner.full_replica_candidates_for(2, "peer-self", true),
             vec!["peer-self", "peer-b"]
         );
 
@@ -6139,7 +5244,7 @@ mod tests {
             "b", "peer-c", 0, 20, 30, 20, 30, 10, 0,
         ));
         assert_eq!(
-            planner.full_replica_candidates_for(2, "peer-self"),
+            planner.full_replica_candidates_for(2, "peer-self", true),
             vec!["peer-self", "peer-c"]
         );
     }
@@ -6286,6 +5391,40 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn few_leaders_only_intersect_what_their_ranges_cover() {
+        let mut planner = RangePlanner::new("u32");
+        planner.put(ReplicationRange::new(
+            "a", "peer-a", 0, 10, 20, 10, 20, 10, 0,
+        ));
+        planner.put(ReplicationRange::new(
+            "b", "peer-b", 0, 30, 40, 30, 40, 10, 0,
+        ));
+        for (points, expected) in [
+            ([15, 35], [true, true]),
+            ([15, 25], [true, false]),
+            ([25, 50], [false, false]),
+        ] {
+            let options = SampleOptions {
+                now: 1_000,
+                ..Default::default()
+            };
+            let leaders =
+                planner.find_leaders(&points, 2, &options, true, "peer-a", true, true, true);
+            assert_eq!(
+                leaders,
+                ["peer-a", "peer-b"]
+                    .into_iter()
+                    .zip(expected)
+                    .map(|(hash, intersecting)| LeaderSample {
+                        hash: hash.to_string(),
+                        intersecting,
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
     }
 
     #[test]
@@ -6518,7 +5657,7 @@ mod tests {
         assert_eq!(leaders.len(), 2);
         assert_eq!(leaders[0].hash, "peer-a");
         assert_eq!(leaders[1].hash, "peer-b");
-        assert!(leaders.iter().all(|leader| leader.intersecting));
+        assert!(leaders.iter().all(|leader| !leader.intersecting));
     }
 
     #[test]
@@ -6619,10 +5758,10 @@ mod tests {
             for include_strict in [false, true] {
                 let mut expected = Vec::new();
                 if include_strict {
-                    // Preserve the existing underfilled global fallback, including its flag.
+                    // Preserve the existing underfilled global fallback.
                     expected.push(LeaderSample {
                         hash: "a".to_string(),
-                        intersecting: true,
+                        intersecting: false,
                     });
                 }
                 if intersecting {
@@ -6730,7 +5869,7 @@ mod tests {
             vec![
                 LeaderSample {
                     hash: "a".to_string(),
-                    intersecting: true
+                    intersecting: false
                 },
                 LeaderSample {
                     hash: "b".to_string(),
@@ -7033,10 +6172,6 @@ mod tests {
         assert_eq!(
             SharedLogError::ExpectedStringArray.to_string(),
             "Expected string array"
-        );
-        assert_eq!(
-            SharedLogError::ExpectedOptionalGidString.to_string(),
-            "Expected optional gid string"
         );
         assert_eq!(
             SharedLogError::ExpectedLeaderIntersectingBool.to_string(),

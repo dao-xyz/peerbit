@@ -232,8 +232,7 @@ describe("current head coordinate repair", () => {
 				deletion = track(index.delete(deleted.hash));
 				return deletion;
 			};
-			const nativeCoordinates =
-				shared._nativeBackbone ?? shared._nativeSharedLogState;
+			const nativeCoordinates = shared._nativeBackbone;
 			if (nativeCoordinates) {
 				const list =
 					nativeCoordinates.getEntryCoordinateHashes.bind(nativeCoordinates);
@@ -335,8 +334,9 @@ describe("current head coordinate repair", () => {
 		await persistStaleCoordinate(shared, parent);
 		await index.withExclusiveMutationRecovery(async (owner) => {
 			shared.hydrateNativeCoordinateStateFromBackbone(shared._nativeBackbone);
-			expect(shared._residentEntryCoordinatesByHash.get(parent.hash).metaBytes)
-				.to.have.length(0);
+			expect(
+				shared._residentEntryCoordinatesByHash.get(parent.hash).metaBytes,
+			).to.have.length(0);
 			await shared.reconcileNativeCoordinatesWithLowerCommitMarkers(owner);
 		});
 		expect(await coordinate(shared, parent.hash)).to.equal(undefined);

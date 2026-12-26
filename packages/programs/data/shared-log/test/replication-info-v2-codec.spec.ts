@@ -4,8 +4,8 @@ import { TestSession } from "@peerbit/test-utils";
 import { expect } from "chai";
 import sinon from "sinon";
 import {
-	SYNC_CAPABILITY_ENTRY_INVENTORY,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
+	SYNC_CAPABILITY_REPAIR,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_DECODE,
@@ -305,7 +305,7 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 		expect(SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY).to.equal(8);
 		expect(SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM).to.equal(16);
 		expect(SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM).to.equal(64);
-		expect(SYNC_CAPABILITY_ENTRY_INVENTORY).to.equal(128);
+		expect(SYNC_CAPABILITY_REPAIR).to.equal(4096);
 		expect(hex(new SyncCapabilitiesMessage())).to.equal("00000a01000000");
 		expect(
 			hex(
@@ -427,9 +427,9 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 			expect(
 				capability!.capabilities & SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 			).to.equal(SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM);
-			expect(
-				capability!.capabilities & SYNC_CAPABILITY_ENTRY_INVENTORY,
-			).to.equal(SYNC_CAPABILITY_ENTRY_INVENTORY);
+			expect(capability!.capabilities & SYNC_CAPABILITY_REPAIR).to.equal(
+				SYNC_CAPABILITY_REPAIR,
+			);
 			// Missing a signed remote binding requires one reciprocal recovery hint.
 			// It is not a steady capability, and no other unknown flags are allowed.
 			expect(advertise.firstCall.args[0].requestRemoteFullRearm).to.be.true;
@@ -440,7 +440,7 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 						SYNC_CAPABILITY_REPLICATION_INFO_V2_SEND |
 						SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY |
 						SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM |
-						SYNC_CAPABILITY_ENTRY_INVENTORY |
+						SYNC_CAPABILITY_REPAIR |
 						SYNC_CAPABILITY_RAW_EXCHANGE_HEADS
 					),
 			).to.equal(SYNC_CAPABILITY_REPLICATION_INFO_V2_REARM);
@@ -493,9 +493,6 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 		log._peerSessions.unblockReplicationInfo(remoteHash);
 		log._peerSessions.markOpen(remoteHash, peerSession);
 
-		const synchronizer = sinon
-			.stub(log.syncronizer, "onMessage")
-			.resolves(false);
 		const activity = sinon.spy(log._liveness, "markReplicatorActivity");
 		const add = sinon.spy(log, "addReplicationRange");
 		const remove = sinon.spy(log, "removeReplicationRanges");
@@ -527,7 +524,6 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 				} as any);
 			}
 
-			expect(synchronizer.notCalled).to.be.true;
 			expect(activity.notCalled).to.be.true;
 			expect(add.notCalled).to.be.true;
 			expect(remove.notCalled).to.be.true;
@@ -539,7 +535,6 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 				await db.log.replicationIndex.count({ query: { hash: remoteHash } }),
 			).to.equal(0);
 		} finally {
-			synchronizer.restore();
 			activity.restore();
 			add.restore();
 			remove.restore();

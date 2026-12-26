@@ -120,7 +120,7 @@ describe("isLeader maturity routing", () => {
 					includeStrict,
 				);
 				const expected = new Map<string, { intersecting: boolean }>();
-				if (includeStrict) expected.set("strict", { intersecting: true });
+				if (includeStrict) expected.set("strict", { intersecting: false });
 				if (intersects) expected.set("young", { intersecting: true });
 				expect(await route([50, 75])).to.deep.equal(expected);
 			});
@@ -153,7 +153,7 @@ describe("isLeader maturity routing", () => {
 		expect(await route([10])).to.deep.equal(expected);
 	});
 
-	it("preserves fallback ownership flags and order while adding a young coordinate owner", async () => {
+	it("preserves fallback owners and their order while adding a young coordinate owner", async () => {
 		const { route, sample } = await fixture([
 			{ hash: "mature", timestamp: 0n, offset: 10, width: 10 },
 			{ hash: "young", timestamp: 950n, offset: 40, width: 20 },
@@ -163,7 +163,7 @@ describe("isLeader maturity routing", () => {
 		});
 		const actual = await route([50, 75]);
 		expect([...actual]).to.deep.equal([
-			["mature", { intersecting: true }],
+			["mature", { intersecting: false }],
 			["young", { intersecting: true }],
 		]);
 	});
@@ -176,9 +176,9 @@ describe("isLeader maturity routing", () => {
 				youngFirst ? [young, mature] : [mature, young],
 			);
 			const expected = new Map([["same-owner", { intersecting: true }]]);
-			expect(await log.findFullReplicaLeaderPlan(1, 100, filter)).to.deep.equal(
-				{ leaders: expected, complete: true },
-			);
+			expect(
+				await log.findFullReplicaLeaderPlan([10], 100, filter),
+			).to.deep.equal({ leaders: expected, complete: true });
 			expect(await route([10])).to.deep.equal(expected);
 		});
 	}
@@ -192,7 +192,9 @@ describe("isLeader maturity routing", () => {
 			new Set(["mature"]),
 		);
 		const expected = new Map([["mature", { intersecting: true }]]);
-		expect(await log.findFullReplicaLeaderPlan(1, 100, filter)).to.deep.equal({
+		expect(
+			await log.findFullReplicaLeaderPlan([10], 100, filter),
+		).to.deep.equal({
 			leaders: expected,
 			complete: true,
 		});

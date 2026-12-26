@@ -53,15 +53,6 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 
 	private indexByArr!: string[];
 	private properties!: types.IndexEngineInitProperties<T, NestedType>;
-	private keyScanGeneration: symbol | undefined;
-	// Do not reset at init/start: an older asynchronous delete may still settle.
-	private keyScanMutations = 0;
-
-	private beginKeyMutation() {
-		// Allocate a new token only when a scan starts, not on every write.
-		this.keyScanGeneration = undefined;
-		this.keyScanMutations++;
-	}
 
 	private closedIterator<
 		S extends types.Shape | undefined,
@@ -86,30 +77,25 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 	}
 
 	init(properties: types.IndexEngineInitProperties<T, NestedType>) {
-		this.beginKeyMutation();
-		try {
-			this.properties = properties;
-			this._index = new Map();
-			if (properties.indexBy) {
-				this.indexByArr = Array.isArray(properties.indexBy)
-					? properties.indexBy
-					: [properties.indexBy];
-			} else {
-				const indexBy = types.getIdProperty(properties.schema);
+		this.properties = properties;
+		this._index = new Map();
+		if (properties.indexBy) {
+			this.indexByArr = Array.isArray(properties.indexBy)
+				? properties.indexBy
+				: [properties.indexBy];
+		} else {
+			const indexBy = types.getIdProperty(properties.schema);
 
-				if (!indexBy) {
-					throw new Error(
-						"No indexBy property defined nor schema has a property decorated with `id({ type: '...' })`",
-					);
-				}
-
-				this.indexByArr = indexBy;
+			if (!indexBy) {
+				throw new Error(
+					"No indexBy property defined nor schema has a property decorated with `id({ type: '...' })`",
+				);
 			}
 
-			return this;
-		} finally {
-			this.keyScanMutations--;
+			this.indexByArr = indexBy;
 		}
+
+		return this;
 	}
 
 	async get(
@@ -130,29 +116,23 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 		};
 	}
 
+	getMany(ids: types.IdKey[]) {
+		return Promise.all(ids.map((id) => this.get(id)));
+	}
+
 	put(value: T, id?: types.IdKey, _options?: { replace?: boolean }): void {
 		if (this.isClosing()) {
 			return;
 		}
 		this.assertOpen();
-		this.beginKeyMutation();
-		try {
-			id = id ?? types.toId(types.extractFieldValue(value, this.indexByArr));
-			this._index.set(id.primitive, { id, value });
-		} finally {
-			this.keyScanMutations--;
-		}
+		id = id ?? types.toId(types.extractFieldValue(value, this.indexByArr));
+		this._index.set(id.primitive, { id, value });
 	}
 
 	putBatch(values: T[]): void {
-		this.beginKeyMutation();
-		try {
-			for (const value of values) {
-				const id = types.toId(types.extractFieldValue(value, this.indexByArr));
-				this._index.set(id.primitive, { id, value });
-			}
-		} finally {
-			this.keyScanMutations--;
+		for (const value of values) {
+			const id = types.toId(types.extractFieldValue(value, this.indexByArr));
+			this._index.set(id.primitive, { id, value });
 		}
 	}
 
@@ -161,109 +141,33 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 			return [];
 		}
 		this.assertOpen();
-		// Reserve before asynchronous predicates, including across stop/start.
-		this.beginKeyMutation();
-		try {
-			const rows = this._index;
-			const queryCoerced = types.toQuery(query.query);
-			let deleted: types.IdKey[] = [];
-			for (const doc of await this.queryAll(query)) {
-				// A put can replace a row while the predicates are awaited. Delete a
-				// row only while it is the stored value the predicates matched, with
-				// no await between that check and the delete, and match a
-				// replacement again. `init` replaces the whole map, and a delete that
-				// spans it still removes by key, as before.
-				let matched = doc;
-				while (true) {
-					const current = this._index.get(matched.id.primitive);
-					if (!current) {
-						break;
-					}
-					if (current === matched || this._index !== rows) {
-						this._index.delete(current.id.primitive);
-						deleted.push(current.id);
-						break;
-					}
-					if (!(await this.matchesQuery(queryCoerced, current))) {
-						break;
-					}
-					matched = current;
+		const rows = this._index;
+		const queryCoerced = types.toQuery(query.query);
+		let deleted: types.IdKey[] = [];
+		for (const doc of await this.queryAll(query)) {
+			// A put can replace a row while the predicates are awaited. Delete a
+			// row only while it is the stored value the predicates matched, with
+			// no await between that check and the delete, and match a
+			// replacement again. `init` replaces the whole map, and a delete that
+			// spans it still removes by key, as before.
+			let matched = doc;
+			while (true) {
+				const current = this._index.get(matched.id.primitive);
+				if (!current) {
+					break;
 				}
+				if (current === matched || this._index !== rows) {
+					this._index.delete(current.id.primitive);
+					deleted.push(current.id);
+					break;
+				}
+				if (!(await this.matchesQuery(queryCoerced, current))) {
+					break;
+				}
+				matched = current;
 			}
-			return deleted;
-		} finally {
-			this.keyScanMutations--;
 		}
-	}
-
-	scanKeyPrimitives({
-		pageSize,
-		signal,
-	}: types.IndexKeyScanOptions): types.IndexKeyScan {
-		if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 4096) {
-			throw new RangeError(
-				"Key scan pageSize must be an integer from 1 to 4096",
-			);
-		}
-		this.assertOpen();
-		const generation = (this.keyScanGeneration ??= Symbol());
-		let owner: HashmapIndex<T, NestedType> | undefined = this;
-		let cursor: MapIterator<types.IdPrimitive> | undefined;
-		let remaining = this._index.size;
-		let terminal: Exclude<types.IndexKeyScanPage["status"], "more"> | undefined;
-		const finish = (status: NonNullable<typeof terminal>) => {
-			if (terminal) return;
-			terminal = status;
-			cursor = undefined;
-			owner = undefined;
-			signal?.removeEventListener("abort", onAbort);
-		};
-		const onAbort = () => finish("aborted");
-		const checkOwner = () => {
-			if (terminal) return;
-			// Other listeners may suppress delivery of the shared abort event.
-			if (signal?.aborted) finish("aborted");
-			else if (owner!.state !== "open") finish("closed");
-			else if (
-				owner!.keyScanGeneration !== generation ||
-				owner!.keyScanMutations
-			)
-				finish("invalidated");
-		};
-		if (signal?.aborted) finish("aborted");
-		else if (this.keyScanMutations) finish("invalidated");
-		else {
-			cursor = this._index.keys();
-			signal?.addEventListener("abort", onAbort, { once: true });
-		}
-		return {
-			next: () => {
-				checkOwner();
-				if (terminal) return { status: terminal, keys: [] };
-				const keys: types.IdPrimitive[] = [];
-				try {
-					while (keys.length < pageSize && remaining > 0) {
-						const item = cursor!.next();
-						if (item.done)
-							throw new Error("Key scan ended before its captured size");
-						keys.push(item.value);
-						remaining--;
-					}
-					// No awaits or value/IdKey getters: only immutable Map primitives.
-					checkOwner();
-					if (terminal) return { status: terminal, keys: [] };
-					if (remaining === 0) {
-						finish("complete");
-						return { status: "complete", keys };
-					}
-					return { status: "more", keys };
-				} catch (error) {
-					finish("failed");
-					throw error;
-				}
-			},
-			close: () => finish("closed"),
-		};
+		return deleted;
 	}
 
 	getSize(): number | Promise<number> {
@@ -291,7 +195,6 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 	}
 
 	start(): void | Promise<void> {
-		if (this.state !== "open") this.keyScanGeneration = undefined;
 		this.state = "open";
 	}
 
@@ -299,20 +202,14 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 		if (this.state === "closed") {
 			return;
 		}
-		this.keyScanGeneration = undefined;
 		this.state = "closing";
 		this.state = "closed";
 	}
 
 	drop() {
-		this.beginKeyMutation();
-		try {
-			this.state = "closing";
-			this._index.clear();
-			this.state = "closed";
-		} finally {
-			this.keyScanMutations--;
-		}
+		this.state = "closing";
+		this._index.clear();
+		this.state = "closed";
 		/* for (const subindex of this.subIndices) {
 			subindex[1].clear()
 		} */

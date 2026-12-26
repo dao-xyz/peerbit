@@ -29,15 +29,11 @@ import {
 	SYNC_CAPABILITY_PLAIN_SINGLETONS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	collectRawExchangeHeadSendPlan,
+	createExchangeHeadsMessages,
 	createRawExchangeHeadsMessages,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
 import type { SyncProfileEvent } from "../src/sync/index.js";
-import {
-	ResponseMaybeSync,
-	ResponseMaybeSyncCapabilities,
-	SimpleSyncronizer,
-} from "../src/sync/simple.js";
 import { groupByGid, tryGroupByGidSync } from "../src/utils.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
@@ -70,8 +66,7 @@ describe("raw exchange-head sync", () => {
 					setup: {
 						domain: createReplicationDomainHash("u32"),
 						type: "u32" as const,
-						syncronizer: SimpleSyncronizer,
-						name: "u32-simple-raw",
+						name: "raw-exchange-heads",
 					},
 				},
 			});
@@ -105,7 +100,7 @@ describe("raw exchange-head sync", () => {
 		}
 	});
 
-	it("uses raw exchange heads for capable simple-sync peers", async () => {
+	it("uses raw exchange heads for capable peers", async () => {
 		const session = await TestSession.disconnected(2, [
 			{
 				libp2p: {
@@ -143,8 +138,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -199,20 +193,7 @@ describe("raw exchange-head sync", () => {
 				"createCoordinatePersistenceEntryFromLeaderPlan",
 			);
 			const sharedOnChangeSpy = sinon.spy(db2.log as any, "onChange");
-			const entryAddedHashSpy = sinon.spy(db2.log as any, "onEntryAddedHash");
-			const entryAddedHashesSpy = sinon.spy(
-				db2.log.syncronizer as any,
-				"onEntryAddedHashes",
-			);
-			const markKnownSpy = sinon.spy(db2.log as any, "markEntriesKnownByPeer");
-			const receivedEntriesSpy = sinon.spy(
-				db2.log.syncronizer as any,
-				"onReceivedEntries",
-			);
-			const receivedEntryHashesSpy = sinon.spy(
-				db2.log.syncronizer as any,
-				"onReceivedEntryHashes",
-			);
+			const entryAddedSpy = sinon.spy(db2.log as any, "onEntryAdded");
 
 			let exchangeHeads = 0;
 			let rawExchangeHeads = 0;
@@ -240,12 +221,6 @@ describe("raw exchange-head sync", () => {
 				session.peers[0].dial(session.peers[1].getMultiaddrs()),
 			);
 			await waitForRawCapability(db1, db2);
-			await (
-				db1.log.syncronizer as SimpleSyncronizer<any>
-			).onMaybeMissingHashes({
-				hashes,
-				targets: [db2.node.identity.publicKey.hashcode()],
-			});
 			await waitForResolved(
 				() => {
 					expect(db2.log.log.length).to.equal(entryCount);
@@ -313,21 +288,8 @@ describe("raw exchange-head sync", () => {
 						typeof prepared.fields?.gid === "string",
 				),
 			).equal(true);
-			expect(receivedEntriesSpy.callCount).to.equal(0);
-			expect(receivedEntryHashesSpy.callCount).to.equal(1);
-			expect(receivedEntryHashesSpy.firstCall.args[0].hashes).to.have.length(
-				entryCount,
-			);
-			expect(markKnownSpy.callCount).to.equal(1);
-			expect([...markKnownSpy.firstCall.args[0]]).to.have.length(entryCount);
 			expect(sharedOnChangeSpy.callCount).to.equal(0);
-			expect(entryAddedHashSpy.callCount).to.equal(0);
-			expect(entryAddedHashesSpy.callCount).to.be.greaterThan(0);
-			expect(
-				entryAddedHashesSpy
-					.getCalls()
-					.reduce((total, call) => total + (call.args[0]?.length ?? 0), 0),
-			).to.equal(entryCount);
+			expect(entryAddedSpy.args.map(([hash]) => hash)).to.have.members(hashes);
 			const profileNames = profileEvents.map((event) => event.name);
 			expect(profileNames).to.include("sharedLog.rawReceive.materialize");
 			expect(profileNames).to.include("sharedLog.receive.lowerLogJoin");
@@ -349,12 +311,8 @@ describe("raw exchange-head sync", () => {
 			const lowerLogJoinProfile = profileEvents.find(
 				(event) => event.name === "sharedLog.receive.lowerLogJoin",
 			);
-			expect(lowerLogJoinProfile.details.hashOnlyEntryAdded).to.equal(true);
-			entryAddedHashesSpy.restore();
-			receivedEntryHashesSpy.restore();
-			receivedEntriesSpy.restore();
-			markKnownSpy.restore();
-			entryAddedHashSpy.restore();
+			expect(lowerLogJoinProfile.details.programOnChange).to.equal(false);
+			entryAddedSpy.restore();
 			sharedOnChangeSpy.restore();
 			coordinatePrepareFromLeaderPlanSpy.restore();
 			coordinatePrepareSpy.restore();
@@ -379,8 +337,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const openArgs = {
@@ -460,8 +417,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const openArgs = {
@@ -548,8 +504,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const openArgs: any = {
@@ -695,7 +650,6 @@ describe("raw exchange-head sync", () => {
 		let message: RawExchangeHeadsMessage;
 		let shared: any;
 		let coordinates: any;
-		let completion: any;
 		let nativeCommits: sinon.SinonSpy[];
 		let lowerCommit: sinon.SinonSpy;
 		let finish: sinon.SinonSpy;
@@ -712,7 +666,6 @@ describe("raw exchange-head sync", () => {
 				setup: {
 					domain: createReplicationDomainHash("u32"),
 					type: "u32" as const,
-					syncronizer: SimpleSyncronizer,
 					name: "native-coordinate-completion",
 				},
 				nativeGraph: true,
@@ -757,15 +710,6 @@ describe("raw exchange-head sync", () => {
 			expect(coordinates.canUseBackboneOnlyCoordinatePersistence()).to.equal(
 				true,
 			);
-			const prepare =
-				coordinates.prepareReceiveCoordinateCompletion.bind(coordinates);
-			completion = undefined;
-			sandbox
-				.stub(coordinates, "prepareReceiveCoordinateCompletion")
-				.callsFake((items: any) => {
-					completion = prepare(items);
-					return completion;
-				});
 			nativeCommits = [
 				"commitPreparedRawReceiveJoinBatch",
 				"commitVerifiedPreparedRawReceiveJoinBatch",
@@ -837,10 +781,6 @@ describe("raw exchange-head sync", () => {
 				from: source.node.identity.publicKey,
 			} as any);
 			await assertNativeCommittedHeads();
-			expect([...completion.handledHashes]).to.have.members([
-				child.hash,
-				parent.hash,
-			]);
 		});
 
 		it("fails closed after a post-commit coordinate flush failure without rolling back admitted metadata", async () => {
@@ -891,8 +831,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const openArgs: any = {
@@ -1041,8 +980,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -1222,7 +1160,7 @@ describe("raw exchange-head sync", () => {
 						? "planPreparedRawReceiveGroupAssignments"
 						: "planLeadersForGidsBatch",
 				);
-				const discovery = sandbox.spy(log, "_getTopicSubscribers");
+				const discovery = sandbox.spy(log, "getReachablePeers");
 				await target.log.onMessage(message, {
 					from: source.node.identity.publicKey,
 				} as any);
@@ -1270,8 +1208,8 @@ describe("raw exchange-head sync", () => {
 			expect(proof.firstCall.args[0]).to.equal(3);
 			expect(plan.firstCall.args[1]).to.equal(proof.firstCall.args[1]);
 			expect(context.notCalled).to.equal(true);
-			expect(plan.firstCall.args[0].fullReplicaCandidates).to.deep.equal(
-				new Set(candidates.firstCall.returnValue),
+			expect(plan.firstCall.args[0].fullReplicaCandidates).to.equal(
+				candidates.firstCall.returnValue,
 			);
 			const row =
 				await log._coordinates.getAuthoritativeCoordinateEntryForReceipt(
@@ -1419,8 +1357,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -1576,8 +1513,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -1640,8 +1576,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -1738,7 +1673,7 @@ describe("raw exchange-head sync", () => {
 		}
 	});
 
-	it("persists receive coordinate items through native backbone WAL without generic coordinate index writes", async () => {
+	it("persists the rows of a plain message through native backbone WAL without generic coordinate index writes", async () => {
 		const session = await TestSession.disconnected(2, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -1747,8 +1682,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const coordinateStore = new NativeBackboneMemoryCoordinatePersistenceStore();
@@ -1782,11 +1716,9 @@ describe("raw exchange-head sync", () => {
 			});
 
 			const hashes: string[] = [];
-			const entries: any[] = [];
 			for (let i = 0; i < 4; i++) {
 				const { entry } = await source.add(uuid(), { meta: { next: [] } });
 				hashes.push(entry.hash);
-				entries.push(entry);
 			}
 
 			const sharedLog = target.log as any;
@@ -1799,11 +1731,7 @@ describe("raw exchange-head sync", () => {
 			).to.equal(true);
 			const backboneCommitSpy = sinon.spy(
 				backbone,
-				"commitEntryCoordinatesColumnsBatch",
-			);
-			const backboneOnlyPersistSpy = sinon.spy(
-				(sharedLog as any)._coordinates,
-				"persistBackboneOnlyReceiveCoordinateBatch",
+				"commitEntryCoordinatesBatch",
 			);
 			const flushOnAppendSpy = sinon.spy(
 				sharedLog._nativeBackboneCoordinatePersistence,
@@ -1824,43 +1752,23 @@ describe("raw exchange-head sync", () => {
 						)
 					: undefined;
 			try {
-				const persistItems: any[] = [];
-				for (const entry of entries) {
-					const replicas = 1;
-					const plan = await sharedLog.planEntryLeaders(entry, replicas, {
-						roleAge: 0,
-						persist: false,
-					});
-					const prepared =
-						sharedLog._coordinates.createCoordinatePersistenceEntryFromLeaderPlan({
-							entry,
-							plan,
-							replicas,
-						});
-					expect(prepared).to.not.equal(false);
-					persistItems.push({
-						coordinates: plan.coordinates,
-						entry,
-						leaders: plan.leaders,
-						replicas,
-						assignedToRangeBoundary: plan.assignedToRangeBoundary,
-						prepared,
-					});
+				for await (const message of createExchangeHeadsMessages(
+					source.log.log,
+					hashes,
+				)) {
+					await target.log.onMessage(message, {
+						from: source.node.identity.publicKey,
+					} as any);
 				}
-				const persisted =
-					await sharedLog._coordinates.persistBackboneOnlyReceiveCoordinateBatch(
-						persistItems,
-					);
 
-				expect(backboneOnlyPersistSpy.callCount).to.equal(1);
-				expect(persisted?.size).to.equal(hashes.length);
-				expect(backboneCommitSpy.callCount).to.equal(1);
-				expect(backboneCommitSpy.firstCall.args[0].hashes).to.have.length(
-					hashes.length,
-				);
+				expect(target.log.log.length).to.equal(hashes.length);
+				const written = backboneCommitSpy
+					.getCalls()
+					.flatMap((call) => call.args[0] as { hash: string }[]);
+				expect(written.map(({ hash }) => hash)).to.have.members(hashes);
 				expect(coordinateIndexBatchPutSpy?.callCount ?? 0).to.equal(0);
 				expect(coordinateIndexPutSpy?.callCount ?? 0).to.equal(0);
-				expect(flushOnAppendSpy.callCount).to.equal(1);
+				expect(flushOnAppendSpy.callCount).to.equal(backboneCommitSpy.callCount);
 				expect(backbone.getEntryCoordinateHashes()).to.have.length(
 					hashes.length,
 				);
@@ -1871,7 +1779,6 @@ describe("raw exchange-head sync", () => {
 				coordinateIndexPutSpy?.restore();
 				coordinateIndexBatchPutSpy?.restore();
 				flushOnAppendSpy.restore();
-				backboneOnlyPersistSpy.restore();
 				backboneCommitSpy.restore();
 			}
 		} finally {
@@ -1888,8 +1795,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const coordinateStore = new NativeBackboneMemoryCoordinatePersistenceStore();
@@ -1974,10 +1880,6 @@ describe("raw exchange-head sync", () => {
 				backbone,
 				"commitEntryCoordinatesColumnsBatch",
 			);
-			const backboneOnlyPersistSpy = sinon.spy(
-				(sharedLog as any)._coordinates,
-				"persistBackboneOnlyReceiveCoordinateBatch",
-			);
 			const finishSpy = sinon.spy(
 				(sharedLog as any)._coordinates,
 				"finishBackboneOnlyReceiveCoordinateBatch",
@@ -2013,7 +1915,6 @@ describe("raw exchange-head sync", () => {
 				expect(combinedCommitSpy.callCount).to.equal(0);
 				expect(blockGraphCommitSpy.callCount).to.equal(0);
 				expect(coordinateCommitSpy.callCount).to.equal(0);
-				expect(backboneOnlyPersistSpy.callCount).to.equal(0);
 				expect(finishSpy.callCount).to.equal(1);
 				expect(backbone.getEntryCoordinateHashes()).to.have.length(
 					hashes.length,
@@ -2023,7 +1924,6 @@ describe("raw exchange-head sync", () => {
 				).to.be.greaterThan(backbone.coordinateJournalHeader().byteLength);
 			} finally {
 				finishSpy.restore();
-				backboneOnlyPersistSpy.restore();
 				coordinateCommitSpy.restore();
 				blockGraphCommitSpy.restore();
 				combinedCommitSpy.restore();
@@ -2070,8 +1970,7 @@ describe("raw exchange-head sync", () => {
 				const setup = {
 					domain: createReplicationDomainHash("u32"),
 					type: "u32" as const,
-					syncronizer: SimpleSyncronizer,
-					name: `u32-simple-raw-${row.name}`,
+					name: `raw-exchange-heads-${row.name}`,
 				};
 				const store = new EventStore<string, any>();
 				const profileEvents: any[] = [];
@@ -2245,12 +2144,6 @@ describe("raw exchange-head sync", () => {
 					const receivePlanProfile = profileEvents.find(
 						(event) => event.name === "sharedLog.receive.plan",
 					);
-					const coordinateProfile = profileEvents.find(
-						(event) => event.name === "sharedLog.receive.coordinatePersist",
-					);
-					const lowerLogJoinProfile = profileEvents.find(
-						(event) => event.name === "sharedLog.receive.lowerLogJoin",
-					);
 					const committedProfile = profileEvents.find(
 						(event) => event.name === "log.joinPreparedFacts.committed",
 					);
@@ -2316,11 +2209,6 @@ describe("raw exchange-head sync", () => {
 								committedProfile?.details.nativePreparedCommitted,
 								row.name,
 							).to.equal(true);
-							expect(
-								lowerLogJoinProfile?.details
-									.nativePreparedCoordinatesFinished,
-								row.name,
-							).to.equal(true);
 							expect(coordinateIndexBatchPutSpy?.callCount ?? 0, row.name).to.equal(
 								0,
 							);
@@ -2331,10 +2219,6 @@ describe("raw exchange-head sync", () => {
 								coordinateStore!.files.get("coordinates.wal")?.byteLength,
 								row.name,
 							).to.be.greaterThan(backbone.coordinateJournalHeader().byteLength);
-							expect(
-								coordinateProfile?.details.nativeBackboneOnly,
-								row.name,
-							).to.equal(hashes.length);
 						} else {
 							expect(coordinateColumns, row.name).to.equal(undefined);
 							expect(finishBackboneOnlyCoordinateSpy.callCount, row.name).to.equal(
@@ -2343,12 +2227,6 @@ describe("raw exchange-head sync", () => {
 						}
 					} else {
 						expect(finishBackboneOnlyCoordinateSpy.callCount, row.name).to.equal(
-							0,
-						);
-						expect(
-							coordinateProfile?.details.nativeBackboneOnly ?? 0,
-							row.name,
-						).to.equal(
 							0,
 						);
 					}
@@ -2392,8 +2270,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -2472,8 +2349,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -2553,8 +2429,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -2669,8 +2544,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -2788,8 +2662,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -2866,18 +2739,6 @@ describe("raw exchange-head sync", () => {
 			expect(message).to.be.instanceOf(RawExchangeHeadsMessage);
 
 			const prepareMultihashSpy = sinon.spy(Entry, "prepareMultihashBytes");
-			const receivedEntriesSpy = sinon.spy(
-				target.log.syncronizer as any,
-				"onReceivedEntries",
-			);
-			const receivedEntryHashesSpy = sinon.spy(
-				target.log.syncronizer as any,
-				"onReceivedEntryHashes",
-			);
-			const entryAddedHashesSpy = sinon.spy(
-				target.log.syncronizer as any,
-				"onEntryAddedHashes",
-			);
 			try {
 				await target.log.onMessage(message!, {
 					from: source.node.identity.publicKey,
@@ -2885,14 +2746,10 @@ describe("raw exchange-head sync", () => {
 
 				expect(target.log.log.length).to.equal(entries.length);
 				expect(prepareMultihashSpy.callCount).to.equal(0);
-				expect(receivedEntriesSpy.callCount).to.equal(0);
-				expect(receivedEntryHashesSpy.callCount).to.equal(1);
-				expect(entryAddedHashesSpy.callCount).to.equal(1);
 				const lowerJoinProfile = profileEvents.find(
 					(event) => event.name === "sharedLog.receive.lowerLogJoin",
 				);
-				expect(lowerJoinProfile.details.hashOnlyEntryAdded).to.equal(true);
-				expect(lowerJoinProfile.details.batchHashOnlyEntryAdded).to.equal(true);
+				expect(lowerJoinProfile.details.programOnChange).to.equal(false);
 				expect(lowerJoinProfile.details.joinedPreparedFacts).to.equal(true);
 				const receivePlanProfile = profileEvents.find(
 					(event) => event.name === "sharedLog.receive.plan",
@@ -2901,9 +2758,6 @@ describe("raw exchange-head sync", () => {
 					receivePlanProfile.details.nativeRawGroupLeaderPlansFromSelection,
 				).to.equal(true);
 			} finally {
-				entryAddedHashesSpy.restore();
-				receivedEntryHashesSpy.restore();
-				receivedEntriesSpy.restore();
 				prepareMultihashSpy.restore();
 			}
 		} finally {
@@ -2920,8 +2774,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const baseArgs: any = {
@@ -3000,15 +2853,7 @@ describe("raw exchange-head sync", () => {
 					return originalJoinPrepared(...args);
 				});
 			const prepareLazySpy = sinon.spy(Entry, "prepareMultihashBytesLazy");
-			const entryAddedHashSpy = sinon.spy(sharedLog, "onEntryAddedHash");
-			const entryAddedSpy = sinon.spy(
-				target.log.syncronizer as any,
-				"onEntryAdded",
-			);
-			const entryAddedHashesSpy = sinon.spy(
-				target.log.syncronizer as any,
-				"onEntryAddedHashes",
-			);
+			const entryAddedSpy = sinon.spy(sharedLog, "onEntryAdded");
 			let waiterCallbackCount = 0;
 			let waiterEntry: Entry<any> | undefined;
 			try {
@@ -3036,19 +2881,12 @@ describe("raw exchange-head sync", () => {
 				expect(waiterCallbackCount).to.equal(1);
 				expect(waiterEntry?.hash).to.equal(waiterHash);
 				expect(prepareLazySpy.callCount).to.equal(1);
-				expect(entryAddedHashSpy.callCount).to.equal(1);
-				expect(entryAddedHashSpy.firstCall.args[0]).to.equal(waiterHash);
-				expect(entryAddedSpy.callCount).to.equal(1);
-				expect(entryAddedSpy.firstCall.args[0]).to.equal(waiterEntry);
-				expect(entryAddedHashesSpy.callCount).to.equal(1);
-				expect(entryAddedHashesSpy.firstCall.args[0]).to.deep.equal([
-					entries[1]!.hash,
-				]);
+				expect(entryAddedSpy.args.map(([hash]) => hash)).to.deep.equal(
+					entries.map((entry) => entry.hash),
+				);
 			} finally {
 				releaseLowerJoin.resolve();
-				entryAddedHashesSpy.restore();
 				entryAddedSpy.restore();
-				entryAddedHashSpy.restore();
 				prepareLazySpy.restore();
 				lowerJoinStub.restore();
 			}
@@ -3066,8 +2904,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -3177,8 +3014,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -3372,8 +3208,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -3477,8 +3312,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -3506,7 +3340,6 @@ describe("raw exchange-head sync", () => {
 			}));
 			const log = db.log as any;
 			const sourceHash = session.peers[0].identity.publicKey.hashcode();
-			const removeKnown = sinon.spy(log, "removeEntriesKnownByPeer");
 			const removeOutbound = sinon.spy(log._checkedPrune, "removeRequestsSent");
 			const removeConfirmations = sinon.spy(
 				log._checkedPrune,
@@ -3544,9 +3377,6 @@ describe("raw exchange-head sync", () => {
 					from: session.peers[0].identity.publicKey,
 				} as any);
 
-				expect(removeKnown.calledOnce).true;
-				expect([...removeKnown.firstCall.args[0]]).to.deep.equal(hashes);
-				expect(removeKnown.firstCall.args[1]).to.equal(sourceHash);
 				expect(removeOutbound.calledOnce).true;
 				expect([...removeOutbound.firstCall.args[0]]).to.deep.equal(hashes);
 				expect(removeOutbound.firstCall.args[1]).to.equal(sourceHash);
@@ -3587,7 +3417,6 @@ describe("raw exchange-head sync", () => {
 				hasMany.restore();
 				removeConfirmations.restore();
 				removeOutbound.restore();
-				removeKnown.restore();
 			}
 		} finally {
 			await session.stop();
@@ -3603,8 +3432,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -3688,8 +3516,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -3721,12 +3548,8 @@ describe("raw exchange-head sync", () => {
 			const backbone = sharedLog._nativeBackbone;
 			expect(backbone).to.exist;
 			const allConfirmedStub = sinon
-				.stub(backbone, "planRequestPruneAllConfirmed")
-				.returns({ allConfirmed: true, peerHistoryGids: [] });
-			const hintColumnsSpy = sinon.spy(
-				backbone,
-				"planRequestPruneLeaderHintColumns",
-			);
+				.stub(backbone, "leadsAll")
+				.returns(true);
 			const blockHasManySpy = sinon.spy(target.log.log.blocks as any, "hasMany");
 			const getShallowSpy = sinon.spy(target.log.log.entryIndex, "getShallow");
 			const send = sinon.stub(sharedLog.rpc, "send").resolves();
@@ -3736,7 +3559,6 @@ describe("raw exchange-head sync", () => {
 				} as any);
 
 				expect(allConfirmedStub.callCount).to.equal(1);
-				expect(hintColumnsSpy.callCount).to.equal(0);
 				expect(blockHasManySpy.callCount).to.equal(0);
 				expect(getShallowSpy.callCount).to.equal(0);
 				const response = send
@@ -3763,7 +3585,6 @@ describe("raw exchange-head sync", () => {
 				send.restore();
 				getShallowSpy.restore();
 				blockHasManySpy.restore();
-				hintColumnsSpy.restore();
 				allConfirmedStub.restore();
 			}
 		} finally {
@@ -3807,8 +3628,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const db1 = await session.peers[0].open(store.clone(), {
@@ -3870,8 +3690,7 @@ describe("raw exchange-head sync", () => {
 		const setup = {
 			domain: createReplicationDomainHash("u32"),
 			type: "u32" as const,
-			syncronizer: SimpleSyncronizer,
-			name: "u32-simple-raw",
+			name: "raw-exchange-heads",
 		};
 		const profileEvents: SyncProfileEvent[] = [];
 		const store = new EventStore<string, any>();
@@ -3913,11 +3732,6 @@ describe("raw exchange-head sync", () => {
 		await waitForResolved(() =>
 			session.peers[0].dial(session.peers[1].getMultiaddrs()),
 		);
-		await waitForRawCapability(db1, db2);
-		await (db1.log.syncronizer as SimpleSyncronizer<any>).onMaybeMissingHashes({
-			hashes,
-			targets: [db2.node.identity.publicKey.hashcode()],
-		});
 		await waitForResolved(
 			() => {
 				expect(db2.log.log.length).to.equal(entryCount);
@@ -4034,8 +3848,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const profileEvents: any[] = [];
@@ -4090,24 +3903,17 @@ describe("raw exchange-head sync", () => {
 				backbone.graph,
 				"commitPreparedRawReceiveJoinBatch",
 			);
-			const nativeVerifiedPreparedJoinCommitSpy =
-				backbone.graph.commitVerifiedPreparedRawReceiveJoinBatch
-					? sinon.spy(
-							backbone.graph,
-							"commitVerifiedPreparedRawReceiveJoinBatch",
-						)
-					: undefined;
-			const nativeVerifiedAllPreparedJoinCommitSpy =
-				backbone.graph.commitVerifiedAllPreparedRawReceiveJoinBatch
-					? sinon.spy(
-							backbone.graph,
-							"commitVerifiedAllPreparedRawReceiveJoinBatch",
-						)
-					: undefined;
-			const entryAddedHashesSpy = sinon.spy(
-				target.log.syncronizer as any,
-				"onEntryAddedHashes",
-			);
+			const nativeVerifiedPreparedJoinCommitSpy = backbone.graph
+				.commitVerifiedPreparedRawReceiveJoinBatch
+				? sinon.spy(backbone.graph, "commitVerifiedPreparedRawReceiveJoinBatch")
+				: undefined;
+			const nativeVerifiedAllPreparedJoinCommitSpy = backbone.graph
+				.commitVerifiedAllPreparedRawReceiveJoinBatch
+				? sinon.spy(
+						backbone.graph,
+						"commitVerifiedAllPreparedRawReceiveJoinBatch",
+					)
+				: undefined;
 			try {
 				await target.log.onMessage(message!, {
 					from: source.node.identity.publicKey,
@@ -4119,12 +3925,7 @@ describe("raw exchange-head sync", () => {
 				expect(changes.length).to.be.greaterThan(0);
 				expect(added.map((a: any) => a.entry.hash)).to.have.members(hashes);
 				expect(added.every((a: any) => a.head === true)).to.equal(true);
-				expect(changes.flatMap((change) => change.removed)).to.have.length(
-					0,
-				);
-				// the hash-only synchronizer sink was replaced by the change
-				// dispatch, not run in addition to it
-				expect(entryAddedHashesSpy.callCount).to.equal(0);
+				expect(changes.flatMap((change) => change.removed)).to.have.length(0);
 				// the native prepared join commit still ran: the consumer does
 				// not force the join off the native path
 				expect(
@@ -4151,7 +3952,6 @@ describe("raw exchange-head sync", () => {
 				expect(lazyDecodes).to.have.length(1);
 				expect(lazyDecodes[0].entries).to.equal(1);
 			} finally {
-				entryAddedHashesSpy.restore();
 				nativeVerifiedAllPreparedJoinCommitSpy?.restore();
 				nativeVerifiedPreparedJoinCommitSpy?.restore();
 				nativePreparedJoinCommitSpy.restore();
@@ -4170,8 +3970,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const changes: any[] = [];
@@ -4298,8 +4097,7 @@ describe("raw exchange-head sync", () => {
 					setup: {
 						domain: createReplicationDomainHash("u32"),
 						type: "u32" as const,
-						syncronizer: SimpleSyncronizer,
-						name: "u32-simple-raw",
+						name: "raw-exchange-heads",
 					},
 					nativeGraph: true,
 					nativeBackbone: { optional: false },
@@ -4376,7 +4174,7 @@ describe("raw exchange-head sync", () => {
 		}
 	});
 
-	it("fuses raw exchange-heads sync responses through the native payload encoder", async () => {
+	it("fuses the raw messages that bring a peer up to date in the native payload encoder", async () => {
 		const session = await TestSession.disconnected(2, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -4384,8 +4182,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const senderEvents: SyncProfileEvent[] = [];
@@ -4419,22 +4216,13 @@ describe("raw exchange-head sync", () => {
 			};
 
 			const entryCount = 10;
-			const hashes: string[] = [];
 			for (let i = 0; i < entryCount; i++) {
-				const { entry } = await db1.add(uuid(), { meta: { next: [] } });
-				hashes.push(entry.hash);
+				await db1.add(uuid(), { meta: { next: [] } });
 			}
 
 			await waitForResolved(() =>
 				session.peers[0].dial(session.peers[1].getMultiaddrs()),
 			);
-			await waitForRawCapability(db1, db2);
-			await (
-				db1.log.syncronizer as SimpleSyncronizer<any>
-			).onMaybeMissingHashes({
-				hashes,
-				targets: [db2.node.identity.publicKey.hashcode()],
-			});
 			await waitForResolved(
 				() => {
 					expect(db2.log.log.length).to.equal(entryCount);
@@ -4442,7 +4230,7 @@ describe("raw exchange-head sync", () => {
 				{ timeout: 30_000, delayInterval: 100 },
 			);
 
-			// The response was serialized inside wasm and published pre-encoded:
+			// The entries were serialized inside wasm and published pre-encoded:
 			// no TS RawExchangeHeadsMessage and no JS block-byte materialization
 			// on the send path.
 			expect(tsRawMessages).to.equal(0);
@@ -4457,13 +4245,6 @@ describe("raw exchange-head sync", () => {
 					(event) => event.name === "sharedLog.rawSend.jsBlockBytes",
 				),
 			).to.have.length(0);
-			const exchangeEvents = senderEvents.filter(
-				(event) => event.name === "simple.exchangeHeads",
-			);
-			expect(exchangeEvents.length).to.be.greaterThan(0);
-			expect(
-				exchangeEvents.every((event) => event.details?.fused === true),
-			).to.equal(true);
 		} finally {
 			await session.stop();
 		}
@@ -4478,8 +4259,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const senderEvents: SyncProfileEvent[] = [];
@@ -4594,8 +4374,7 @@ describe("raw exchange-head sync", () => {
 			const setup = {
 				domain: createReplicationDomainHash("u32"),
 				type: "u32" as const,
-				syncronizer: SimpleSyncronizer,
-				name: "u32-simple-raw",
+				name: "raw-exchange-heads",
 			};
 			const store = new EventStore<string, any>();
 			const senderEvents: SyncProfileEvent[] = [];
@@ -4626,8 +4405,7 @@ describe("raw exchange-head sync", () => {
 
 			let plainExchangeMessages = 0;
 			let rawExchangeMessages = 0;
-			let plainBulkRequests = 0;
-			let rawBulkRequests = 0;
+			let repairMessages = 0;
 			let holdingLive = false;
 			let liveDelivered = false;
 			let liveDeliveryError: unknown;
@@ -4635,9 +4413,11 @@ describe("raw exchange-head sync", () => {
 			db1.log.rpc.send = async (message, options) => {
 				if (message instanceof ExchangeHeadsMessage) {
 					plainExchangeMessages += 1;
-					// Hold only the first live send. Simple repair has its own
-					// dispatch signal and must remain able to deliver this entry.
-					if (!holdingLive && !options?.signal) {
+					// Hold only the first live send. Repair sends with a signal and must
+					// remain able to deliver this entry.
+					if (options?.signal) {
+						repairMessages += 1;
+					} else if (!holdingLive) {
 						holdingLive = true;
 						await releaseLive.promise;
 						try {
@@ -4651,10 +4431,6 @@ describe("raw exchange-head sync", () => {
 					}
 				} else if (message instanceof RawExchangeHeadsMessage) {
 					rawExchangeMessages += 1;
-				} else if (message instanceof ResponseMaybeSyncCapabilities) {
-					rawBulkRequests += 1;
-				} else if (message instanceof ResponseMaybeSync) {
-					plainBulkRequests += 1;
 				}
 				return send1(message, options);
 			};
@@ -4666,23 +4442,13 @@ describe("raw exchange-head sync", () => {
 				hashes.push(entry.hash);
 				if (i === 0) {
 					await waitForResolved(() => expect(holdingLive).to.be.true);
-					await (
-						db1.log.syncronizer as SimpleSyncronizer<any>
-					).onMaybeMissingHashes({
-						hashes: [entry.hash],
-						targets: [db2.node.identity.publicKey.hashcode()],
-					});
 				}
 			}
-			const repairMessages = () =>
-				senderEvents
-					.filter((event) => event.name === "simple.exchangeHeads")
-					.reduce((sum, event) => sum + (event.messages ?? 0), 0);
 			await waitForResolved(async () => {
 				expect(
 					(await db2.log.log.toArray()).map((entry) => entry.hash),
 				).to.have.members(hashes);
-				expect(repairMessages()).to.be.greaterThan(0);
+				expect(repairMessages).to.be.greaterThan(0);
 			});
 
 			releaseLive.resolve();
@@ -4698,7 +4464,7 @@ describe("raw exchange-head sync", () => {
 				),
 			).to.be.true;
 			await waitForResolved(async () => {
-				expect(plainExchangeMessages).to.equal(entryCount + repairMessages());
+				expect(plainExchangeMessages).to.equal(entryCount + repairMessages);
 				expect(
 					(await db2.log.log.toArray()).map((entry) => entry.hash),
 				).to.have.members(hashes);
@@ -4714,17 +4480,6 @@ describe("raw exchange-head sync", () => {
 					db2.node.identity.publicKey.hashcode(),
 				),
 			).to.equal(false);
-
-			await (
-				db2.log.syncronizer as SimpleSyncronizer<any>
-			).onMaybeMissingHashes({
-				hashes: ["legacy-bulk-fallback"],
-				targets: [db1.node.identity.publicKey.hashcode()],
-			});
-			await waitForResolved(() => {
-				expect(plainBulkRequests).to.equal(1);
-			});
-			expect(rawBulkRequests).to.equal(0);
 		} finally {
 			releaseLive.resolve();
 			await session.stop();

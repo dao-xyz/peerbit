@@ -336,57 +336,7 @@ jobs:
           --timeout 60000 --retries 0 --no-exit
           packages/log/dist/test/mutation-generation.spec.js
           packages/programs/rpc/dist/test/request-physical-settlement.spec.js
-      - name: Test bounded reconnect inventory without retries
-        timeout-minutes: 3
-        env:
-          AEGIR_RUNNER: node
-          NODE_ENV: test
-        run: >-
-          node scripts/ci/assert-tests-ran.mjs node ./node_modules/mocha/bin/mocha.js
-          --no-config --no-package --require chai-extend/chai-global.js
-          --timeout 60000 --retries 0 --no-exit
-          packages/programs/data/shared-log/dist/test/coordinate-key-scan.spec.js
-          packages/programs/data/shared-log/dist/test/coordinate-key-scan-durable.spec.js
-          packages/programs/data/shared-log/dist/test/entry-inventory-presence.spec.js
-          packages/programs/data/shared-log/dist/test/exact-entry-inventory-offer.spec.js
-          packages/programs/data/shared-log/dist/test/entry-inventory-settled-wake.spec.js
-      # Fake-clock timer ownership must exclude delayed real-peer store work.
-      - name: Test inventory clock ownership in isolated processes
-        timeout-minutes: 3
-        shell: bash
-        env:
-          AEGIR_RUNNER: node
-          NODE_ENV: test
-        run: |
-          set -euo pipefail
-          for spec in entry-inventory-progress entry-inventory-recovery; do
-            node scripts/ci/assert-tests-ran.mjs node ./node_modules/mocha/bin/mocha.js \
-              --no-config --no-package --require chai-extend/chai-global.js \
-              --timeout 60000 --retries 0 --no-exit \
-              "packages/programs/data/shared-log/dist/test/${spec}.spec.js"
-          done
-      - name: Test settled-session reconnect with default and native storage
-        timeout-minutes: 3
-        env:
-          AEGIR_RUNNER: node
-          NODE_ENV: test
-        run: >-
-          node scripts/ci/assert-tests-ran.mjs node ./node_modules/mocha/bin/mocha.js
-          --no-config --no-package --require chai-extend/chai-global.js
-          --timeout 60000 --retries 0 --no-exit
-          packages/programs/data/shared-log/dist/test/settled-session-entry-recovery.spec.js
-      - name: Test real three-peer partitions with default and native storage
-        timeout-minutes: 3
-        env:
-          AEGIR_RUNNER: node
-          NODE_ENV: test
-        run: >-
-          node scripts/ci/assert-tests-ran.mjs node ./node_modules/mocha/bin/mocha.js
-          --no-config --no-package --require chai-extend/chai-global.js
-          --timeout 60000 --retries 0 --no-exit
-          packages/programs/data/shared-log/dist/test/three-peer-held-entry-recovery.spec.js
-          packages/programs/data/shared-log/dist/test/receive-provider-announcement.spec.js
-      - name: Test renewed-session reconnects with default and native storage
+      - name: Test device recovery without retries
         timeout-minutes: 5
         env:
           AEGIR_RUNNER: node
@@ -395,17 +345,8 @@ jobs:
           node scripts/ci/assert-tests-ran.mjs node ./node_modules/mocha/bin/mocha.js
           --no-config --no-package --require chai-extend/chai-global.js
           --timeout 120000 --retries 0 --no-exit
-          packages/programs/data/shared-log/dist/test/renewed-session-reconnect-recovery.spec.js
-      - name: Test restart reconnects without retries
-        timeout-minutes: 3
-        env:
-          AEGIR_RUNNER: node
-          NODE_ENV: test
-        run: >-
-          node scripts/ci/assert-tests-ran.mjs node ./node_modules/mocha/bin/mocha.js
-          --no-config --no-package --require chai-extend/chai-global.js
-          --timeout 90000 --retries 0 --no-exit
-          packages/programs/data/shared-log/dist/test/restart-reconnect-recovery.spec.js
+          packages/programs/data/shared-log/dist/test/device-recovery.spec.js
+          packages/programs/data/shared-log/dist/test/receive-provider-announcement.spec.js
       - name: Test protected recovery without retries or forced exit
         timeout-minutes: 3
         working-directory: packages/programs/acl/trusted-network
@@ -459,6 +400,7 @@ jobs:
           packages/transport/stream/dist/test/stream-before-stop.spec.js
           packages/transport/stream/dist/test/stream-replacement.spec.js
           packages/transport/stream/dist/test/alternate-route-disconnect.spec.js
+          packages/transport/stream/dist/test/repeated-delivery.spec.js
           packages/transport/stream/dist/test/routes.spec.js
           packages/programs/data/shared-log/dist/test/partition-recovery.spec.js
           packages/programs/data/shared-log/dist/test/partition-stream-renewal.spec.js
@@ -473,7 +415,7 @@ jobs:
           packages/transport/pubsub/dist/test/stale-root-cold-join.spec.js
           packages/transport/pubsub/dist/test/fanout-tree-bootstrap-dials.spec.js
           packages/clients/peerbit/dist/test/blocks-provider-directory.spec.js
-      - name: Test synchronizer teardown without retries or forced exit
+      - name: Test receive teardown without retries or forced exit
         timeout-minutes: 3
         env:
           AEGIR_RUNNER: node
@@ -483,15 +425,9 @@ jobs:
           --no-config --no-package --require chai-extend/chai-global.js
           --timeout 60000 --retries 0 --no-exit
           packages/programs/data/shared-log/dist/test/lifecycle.spec.js
-          packages/programs/data/shared-log/dist/test/receive-drain-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-parent-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-admission.spec.js
           packages/log/dist/test/join-cancellation.spec.js
-          packages/programs/data/shared-log/dist/test/sync-memory-pins.spec.js
-          packages/programs/data/shared-log/dist/test/rateless-iblt.spec.js
-          packages/programs/data/shared-log/dist/test/rateless-iblt-cache.spec.js
-          packages/programs/data/shared-log/dist/test/sync-session.spec.js
-          packages/programs/data/shared-log/dist/test/sync-chunking.spec.js
 
   test_push:
     if: github.event_name == 'push'
@@ -883,68 +819,6 @@ jobs:
           name: fanout-gate-pr-${{ github.run_id }}
           path: sim-results
 
-  shared_log_sync_batch_gate_pr:
-    if: github.event_name == 'pull_request'
-    name: Shared Log Sync Batch Gate (PR)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 25
-    env:
-      PEERBIT_TEST_SESSION: mock
-      NODE_OPTIONS: --no-warnings
-      SWEEP_BATCH_SIZES: "512,1024,16384"
-      SWEEP_ENTRY_COUNT: "20000"
-      SWEEP_WARMUP_RUNS: "0"
-      SWEEP_RUNS: "1"
-      SWEEP_TIMEOUT: "120000"
-      SWEEP_ASSERT_MAX_RATIO: "8"
-      SWEEP_ASSERT_REQUIRE_STARTSYNC_FOR_BATCH_GTE: "512"
-      SWEEP_ASSERT_MAX_MEAN_MS: "512:90000,1024:90000,16384:90000"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          run_install: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22.x
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-      - name: Cache wasm-pack
-        uses: actions/cache@v4
-        with:
-          path: ~/.cargo/bin/wasm-pack
-          key: ${{ runner.os }}-wasm-pack-${{ env.WASM_PACK_VERSION }}
-      # The @peerbit/shared-log... closure builds 7 wasm crates on every PR.
-      - name: Rust cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          cache-on-failure: true
-          # wasm-pack in ~/.cargo/bin has its own cache; rust-cache's save-time
-          # bin cleanup would delete it before that cache's post step runs.
-          cache-bin: false
-          workspaces: |
-            packages/log/rust
-            packages/programs/data/document/rust
-            packages/programs/data/shared-log/rust
-            packages/transport/network-rust
-            packages/utils/any-store/rust
-            packages/utils/indexer/core
-            packages/utils/indexer/rust
-            packages/utils/native-backbone
-            packages/utils/rateless-iblt
-      - name: Install deps
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          ./scripts/ci/install-wasm-pack.sh
-          rustup target add wasm32-unknown-unknown
-          pnpm install --frozen-lockfile=false
-      - name: Build shared-log workspace
-        run: |
-          pnpm --filter @peerbit/shared-log... run build
-      - name: Run shared-log sync batch sweep gate
-        run: |
-          node ./packages/programs/data/shared-log/dist/benchmark/sync-batch-sweep.js
-
   test_native:
     # The partition globs above only reach top-level package dirs, so the
     # native (wasm-bindgen) packages are tested here explicitly: cargo tests,
@@ -1077,6 +951,7 @@ jobs:
           --require ./scripts/ci/use-rust-stream-core.mjs
           --timeout 60000 --retries 0 --no-exit
           packages/transport/stream/dist/test/alternate-route-disconnect.spec.js
+          packages/transport/stream/dist/test/repeated-delivery.spec.js
           packages/programs/data/shared-log/dist/test/transport-recovery-hint.spec.js
           packages/programs/data/shared-log/dist/test/partition-recovery.spec.js
           packages/programs/data/shared-log/dist/test/partition-stream-renewal.spec.js
@@ -1102,7 +977,6 @@ jobs:
           --timeout 60000 --retries 0 --no-exit
           packages/programs/data/shared-log/dist/test/one-sided-capability-recovery.spec.js
           packages/programs/data/shared-log/dist/test/receive-parent-cancellation.spec.js
-          packages/programs/data/shared-log/dist/test/receive-drain-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-coordinate-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-coordinate-notifications.spec.js
           packages/programs/data/shared-log/dist/test/receive-coordinate-reopen.spec.js

@@ -1,3 +1,4 @@
+import { field, variant, vec } from "@dao-xyz/borsh";
 import {
 	And,
 	Compare,
@@ -6,327 +7,270 @@ import {
 	type Query,
 	Sort,
 	SortDirection,
+	StringMatch,
+	StringMatchMethod,
+	id,
 	toQuery,
 } from "@peerbit/indexer-interface";
-import { delay } from "@peerbit/time";
 import { expect } from "chai";
-import {
-	PlannableQuery,
-	QueryPlanner,
-	flattenQuery,
-} from "../src/query-planner.js";
+import pDefer from "p-defer";
+import type { SQLiteIndices } from "../src/engine.js";
+import { QueryPlanner, flattenQuery } from "../src/query-planner.js";
+import { setup } from "./utils.js";
+
+const compare = (key: string, compare: Compare, value = 1) =>
+	new IntegerCompare({ key, compare, value });
+const equal = (key: string) => compare(key, Compare.Equal);
+const above = (key: string) => compare(key, Compare.Greater);
+const by = (key: string) => new Sort({ key, direction: SortDirection.ASC });
 
 describe("QueryPlanner", () => {
-	it("settles scopes whose index creation collides across plan keys", async () => {
-		// Two plan keys (values nullified to different anchors) that share one
-		// index key (same table + columns). The scope that loses the creation
-		// race must still settle its own deferred, otherwise every later query
-		// for its plan key awaits a promise nobody resolves (#967).
-		let releaseExec: () => void = () => {};
-		const execGate = new Promise<void>((resolve) => {
-			releaseExec = resolve;
+	/** What one query creates on table `t`, and the index it names. */
+	const plan = async (
+		query: { query: Query[]; sort?: Sort[] },
+		columns: string[],
+		primaryKey?: string,
+	) => {
+		const executed: string[] = [];
+		const planner = new QueryPlanner({
+			exec: async (sql) => {
+				executed.push(...sql.split(";"));
+			},
 		});
-		let execCalls = 0;
+		const scope = planner.scope({ query: query.query, sort: query.sort ?? [] });
+		const named = scope.resolveIndex("t", columns, primaryKey);
+		await scope.beforePrepare();
+		return {
+			named,
+			created: executed
+				.filter((sql) => sql.startsWith("create index"))
+				.map((sql) => sql.slice(sql.indexOf("("))),
+		};
+	};
+
+	it("creates one index: equality, then sort, then ranges", async () => {
+		expect(
+			await plan({ query: [above("c"), equal("b"), equal("a")] }, [
+				"c",
+				"b",
+				"a",
+			]),
+		).to.deep.equal({ named: "t_index_a_b_c", created: ['("a", "b", "c")'] });
+		expect(
+			await plan({ query: [equal("a"), above("c")], sort: [by("c")] }, [
+				"c",
+				"a",
+			]),
+		).to.deep.equal({ named: "t_index_a_c", created: ['("a", "c")'] });
+	});
+
+	it("shares an index between queries that compare the same columns", async () => {
+		const executed: string[] = [];
+		const planner = new QueryPlanner({
+			exec: (sql) => {
+				executed.push(sql);
+			},
+		});
+		const names = new Set<string | undefined>();
+		for (const columns of [
+			["a", "b"],
+			["b", "a"],
+		]) {
+			const scope = planner.scope({ query: columns.map(equal), sort: [] });
+			names.add(scope.resolveIndex("t", columns));
+			await scope.beforePrepare();
+		}
+		expect([...names]).to.deep.equal(["t_index_a_b"]);
+		expect(executed).to.have.length(1);
+	});
+
+	it("puts the sort before a range on another column", async () => {
+		expect(
+			await plan({ query: [equal("a"), above("b")], sort: [by("c")] }, [
+				"c",
+				"a",
+				"b",
+			]),
+		).to.deep.equal({ named: "t_index_a_c_b", created: ['("a", "c", "b")'] });
+	});
+
+	it("ends an index at the primary key", async () => {
+		expect(
+			await plan(
+				{ query: [equal("a")], sort: [by("id")] },
+				["id", "a", "b"],
+				"id",
+			),
+		).to.deep.equal({ named: "t_index_a", created: ['("a")'] });
+		expect(
+			await plan({ query: [equal("id"), above("a")] }, ["id", "a"], "id"),
+		).to.deep.equal({ named: undefined, created: [] });
+	});
+
+	it("reaches child rows by value and leaves the choice to SQLite", async () => {
+		// The query names the field, the child table its column.
+		expect(
+			await plan({ query: [equal("refs")] }, ["value", "__parent_id"]),
+		).to.deep.equal({
+			named: undefined,
+			created: ['("value", "__parent_id")'],
+		});
+		expect(await plan({ query: [] }, ["__parent_id"])).to.deep.equal({
+			named: "t_index___parent_id",
+			created: ['("__parent_id")'],
+		});
+	});
+
+	it("keeps the collation of a case insensitive match", async () => {
+		expect(
+			await plan(
+				{
+					query: [
+						new StringMatch({
+							key: "a",
+							value: "x",
+							method: StringMatchMethod.prefix,
+							caseInsensitive: true,
+						}),
+					],
+				},
+				["a"],
+			),
+		).to.deep.equal({
+			named: "t_index_a_collate_nocase",
+			created: ['("a" COLLATE NOCASE)'],
+		});
+	});
+
+	it("does not mutate the columns", async () => {
+		const columns = ["b", "a"];
+		await plan({ query: [equal("a"), equal("b")] }, columns);
+		expect(columns).to.deep.equal(["b", "a"]);
+	});
+
+	it("creates an index once for concurrent queries", async () => {
+		const gate = pDefer<void>();
+		const executed: string[] = [];
+		const planner = new QueryPlanner({
+			exec: async (sql) => {
+				executed.push(sql);
+				await gate.promise;
+			},
+		});
+		const scopes = [equal("a"), equal("a")].map((query) => {
+			const scope = planner.scope({ query: [query], sort: [] });
+			scope.resolveIndex("t", ["a"]);
+			return scope;
+		});
+		let settled = 0;
+		const prepared = scopes.map((scope) =>
+			scope.beforePrepare().then(() => settled++),
+		);
+		await Promise.resolve();
+		expect(executed).to.have.length(1);
+		expect(settled).to.equal(0);
+		gate.resolve();
+		await Promise.all(prepared);
+		expect(settled).to.equal(2);
+	});
+
+	it("fails every query that needs an index it could not create, then retries", async () => {
+		let fail = true;
 		const planner = new QueryPlanner({
 			exec: async () => {
-				execCalls += 1;
-				await execGate;
+				if (fail) throw new Error("disk full");
 			},
 		});
-		const table = "t";
-		const columns = ["key"];
-		const plannable = (value: bigint) =>
-			new PlannableQuery({
-				query: [
-					new IntegerCompare({
-						compare: Compare.Greater,
-						key: "key",
-						value,
-					}),
-				],
-			});
-		const low = plannable(1n);
-		const high = plannable((1n << 63n) + 2n);
-		expect(low.key).to.not.eq(high.key);
-
-		const scope1 = planner.scope(low);
-		scope1.resolveIndex(table, columns);
-		const first = scope1.beforePrepare();
-
-		const scope2 = planner.scope(high);
-		scope2.resolveIndex(table, columns);
-		const second = scope2.beforePrepare();
-
-		releaseExec();
-		await first;
-
-		const timeout = (label: string) =>
-			delay(2000).then(() => {
-				throw new Error(label + " never settled");
-			});
-		await Promise.race([second, timeout("colliding scope")]);
-
-		// a fresh scope for the previously-collided plan key must settle too
-		const scope3 = planner.scope(high);
-		scope3.resolveIndex(table, columns);
-		await Promise.race([
-			scope3.beforePrepare(),
-			timeout("fresh scope for collided plan key"),
+		const prepare = () => {
+			const scope = planner.scope({ query: [equal("a")], sort: [] });
+			scope.resolveIndex("t", ["a"]);
+			return scope.beforePrepare();
+		};
+		const outcomes = await Promise.allSettled([prepare(), prepare()]);
+		expect(outcomes.map((x) => x.status)).to.deep.equal([
+			"rejected",
+			"rejected",
 		]);
-		expect(execCalls).to.eq(1);
+		fail = false;
+		await prepare();
+		await planner.stop();
 	});
 });
 
-describe("PlannableQuery", () => {
-	describe("IntegerCompare", () => {
-		it("key same for small change", async () => {
-			// TODO test all query types
+@variant("query_planner_document")
+class PlannedDocument {
+	@id({ type: "string" })
+	id: string;
 
-			const plannable = new PlannableQuery({
-				query: [
-					new IntegerCompare({
-						compare: Compare.Equal,
-						key: "key",
-						value: 1,
-					}),
-				],
-				sort: [new Sort({ key: "key", direction: SortDirection.ASC })],
-			});
+	@field({ type: "u32" })
+	kind: number;
 
-			const plannableOtherValues = new PlannableQuery({
-				query: [
-					new IntegerCompare({
-						compare: Compare.Equal,
-						key: "key",
-						value: 2,
-					}),
-				],
-				sort: [new Sort({ key: "key", direction: SortDirection.ASC })],
-			});
+	@field({ type: "u32" })
+	owner: number;
 
-			expect(plannable.key).to.eq(plannableOtherValues.key);
-		});
+	@field({ type: vec("u32") })
+	refs: number[];
 
-		it("key different for large diff", async () => {
-			const plannable = new PlannableQuery({
-				query: [
-					new IntegerCompare({
-						compare: Compare.Equal,
-						key: "key",
-						value: 1,
-					}),
-				],
-				sort: [new Sort({ key: "key", direction: SortDirection.ASC })],
-			});
+	constructor(id: string, kind: number, owner: number, refs: number[]) {
+		this.id = id;
+		this.kind = kind;
+		this.owner = owner;
+		this.refs = refs;
+	}
+}
 
-			const plannableOtherValues = new PlannableQuery({
-				query: [
-					new IntegerCompare({
-						compare: Compare.Equal,
-						key: "key",
-						value: 2147483647 + 1,
-					}),
-				],
-				sort: [new Sort({ key: "key", direction: SortDirection.ASC })],
-			});
-
-			expect(plannable.key).to.not.eq(plannableOtherValues.key);
-		});
-
-		it("can generate key from query with nesting", async () => {
-			const ors: And[] = [];
-			for (const point of [1, 2]) {
-				ors.push(
-					new And([
-						new And([
-							new IntegerCompare({
-								key: "key1",
-								compare: Compare.LessOrEqual,
-								value: point,
-							}),
-							new IntegerCompare({
-								key: "key2",
-								compare: Compare.Greater,
-								value: point,
-							}),
-						]),
-						new And([
-							new IntegerCompare({
-								key: "key3",
-								compare: Compare.LessOrEqual,
-								value: point,
-							}),
-							new IntegerCompare({
-								key: "key4",
-								compare: Compare.Greater,
-								value: point,
-							}),
-						]),
-					]),
-				);
-			}
-			let complicatedQuery = [
-				new Or(ors),
-				new IntegerCompare({
-					key: "key5",
-					compare: Compare.Greater,
-					value: 0,
-				}),
-			];
-
-			const plannable = new PlannableQuery({
-				query: toQuery(complicatedQuery),
-				sort: [new Sort({ key: "key5", direction: SortDirection.ASC })],
-			});
-
-			expect(plannable.key).to.be.a("string");
-		});
-	});
-});
-
-describe("QueryPlanner", () => {
-	it("can concurrently with same index", async () => {
-		let executed: string[] = [];
-		let execDelay = 3000;
-
-		const planner = new QueryPlanner({
-			exec: async (query: string) => {
-				await delay(execDelay);
-				executed.push(query);
-			},
-		});
-		const query = new PlannableQuery({ query: [] });
-		const scope1 = planner.scope(query);
-		const scope2 = planner.scope(query);
-
-		const index1 = scope1.resolveIndex("table", ["field1"]);
-		const index2 = scope2.resolveIndex("table", ["field1"]);
-		expect(index1).to.eq(index2);
-
-		const prepare2 = scope2.beforePrepare(); // prepare 2 before 1 even though resolved index form 1
-		await delay(1e2);
-		const prepare1 = scope1.beforePrepare();
-
-		const perform1 = prepare1.then(() =>
-			scope1.perform(async () => {
-				expect(executed).to.have.length(1);
-				expect(executed[0]).to.contain(index1);
-			}),
-		);
-		const perform2 = prepare2.then(() =>
-			scope1.perform(async () => {
-				expect(executed).to.have.length(1);
-				expect(executed[0]).to.contain(index1);
-			}),
-		);
-
-		await perform1;
-		await perform2;
-	});
-
-	it("batches new index candidates into one exec", async () => {
-		let executed: string[] = [];
-
-		const planner = new QueryPlanner({
-			exec: async (query: string) => {
-				executed.push(query);
-			},
-		});
-		const query = new PlannableQuery({ query: [] });
-		const scope = planner.scope(query);
-
-		scope.resolveIndex("table", ["field1", "field2"]);
-		await scope.beforePrepare();
-
-		expect(executed).to.have.length(1);
-		expect(executed[0]).to.contain(
-			"create index if not exists table_index_field1_field2",
-		);
-		expect(executed[0]).to.contain("PRAGMA optimize");
-	});
-
-	it("orders candidates by equality, sort, and range semantics", async () => {
-		let executed: string[] = [];
-
-		const planner = new QueryPlanner({
-			exec: async (query: string) => {
-				executed.push(query);
-			},
-		});
-		const query = new PlannableQuery({
-			query: [
-				new IntegerCompare({
-					key: "a",
-					compare: Compare.Equal,
-					value: 1,
-				}),
-				new IntegerCompare({
-					key: "b",
-					compare: Compare.GreaterOrEqual,
-					value: 0,
-				}),
-			],
-			sort: new Sort({ key: "c", direction: SortDirection.ASC }),
-		});
-		const scope = planner.scope(query);
-
-		scope.resolveIndex("table", ["c", "a", "b"]);
-		await scope.beforePrepare();
-
-		expect(executed).to.have.length(1);
-		expect(executed[0]).to.contain(
-			"create index if not exists table_index_a_c_b",
-		);
-		expect(executed[0]).to.contain(
-			"create index if not exists table_index_a_b_c",
-		);
-	});
-
-	it("does not mutate resolved column order while building stats keys", async () => {
-		const planner = new QueryPlanner({
-			exec: async () => {},
-		});
-		const query = new PlannableQuery({ query: [] });
-		const scope = planner.scope(query);
-		const columns = ["field2", "field1"];
-
-		scope.resolveIndex("table", columns);
-
-		expect(columns).to.deep.equal(["field2", "field1"]);
-	});
-
-	it("keeps hard INDEXED BY compatibility mode by default", async () => {
-		const defaultPlanner = new QueryPlanner({
-			exec: async () => {},
-		});
-		const relaxedPlanner = new QueryPlanner({
-			exec: async () => {},
-			forceIndexes: false,
-		});
-
-		const defaultScope = defaultPlanner.scope(new PlannableQuery({ query: [] }));
-		const relaxedScope = relaxedPlanner.scope(new PlannableQuery({ query: [] }));
-
-		expect(defaultScope.forceIndex).to.equal(true);
-		expect(relaxedScope.forceIndex).to.equal(false);
-	});
-
-	it("relaxes ambiguous child-table predicates until the index has warmed", async () => {
-		const planner = new QueryPlanner({
-			exec: async () => {},
-		});
-		const scope = planner.scope(new PlannableQuery({ query: [] }));
-
-		scope.resolveIndex("child", ["__parent_id", "value"]);
-		expect(scope.forceIndex).to.equal(false);
-
-		scope.resolveIndex("root", ["value"]);
-		expect(scope.forceIndex).to.equal(true);
-
-		for (let i = 0; i < 6_000; i++) {
-			scope.resolveIndex("child", ["__parent_id", "value"]);
+describe("planned statements", () => {
+	it("seek in the index the planner created, already in order", async () => {
+		const { indices, store } = await setup({ schema: PlannedDocument });
+		for (let i = 0; i < 200; i++) {
+			await store.put(
+				new PlannedDocument(`${1000 + i}`, i % 4, i % 10, [i, i + 1]),
+			);
 		}
-		expect(scope.forceIndex).to.equal(true);
+		const db = (indices as SQLiteIndices).properties.db;
+		const statements: string[] = [];
+		const prepare = db.prepare.bind(db);
+		db.prepare = ((sql: string, id?: string) => {
+			statements.push(sql);
+			return prepare(sql, id);
+		}) as typeof db.prepare;
+		const search = async (query: Query[], sort?: Sort) => {
+			statements.length = 0;
+			const iterator = store.iterate({ query, sort });
+			const ids = (await iterator.next(3)).map((row) => row.id.primitive);
+			await iterator.close();
+			const sql = statements.find((x) => /^select/i.test(x))!;
+			const explain = await prepare(`explain query plan ${sql}`);
+			const steps: { detail: string }[] = await explain.all(
+				new Array((sql.match(/\?/g) ?? []).length).fill(1),
+			);
+			await explain.finalize?.();
+			return { ids, steps: steps.map((step) => step.detail).join("\n") };
+		};
+
+		const sorted = await search([equal("kind")], by("id"));
+		expect(sorted.ids).to.deep.equal(["1001", "1005", "1009"]);
+		expect(sorted.steps).to.match(/USING (COVERING )?INDEX \w+_index_kind /);
+		expect(sorted.steps).to.not.contain("ORDER BY");
+
+		const both = await search([equal("owner"), equal("kind")]);
+		expect(both.ids).to.deep.equal(["1001", "1021", "1041"]);
+		expect(both.steps).to.match(/_index_kind_owner \(kind=\? AND owner=\?\)/);
+
+		const byRef = await search([compare("refs", Compare.Equal, 7)]);
+		expect(byRef.ids).to.deep.equal(["1006", "1007"]);
+
+		const names = await prepare(
+			"select name from sqlite_master where type = 'index' and sql is not null order by name",
+		);
+		const rows: { name: string }[] = await names.all([]);
+		await names.finalize?.();
+		expect(rows.map((row) => row.name.split("_index_")[1])).to.deep.equal([
+			"__parent_id",
+			"value___parent_id",
+			"kind",
+			"kind_owner",
+		]);
 	});
 });
 

@@ -24,10 +24,7 @@ import type {
 	ReplicationDomain,
 	ReplicationDomainConstructor,
 } from "../../../src/replication-domain.js";
-import type {
-	SyncOptions,
-	SynchronizerConstructor,
-} from "../../../src/sync/index.js";
+import type { SyncOptions } from "../../../src/sync/index.js";
 import type { TestSetupConfig } from "../../utils.js";
 import { JSON_ENCODING } from "./encoding.js";
 
@@ -75,7 +72,7 @@ export type Args<
 	canReplicate?: (publicKey: PublicSignKey) => Promise<boolean> | boolean;
 	onMessage?: (msg: TransportMessage, context: RequestContext) => Promise<void>;
 	setup?: TestSetupConfig<R>;
-	sync?: SyncOptions<R>;
+	sync?: SyncOptions;
 	domain?: ReplicationDomainConstructor<D>;
 	nativeGraph?: boolean;
 	nativeBackbone?: SharedLogOptions<Operation<T>, D, R>["nativeBackbone"];
@@ -152,7 +149,6 @@ export class EventStore<
 			respondToIHaveTimeout: properties?.respondToIHaveTimeout,
 			distributionDebounceTime: 50, // to make tests fast
 			domain: (properties?.domain ?? (properties?.setup as any)?.domain) as any,
-			syncronizer: properties?.setup?.syncronizer as SynchronizerConstructor<R>,
 			sync: properties?.sync,
 			nativeGraph: properties?.nativeGraph,
 			nativeBackbone: properties?.nativeBackbone,

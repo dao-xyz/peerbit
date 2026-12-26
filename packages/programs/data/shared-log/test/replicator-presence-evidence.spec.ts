@@ -58,16 +58,9 @@ describe("waitForReplicator presence evidence", () => {
 		log.cancelReplicationInfoRequests(peerHash);
 
 		let discoveryHint = false;
-		const originalTopicSubscribers = log._getTopicSubscribers.bind(log);
 		sandbox
-			.stub(log, "_getTopicSubscribers")
-			.callsFake(async (topic) =>
-				topic === db0.log.rpc.topic
-					? discoveryHint
-						? [remoteKey]
-						: []
-					: originalTopicSubscribers(topic),
-			);
+			.stub(log, "getReachablePeers")
+			.callsFake(async () => new Set(discoveryHint ? [peerHash] : []));
 		const originalConfirm =
 			liveness.confirmReplicatorSubscriberPresence.bind(liveness);
 		let hintedConfirmations = 0;

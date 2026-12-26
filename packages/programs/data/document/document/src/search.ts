@@ -792,8 +792,7 @@ export type WithContext<I> = {
 	__context: types.Context;
 } & I;
 
-export type DocumentIndexWriteSession<I extends Record<string, any>> =
-	indexerTypes.OrderedIndexWriteSession<WithContext<I>>;
+const MAX_HEADS_PER_QUERY = 256;
 
 export const INDEX_CONTEXT_SHAPE = {
 	__context: {
@@ -897,7 +896,7 @@ type IndexableClass<I> = new (
 	context: types.Context,
 ) => WithContext<I>;
 
-type ContextualPutOptions = {
+export type ContextualPutOptions = {
 	replace?: boolean;
 	encodedValue?: Uint8Array;
 	encodedValueParts?: {
@@ -995,23 +994,18 @@ type ContextualIndexPut<I> = {
 	) => Promise<void> | void;
 };
 
+type ContextualRow<I> = {
+	index: number;
+	id: indexerTypes.IdKey;
+	context: types.Context;
+	options?: ContextualPutOptions;
+	indexable: I;
+};
+
 type ContextHeadIndex<I> = {
 	getByContextHead?: (
 		head: string,
 	) => indexerTypes.IndexedResult<WithContext<I>> | undefined;
-	getByContextHeadBatch?: (
-		heads: string[],
-	) => Array<indexerTypes.IndexedResult<WithContext<I>> | undefined>;
-	getIdByContextHead?: (head: string) => indexerTypes.IdKey | undefined;
-};
-
-type ExactDeleteIndex = {
-	delIdsNoReturn?: (
-		deleteIds: Array<indexerTypes.IdKey | indexerTypes.Ideable>,
-	) => Promise<void> | void;
-	delIds?: (
-		deleteIds: Array<indexerTypes.IdKey | indexerTypes.Ideable>,
-	) => Promise<indexerTypes.IdKey[]> | indexerTypes.IdKey[];
 };
 
 type ContextHeadDeleteIndex = {
@@ -1201,23 +1195,6 @@ export class DocumentIndex<
 
 	get valueEncoding() {
 		return this._valueEncoding;
-	}
-
-	public canUseOrderedWriteSession(): boolean {
-		return (
-			!this.isProgramValued &&
-			typeof this.index.withOrderedWriteSession === "function"
-		);
-	}
-
-	public async withOrderedWriteSession<R>(
-		operation: (session: DocumentIndexWriteSession<I>) => MaybePromise<R>,
-	): Promise<R> {
-		const withSession = this.index.withOrderedWriteSession;
-		if (!withSession) {
-			throw new Error("Backing index does not support ordered write sessions");
-		}
-		return withSession.call(this.index, operation) as MaybePromise<R>;
 	}
 
 	private ensurePrefetchAccumulator() {
@@ -2185,7 +2162,9 @@ export class DocumentIndex<
 			if (replaced) {
 				try {
 					await this._query.send(
-						new types.CloseIteratorRequest({ id: replaced.response.request.id }),
+						new types.CloseIteratorRequest({
+							id: replaced.response.request.id,
+						}),
 						{
 							signal: AbortSignal.timeout(CLOSE_ITERATOR_REQUEST_TIMEOUT),
 							mode: new SilentDelivery({ to: [ctx.from], redundancy: 1 }),
@@ -2639,63 +2618,34 @@ export class DocumentIndex<
 		return (this.index as ContextHeadIndex<I>).getByContextHead?.(head);
 	}
 
-	public async getIdentityIndexedKeyByHead(
-		head: string,
-	): Promise<indexerTypes.IdKey | undefined> {
-		const key = this.getIndexedKeyByHead(head);
-		if (key) {
-			return key;
-		}
-		const indexed = await this.getIdentityIndexedByHead(head);
-		return indexed?.id;
-	}
-
-	private getIndexedKeyByHead(head: string): indexerTypes.IdKey | undefined {
-		const getIdByHead = (this.index as ContextHeadIndex<I>).getIdByContextHead;
-		return typeof getIdByHead === "function"
-			? getIdByHead.call(this.index, head)
-			: undefined;
-	}
-
-	public getIndexedKeysByHeads(
+	/** The ids of the rows that show one of these entries. */
+	public async getIdsByHead(
 		heads: string[],
-	): Array<indexerTypes.IdKey | undefined> | undefined {
-		const getIdByHead = (this.index as ContextHeadIndex<I>).getIdByContextHead;
-		if (typeof getIdByHead !== "function") {
-			return;
+	): Promise<{ id: indexerTypes.IdKey; head: string }[]> {
+		const rows: { id: indexerTypes.IdKey; head: string }[] = [];
+		try {
+			for (let i = 0; i < heads.length; i += MAX_HEADS_PER_QUERY) {
+				const query = heads.slice(i, i + MAX_HEADS_PER_QUERY).map(
+					(value) =>
+						new indexerTypes.StringMatch({
+							key: ["__context", "head"],
+							value,
+						}),
+				);
+				const found = await this.index
+					.iterate(
+						{ query: new indexerTypes.Or(query) },
+						{ shape: INDEX_CONTEXT_SHAPE },
+					)
+					.all();
+				for (const { id, value } of found) {
+					rows.push({ id, head: value.__context.head });
+				}
+			}
+		} catch (error) {
+			this.recoverClosedRemoval(error);
 		}
-		return heads.map((head) => getIdByHead.call(this.index, head));
-	}
-
-	public tryGetIdentityIndexedKeyByHead(head: string): {
-		supported: boolean;
-		key?: indexerTypes.IdKey;
-	} {
-		const getIdByHead = (this.index as ContextHeadIndex<I>).getIdByContextHead;
-		if (typeof getIdByHead !== "function") {
-			return { supported: false };
-		}
-		return {
-			supported: true,
-			key: getIdByHead.call(this.index, head),
-		};
-	}
-
-	public async getIdentityIndexedByHeads(
-		heads: string[],
-	): Promise<
-		Array<indexerTypes.IndexedResult<WithContext<I>> | undefined> | undefined
-	> {
-		if (!this.canGetIdentityIndexedByHead()) {
-			return;
-		}
-		const batch = (this.index as ContextHeadIndex<I>).getByContextHeadBatch;
-		if (batch) {
-			return batch.call(this.index, heads);
-		}
-		return Promise.all(
-			heads.map((head) => this.getIdentityIndexedByHead(head)),
-		);
+		return rows;
 	}
 
 	public canGetIdentityIndexedByHead(): boolean {
@@ -2704,14 +2654,6 @@ export class DocumentIndex<
 			this.indexedTypeIsDocumentType &&
 			!this.isProgramValued &&
 			typeof (this.index as ContextHeadIndex<I>).getByContextHead === "function"
-		);
-	}
-
-	public canGetIndexedKeyByHead(): boolean {
-		return (
-			!this.isProgramValued &&
-			typeof (this.index as ContextHeadIndex<I>).getIdByContextHead ===
-				"function"
 		);
 	}
 
@@ -3260,112 +3202,25 @@ export class DocumentIndex<
 		return indexedValues.map((item) => item.value);
 	}
 
-	public async put(
-		value: T,
-		id: indexerTypes.IdKey,
-		entry: Entry<Operation>,
-		existing:
-			| indexerTypes.IndexedResult<WithContext<I>>
-			| indexerTypes.IndexedResult<IndexedContextOnly<I>>
-			| null
-			| undefined,
-		orderedSession?: DocumentIndexWriteSession<I>,
-	): Promise<{ context: types.Context; indexable: I }> {
-		const existingDefined =
-			existing === undefined
-				? await (orderedSession ?? this.index).get(id, {
-						shape: INDEX_CONTEXT_SHAPE,
-					})
-				: existing;
-		const context = new types.Context({
-			created:
-				existingDefined?.value.__context.created ||
-				entry.meta.clock.timestamp.wallTime,
-			modified: entry.meta.clock.timestamp.wallTime,
-			head: entry.hash,
-			gid: entry.meta.gid,
-			size: entry.payload.byteLength,
-		});
-		return this.putWithContext(
-			value,
-			id,
-			context,
-			{
-				replace: existingDefined != null,
-				transformFacts: { entryPublicKeys: entry.publicKeys },
-			},
-			orderedSession,
-		);
-	}
-
 	public async putWithContext(
 		value: T,
 		id: indexerTypes.IdKey,
 		context: types.Context,
 		options?: ContextualPutOptions,
-		orderedSession?: DocumentIndexWriteSession<I>,
 	): Promise<{ context: types.Context; indexable: I }> {
-		const idString = id.primitive;
-		this.cacheResolvedValue(idString, value, context.head);
-		const valueToIndex = this.transformerIsIdentity
-			? (value as any as I)
-			: await this.transformWithDetachedFacts(
-					value,
-					context,
-					options?.transformFacts,
-				);
-
-		coerceWithIndexed(value, valueToIndex);
-
-		coerceWithContext(value, context);
-
-		try {
-			const contextualPut =
-				!orderedSession && this.transformerIsIdentity
-					? (this.index as ContextualIndexPut<I>).putWithContext
-					: undefined;
-			if (orderedSession) {
-				await orderedSession.put(
-					new this.wrappedIndexedType(valueToIndex, context),
-					id,
-					stripEncodedValue(options),
-				);
-			} else if (contextualPut) {
-				const encodedValueParts = this.encodeContextualIndexedValueParts(
-					options?.encodedValue,
-					context,
-				);
-				await contextualPut.call(
-					this.index,
-					valueToIndex,
-					id,
-					context,
-					encodedValueParts
-						? { ...options, encodedValue: undefined, encodedValueParts }
-						: options?.encodedValue
-							? { ...options, encodedValue: undefined }
-							: options,
-				);
-			} else {
-				const wrappedValueToIndex = new this.wrappedIndexedType(
-					valueToIndex as I,
-					context,
-				);
-				await this.index.put(
-					wrappedValueToIndex,
-					id,
-					stripEncodedValue(options),
-				);
-			}
-		} catch (error) {
-			if (error instanceof indexerTypes.NotStartedError && this.closed) {
-				return { context, indexable: valueToIndex };
-			}
-			throw error;
+		const [result] = await this.putManyWithContext([
+			{ value, id, context, options },
+		]);
+		if (result!.status === "rejected") {
+			throw result!.reason;
 		}
-		return { context, indexable: valueToIndex };
+		return result!.value;
 	}
 
+	/**
+	 * Transforms and stores documents. One for which this fails does not keep the
+	 * others out.
+	 */
 	public async putManyWithContext(
 		values: Array<{
 			value: T;
@@ -3373,107 +3228,82 @@ export class DocumentIndex<
 			context: types.Context;
 			options?: ContextualPutOptions;
 		}>,
-	): Promise<Array<{ context: types.Context; indexable: I }>> {
-		if (values.length === 0) {
-			return [];
-		}
-		let transformed: Array<
-			(typeof values)[number] & {
-				indexable: I;
+	): Promise<PromiseSettledResult<{ context: types.Context; indexable: I }>[]> {
+		const results = await Promise.allSettled(
+			values.map(async ({ value, id, context, options }, index) => {
+				this.cacheResolvedValue(id.primitive, value, context.head);
+				const indexable = this.transformerIsIdentity
+					? (value as any as I)
+					: await this.transformWithDetachedFacts(
+							value,
+							context,
+							options?.transformFacts,
+						);
+				coerceWithIndexed(value, indexable);
+				coerceWithContext(value, context);
+				return { index, id, context, options, indexable };
+			}),
+		);
+		const store = async (rows: ContextualRow<I>[]): Promise<void> => {
+			try {
+				await this.putRows(rows);
+			} catch (reason) {
+				if (rows.length === 1) {
+					results[rows[0]!.index] = { status: "rejected", reason };
+				} else {
+					for (const row of rows) {
+						await store([row]);
+					}
+				}
 			}
-		>;
-		if (this.transformerIsIdentity) {
-			transformed = new Array(values.length);
-			for (let i = 0; i < values.length; i++) {
-				const item = values[i]!;
-				this.cacheResolvedValue(
-					item.id.primitive,
-					item.value,
-					item.context.head,
-				);
-				const indexable = item.value as any as I;
-				coerceWithIndexed(item.value, indexable);
-				coerceWithContext(item.value, item.context);
-				transformed[i] = { ...item, indexable };
-			}
-		} else {
-			transformed = await Promise.all(
-				values.map(async (item) => {
-					this.cacheResolvedValue(
-						item.id.primitive,
-						item.value,
-						item.context.head,
-					);
-					const indexable = await this.transformer(item.value, item.context);
-					coerceWithIndexed(item.value, indexable);
-					coerceWithContext(item.value, item.context);
-					return { ...item, indexable };
-				}),
-			);
-		}
+		};
+		await store(
+			results.flatMap((result) =>
+				result.status === "fulfilled" ? [result.value] : [],
+			),
+		);
+		return results;
+	}
 
+	private async putRows(rows: ContextualRow<I>[]): Promise<void> {
+		const contextual = this.transformerIsIdentity
+			? (this.index as ContextualIndexPut<I>)
+			: undefined;
+		const wrap = ({ indexable, context }: ContextualRow<I>) =>
+			new this.wrappedIndexedType(indexable, context);
 		try {
-			const contextualBatchPut = this.transformerIsIdentity
-				? (this.index as ContextualIndexPut<I>).putWithContextBatch
-				: undefined;
-			if (contextualBatchPut) {
-				await contextualBatchPut.call(
-					this.index,
-					transformed.map((item) => ({
-						value: item.indexable,
-						id: item.id,
-						context: item.context,
-						options: this.withContextualEncodedValue(
-							item.options,
-							item.context,
-						),
+			if (rows.length > 1 && contextual?.putWithContextBatch) {
+				await contextual.putWithContextBatch(
+					rows.map(({ indexable, id, context, options }) => ({
+						value: indexable,
+						id,
+						context,
+						options: this.withContextualEncodedValue(options, context),
 					})),
 				);
-			} else if (
-				transformed.every((item) => item.options?.replace !== true) &&
-				this.index.putBatch
-			) {
-				await this.index.putBatch(
-					transformed.map(
-						(item) => new this.wrappedIndexedType(item.indexable, item.context),
-					),
-				);
+			} else if (rows.length > 1 && this.index.putBatch) {
+				await this.index.putBatch(rows.map(wrap));
 			} else {
-				const contextualPut = this.transformerIsIdentity
-					? (this.index as ContextualIndexPut<I>).putWithContext
-					: undefined;
-				for (const item of transformed) {
-					if (contextualPut) {
-						await contextualPut.call(
-							this.index,
-							item.indexable,
-							item.id,
-							item.context,
-							this.withContextualEncodedValue(item.options, item.context),
+				for (const row of rows) {
+					const { indexable, id, context, options } = row;
+					if (contextual?.putWithContext) {
+						await contextual.putWithContext(
+							indexable,
+							id,
+							context,
+							this.withContextualEncodedValue(options, context),
 						);
 					} else {
-						await this.index.put(
-							new this.wrappedIndexedType(item.indexable, item.context),
-							item.id,
-							stripEncodedValue(item.options),
-						);
+						await this.index.put(wrap(row), id, stripEncodedValue(options));
 					}
 				}
 			}
 		} catch (error) {
 			if (error instanceof indexerTypes.NotStartedError && this.closed) {
-				return transformed.map((item) => ({
-					context: item.context,
-					indexable: item.indexable,
-				}));
+				return;
 			}
 			throw error;
 		}
-
-		return transformed.map((item) => ({
-			context: item.context,
-			indexable: item.indexable,
-		}));
 	}
 
 	public _cacheResolvedIdentityValue(
@@ -3510,9 +3340,11 @@ export class DocumentIndex<
 			options.encodedValue,
 			context,
 		);
-		return encodedValueParts
-			? { ...options, encodedValue: undefined, encodedValueParts }
-			: options;
+		return {
+			...options,
+			encodedValue: undefined,
+			...(encodedValueParts && { encodedValueParts }),
+		};
 	}
 
 	private encodeContextualIndexedValueParts(
@@ -3530,13 +3362,6 @@ export class DocumentIndex<
 			prefix: encodedValue,
 			suffix: encodeContextSuffix(context),
 		};
-	}
-
-	public del(key: indexerTypes.IdKey) {
-		this.deleteResolvedCacheForKey(key);
-		return this.index.del({
-			query: [indexerTypes.getMatcher(this.indexBy, key.key)],
-		});
 	}
 
 	/**
@@ -3596,7 +3421,7 @@ export class DocumentIndex<
 	 * the teardown window rather than a failure.
 	 *
 	 * This exists because the guard used to be one-legged: the read leg
-	 * (`Documents.getLocalIndexedContextForChange`) tolerated a closed index while
+	 * (`Documents.getLocalIndexedContextsForChange`) tolerated a closed index while
 	 * the remove leg did not, so a DELETE-carrying change still threw out of a
 	 * join in exactly the window the read guard was written for. A guard that
 	 * covers one direction of the same operation is worse than none, because it
@@ -3613,64 +3438,9 @@ export class DocumentIndex<
 		throw error;
 	}
 
-	public async delMany(keys: indexerTypes.IdKey[]): Promise<void> {
-		if (keys.length === 0) {
-			return;
-		}
-		for (const key of keys) {
-			this.deleteResolvedCacheForKey(key);
-		}
-		try {
-			const delIdsNoReturn = (this.index as ExactDeleteIndex).delIdsNoReturn;
-			if (delIdsNoReturn) {
-				await delIdsNoReturn.call(this.index, keys);
-				return;
-			}
-			const delIds = (this.index as ExactDeleteIndex).delIds;
-			if (delIds) {
-				await delIds.call(this.index, keys);
-				return;
-			}
-			await Promise.all(keys.map((key) => this.del(key)));
-		} catch (error) {
-			this.recoverClosedRemoval(error);
-		}
-	}
-
 	public clearResolvedCacheForKeys(keys: indexerTypes.IdKey[]): void {
 		for (const key of keys) {
 			this.deleteResolvedCacheForKey(key);
-		}
-	}
-
-	public delManyMaybe(keys: indexerTypes.IdKey[]): MaybePromise<void> {
-		if (keys.length === 0) {
-			return;
-		}
-		for (const key of keys) {
-			this.deleteResolvedCacheForKey(key);
-		}
-		// The native index answers synchronously and may throw synchronously, so
-		// both shapes need the guard - see recoverClosedRemoval.
-		const guard = (result: MaybePromise<unknown>): MaybePromise<void> =>
-			isPromiseLike(result)
-				? result.then(
-						() => undefined,
-						(error: unknown) => this.recoverClosedRemoval(error),
-					)
-				: undefined;
-		try {
-			const delIdsNoReturn = (this.index as ExactDeleteIndex).delIdsNoReturn;
-			if (delIdsNoReturn) {
-				return guard(delIdsNoReturn.call(this.index, keys));
-			}
-			const delIds = (this.index as ExactDeleteIndex).delIds;
-			if (delIds) {
-				return guard(delIds.call(this.index, keys));
-			}
-			return guard(Promise.all(keys.map((key) => this.del(key))));
-		} catch (error) {
-			return this.recoverClosedRemoval(error);
 		}
 	}
 
@@ -4090,12 +3860,8 @@ export class DocumentIndex<
 			} else {
 				const context = result.value.__context;
 				const head = serializableHeads[i];
-				if (replicateIndexFlag) {
-					if (!head) {
-						continue;
-					}
-					// assume remote peer will start to replicate (TODO is this ideal?)
-					this._log.addPeersToGidPeerHistory(context.gid, [from.hashcode()]);
+				if (replicateIndexFlag && !head) {
+					continue;
 				}
 
 				filteredResults.push(

@@ -55,14 +55,14 @@ backend:
 | `<setup> start/stop replicate on connect`                    | 2/2           |
 | `<setup> sync` (manually synced entries)                     | 2/2           |
 
-`<setup>` is `u32-simple` or `u64-iblt` (the active `testSetups`). `replicate`'s
+`<setup>` is `u32` or `u64` (the active `testSetups`). `replicate`'s
 `persistance` block includes the close→reopen restart cases, which pass thanks to
 the rust-indexer reopen fix (#1019).
 
 One setup-specific pending case is excluded explicitly from the strict selector:
-`u32-simple replication degree commit options control per commmit put before join
+`u32 replication degree commit options control per commmit put before join
 converges under deterministic pubsub chaos` is declared with `it.skip` because
-that scenario is u64-only. Its active `u64-iblt` counterpart remains covered.
+that scenario is u64-only. Its active `u64` counterpart remains covered.
 The gate therefore runs 147 active tests / 0 pending, and Mocha's
 `--forbid-pending` makes any newly skipped selected test fail the blocking leg.
 
@@ -75,7 +75,7 @@ once" assertion measures the same thing on both backends. The companion
 repair-hint filter these tests use to exclude legitimate re-sends was likewise
 made backend-agnostic (`isRepairHintExchangeHeadsMessage`, recognizing the
 `EXCHANGE_HEADS_REPAIR_HINT` reserved bit on both message types), since the
-product tags that bit identically on both paths (`pushRepairEntries` in
+product tags that bit identically on both paths (`pushEntryHashes` in
 `src/index.ts`). Both changes are test-only and no-ops for the default (JS) count.
 
 `start/stop replicate on connect` is the single test lifted from the otherwise
@@ -103,7 +103,6 @@ number of frames (e.g. via authoritative push / different sync batching), so the
 counters differ. Convergence is correct; only the counter assertion fails.
 
 - `one way > it does not fetch missing entries from remotes when exchanging heads to remote`
-- `replication > retries simple sync when first response is dropped`
 - `leader > will consider in flight` (leader.spec — not in the allowlist describes)
 
 **`redundancy > only sends entries once …` — RESOLVED and now covered.** These
@@ -122,7 +121,7 @@ not a behavioral divergence. The 8 tests (4 variants × 2 setups) are now in the
 allowlist, 8/8 green.
 
 **Root cause for the remaining Class-B entries:** the per-message counters layered
-on the JS wire (e.g. fetch-event counts, dropped-response retry counts) are still
+on the JS wire (e.g. fetch-event counts) are still
 backend-coupled — they count JS-wire receive events that the native raw-exchange
 path does not emit the same way. Making those counters backend-agnostic (or
 asserting on convergence instead of counts) is the next widening step for the
@@ -134,15 +133,6 @@ still-excluded Class-B tests above.
   integration tests, e.g. `a smaller replicator join leave joins`). Under the
   full native backbone these exercise code paths the narrower native modes do not,
   and diverge. Excluded as a unit (`replication degree update`).
-
-### Finding-B — scoping (native converges via authoritative push)
-
-- `commit options > control per commmit put before join repairs when joiner
-request responses are dropped` (u64-iblt only). The JS path repairs by
-  re-requesting dropped joiner responses; the native path instead converges via
-  authoritative push, so the "responses were re-requested" assertion does not
-  hold. Final state converges. All the other authoritative-repair tests in
-  `commit options` are **green** and are covered by the leg.
 
 ### S1 — hollow-head parity (FIXED)
 
@@ -180,14 +170,14 @@ classes below. They are **not** addressed by the S1 fix and remain excluded:
 restart replicate` durability case, and expected to be addressed the same way
   (a directory-backed native analog) — tracked as the S2a durability follow-up.
 - `replication degree > time out when pending IHave are never resolved` →
-  **Class-B / Finding-B (converge-vs-timeout)**. The native path converges via
+  **Class-B (converge-vs-timeout)**. The native path converges via
   authoritative push rather than sitting on the pending-IHave timeout the test
   asserts; final state is correct, the timing/counter assertion is not backend-
   agnostic. Verified unaffected by the S2b crash fix (below): still fails only on
   the `expected promise to be rejected with 'Timeout' but it was fulfilled`
   assertion, no crash. Stays excluded.
 - `replication degree > does not confirm checked prune from a shallow-only entry`
-  → **Class-B / Finding-B (converge-vs-timeout)**. Same class: the native
+  → **Class-B (converge-vs-timeout)**. Same class: the native
   raw-exchange path confirms/converges differently than the JS wire-event counter
   the test asserts on; convergence is correct, the counter/confirmation assertion
   is backend-coupled. Verified against the S2b crash fix (below): it does **not**
@@ -233,7 +223,7 @@ head`; apply → no throw.
 
 **Impact on the two S2b-tracked prune tests:** neither is folded into the
 allowlist. Both **stop being a crash class** but still fail on the
-converge-vs-timeout (Class-B / Finding-B) assertion — the native path converges
+converge-vs-timeout (Class-B) assertion — the native path converges
 (prune fulfilled) where the test asserts `Timeout`. They stay excluded; see the
 S1 "mis-bucket" catalog above for the per-test verdict. (In practice these
 specific shared-log tests never surfaced the crash — their `index.put(shallow)`

@@ -291,10 +291,17 @@ describe("receive admission replication-info V2 retained-session stream renewal"
 					expect(logs[0]._v2Send._sendStates.get(hashes[1])).to.equal(
 						sendState,
 					);
-					expect(fullAttempts.length).to.be.greaterThan(beforeRecoveryAttempts);
-					expect(
-						fullAttempts.at(-1)!.sequence > lastFailedFull!.sequence,
-					).to.equal(true);
+					if (backoff) {
+						expect(fullAttempts.length).to.be.greaterThan(
+							beforeRecoveryAttempts,
+						);
+						expect(
+							fullAttempts.at(-1)!.sequence > lastFailedFull!.sequence,
+						).to.equal(true);
+					} else {
+						// The transport repeats the lost message on the new stream.
+						expect(fullAttempts).to.have.length(beforeRecoveryAttempts);
+					}
 					expect(fullAttempts.at(-1)!.senderEpoch).to.deep.equal(
 						lastFailedFull!.senderEpoch,
 					);

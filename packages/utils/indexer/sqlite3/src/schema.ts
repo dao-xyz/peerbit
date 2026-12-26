@@ -308,6 +308,7 @@ export interface Table {
 	primary: string | false;
 	primaryIndex: number; // can be -1 for nested tables TODO make it more clear
 	primaryField?: SQLField; // can be undefined for nested tables TODO make it required
+	existenceField?: SQLField; // tells whether an inlined object that can be unset is set
 	path: string[];
 	parentPath: string[] | undefined; // field path of the parent where this table originates from
 	fields: SQLField[];
@@ -361,6 +362,7 @@ export const getSQLTable = (
 			primaryField: fields.find((x) => x.isPrimary)!,
 			primary,
 			primaryIndex: fields.findIndex((x) => x.isPrimary),
+			existenceField: fromOptionalField ? fields[fields.length - 1] : undefined,
 			children: dependencies,
 			parent: undefined,
 			referencedInArray: false,
@@ -438,10 +440,6 @@ const FOREIGN_VALUE_PROPERTY = "value";
 const clazzCanBeInlined = (clazz: Constructor<any>) => {
 	return (getDependencies(clazz, 0)?.length ?? 0) === 0;
 };
-
-interface SimpleNested {
-	[FOREIGN_VALUE_PROPERTY]: any;
-}
 
 const getInlineObjectExistColumnName = () => {
 	return "_exist";
@@ -547,7 +545,7 @@ export const getSQLFields = (
 			chilCtor = elementType as Constructor<any>;
 		} else {
 			@variant(WRAPPED_SIMPLE_VALUE_VARIANT)
-			class SimpleNested implements SimpleNested {
+			class SimpleNested {
 				@fieldDecalaration({ type: elementType })
 				[FOREIGN_VALUE_PROPERTY]: any;
 
@@ -1037,7 +1035,7 @@ export const insert = async (
 					(values, table) => {
 						if (table.inline) {
 							bindableValues.push(...values); // insert the bindable values into the parent bindable array
-							if (field.type instanceof OptionKind) {
+							if (table.existenceField) {
 								bindableValues.push(1); // assign the value "true" to the exist field column
 							}
 							return undefined;
@@ -1089,12 +1087,8 @@ export const insert = async (
 	/* return [result, ...ret]; */
 };
 
-export const getTablePrefixedField = (
-	table: Table,
-	key: string,
-	skipPrefix: boolean = false,
-) =>
-	`${skipPrefix ? "" : table.name + "#"}${getInlineTableFieldName(table.path.slice(1), key)}`;
+export const getTablePrefixedField = (table: Table, key: string) =>
+	`${table.name}#${getInlineTableFieldName(table.path.slice(1), key)}`;
 export const getTableNameFromPrefixedField = (prefixedField: string) =>
 	prefixedField.split("#")[0];
 
@@ -1141,7 +1135,11 @@ const matchFieldInShape = (
 			}
 			let nextShape = currentShape[field.path[i]];
 			if (nextShape === undefined) {
-				return false;
+				// Whether an object is set is part of any shape of it.
+				return (
+					field.describesExistenceOfAnother !== undefined &&
+					i === field.path.length - 1
+				);
 			}
 			if (nextShape === true) {
 				return true;
@@ -1249,9 +1247,9 @@ export const selectAllFieldsFromTable = (
 						resolveField = `CAST(${resolveField} AS TEXT)`;
 					}
 
-					// if field is blob we need to convert it to hex string
+					// if field is blob we need to convert it to hex string (HEX(NULL) is '')
 					if (field.type === "BLOB") {
-						resolveField = `HEX(${resolveField})`;
+						resolveField = `CASE WHEN ${resolveField} IS NOT NULL THEN HEX(${resolveField}) END`;
 					}
 
 					if (first) {
@@ -1347,238 +1345,213 @@ const getNonInlinedTable = (from: Table) => {
 	return current;
 };
 
-// the inverse of resolveFieldValues
-export const resolveInstanceFromValue = async <
-	T,
-	S extends types.Shape | undefined,
->(
-	fromTablePrefixedValues: Record<string, any>,
-	tables: Map<string, Table>,
+/**
+ * Rows of `table` with the parent `parentId` that a row does not hold. `read`
+ * takes them once they are fetched.
+ */
+export type ChildRows = {
+	parentId: any;
+	table: Table;
+	read: (rows: Record<string, any>[]) => void;
+};
+
+/**
+ * Reads a row into an instance, which is complete once the child rows added to
+ * `missing` are read too.
+ */
+export type RowReader = (row: Record<string, any>, missing: ChildRows[]) => any;
+
+/**
+ * Compiles the inverse of `insert` for the rows of `table`: the schema is looked
+ * up here, once, and not for every row.
+ *
+ * A row of a search (`selectAllFieldsFromTable`) names its columns
+ * `table#column`, and holds the nested objects, and each array as the JSON of
+ * its child rows. A child row names its columns without the table, and holds
+ * inlined objects only.
+ */
+const compileRowReader = (
 	table: Table,
-	resolveChildren: (parentId: any, table: Table) => Promise<any[]>,
-	tablePrefixed: boolean,
-	shape?: S,
-): Promise<types.ReturnTypeFromShape<T, S>> => {
-	const fields = getSchema(table.ctor).fields;
-	const obj: any = {};
+	tables: Map<string, Table>,
+	shape: types.Shape | undefined,
+	isChildRow: boolean,
+): RowReader => {
+	const owner = getNonInlinedTable(table);
+	const column = (name: string, of: Table = owner) =>
+		isChildRow ? name : getTablePrefixedField(of, name);
+	const ownerId = column(owner.primary as string);
+	const readFields: ((
+		instance: any,
+		row: Record<string, any>,
+		missing: ChildRows[],
+	) => void)[] = [];
 
-	const handleNested = async (
-		field: Field,
-		isOptional: boolean,
-		isArray: boolean,
-	) => {
-		const subTables = getTableFromField(table, tables, field); // TODO fix
+	for (const field of getSchema(table.ctor).fields) {
+		const { key } = field;
+		const fieldShape = shape?.[key];
+		if (shape && !fieldShape) {
+			continue;
+		}
+		const isOptional = field.type instanceof OptionKind;
+		const type = isOptional ? unwrapNestedType(field.type) : field.type;
 
-		let maybeShape = shape?.[field.key];
-		const subshapeIsArray = Array.isArray(maybeShape);
+		if (typeof type === "string" || isUint8ArrayType(type)) {
+			const name = column(getInlineTableFieldName(table.path.slice(1), key));
+			readFields.push((instance, row) => {
+				instance[key] = convertFromSQLType(row[name], type);
+			});
+			continue;
+		}
 
-		if (isArray && maybeShape && !subshapeIsArray && maybeShape !== true) {
+		const isArray = type instanceof VecKind;
+		if (
+			isArray &&
+			fieldShape &&
+			fieldShape !== true &&
+			!Array.isArray(fieldShape)
+		) {
 			throw new Error(
 				"Shape is not matching the array field type: " +
-					field.key +
+					key +
 					". Shape: " +
 					JSON.stringify(shape),
 			);
 		}
-
-		let subshape =
-			maybeShape === true
+		const nestedShape =
+			fieldShape === true
 				? undefined
-				: subshapeIsArray
-					? maybeShape[0]
-					: maybeShape;
+				: Array.isArray(fieldShape)
+					? fieldShape[0]
+					: fieldShape;
+		// One table per variant the field can hold.
+		const variants = getTableFromField(table, tables, field).map((variant) => ({
+			table: variant,
+			id: column(variant.primary as string, variant),
+			read: compileRowReader(
+				variant,
+				tables,
+				nestedShape,
+				isChildRow || isArray,
+			),
+		}));
 
 		if (isArray) {
-			/* let once = false; */
-			let resolvedArr = [];
-
-			for (const subtable of subTables) {
-				// check if the array already in the provided row
-				let arr: any[] | undefined = undefined;
-				const tableName = createReconstructReferenceName(subtable);
-				if (fromTablePrefixedValues[tableName]) {
-					arr = JSON.parse(fromTablePrefixedValues[tableName]) as Array<any>;
-					arr = arr.filter((x) => x[subtable.primary as string] != null);
-
-					// we need to go over all fields that are to be bigints and convert
-					// them back to bigints
-					// for blob fields we need to convert them back to Uint8Array
-					for (const field of subtable.fields) {
-						if (field.name === PARENT_TABLE_ID) {
-							continue;
+			const elements = variants.map(({ table, read }) => ({
+				table,
+				read: table.isSimpleValue
+					? (row: Record<string, any>, missing: ChildRows[]) =>
+							read(row, missing)[FOREIGN_VALUE_PROPERTY]
+					: read,
+				parse: compileChildRowsParser(table),
+			}));
+			readFields.push((instance, row, missing) => {
+				// option(vec(T)) is not supported, so an array is always set.
+				const values: any[] = (instance[key] = []);
+				for (const { table, read, parse } of elements) {
+					const readAll = (rows: Record<string, any>[]) => {
+						for (const element of rows) {
+							values[element[ARRAY_INDEX_COLUMN]] = read(element, missing);
 						}
-						if (field.unwrappedType === "u64") {
-							for (const item of arr!) {
-								item[field.name] = BigInt(item[field.name]);
-							}
-						} else if (field.type === "BLOB") {
-							for (const item of arr!) {
-								item[field.name] = fromHexString(item[field.name]);
-							}
-						}
-					}
-				} else {
-					if (subtable.children) {
-						// TODO we only end up where when we resolve nested arrays,
-						// which shoulld instead be resolved in a nested select (with json_group_array and json_object)
-						let rootTable = getNonInlinedTable(table);
-						const parentId =
-							fromTablePrefixedValues[
-								getTablePrefixedField(
-									rootTable,
-									rootTable.primary as string,
-									!tablePrefixed,
-								)
-							];
-
-						arr = await resolveChildren(parentId, subtable);
+					};
+					const json = row[table.name];
+					if (json) {
+						readAll(parse(json));
 					} else {
-						arr = [];
+						missing.push({ parentId: row[ownerId], table, read: readAll });
 					}
 				}
-				if (arr && arr.length > 0) {
-					/* once = true; */
-					for (const element of arr) {
-						const resolved: SimpleNested | any = await resolveInstanceFromValue(
-							element,
-							tables,
-							subtable, // TODO fix
-							resolveChildren,
-							false,
-							subshape,
-						);
-
-						resolvedArr[element[ARRAY_INDEX_COLUMN]] = subtable.isSimpleValue
-							? resolved.value
-							: resolved;
-					}
+			});
+		} else if (variants.length === 1 && variants[0].table.inline) {
+			const [{ table: inlined, read }] = variants;
+			const exists =
+				inlined.existenceField && column(inlined.existenceField.name);
+			readFields.push((instance, row, missing) => {
+				instance[key] = exists && !row[exists] ? undefined : read(row, missing);
+			});
+		} else if (isChildRow) {
+			readFields.push((instance, row, missing) => {
+				instance[key] = undefined;
+				for (const { table, read } of variants) {
+					missing.push({
+						parentId: row[ownerId],
+						table,
+						read: ([found]) => {
+							if (found) {
+								instance[key] = read(found, missing);
+							}
+						},
+					});
 				}
-			}
-
-			obj[field.key] = resolvedArr; // we can not do option(vec('T')) since we dont store the option type for Arrays (TODO)
+			});
 		} else {
-			// resolve nested object from row directly
-			/* let extracted: any = {} */
-			let subTable: Table | undefined = undefined;
-			if (subTables.length > 1) {
-				for (const table of subTables) {
-					// TODO types
-					if (
-						fromTablePrefixedValues[
-							getTablePrefixedField(
-								table,
-								table.primary as string,
-								!tablePrefixed,
-							)
-						] != null
-					) {
-						subTable = table;
-						break;
-					}
+			readFields.push((instance, row, missing) => {
+				const found = variants.find(({ id }) => row[id] != null);
+				if (!found && !isOptional) {
+					throw new Error("Sub table not found");
 				}
-			} else {
-				subTable = subTables[0];
-			}
-
-			if (!subTable) {
-				throw new Error("Sub table not found");
-			}
-			/* 
-						for (const field of subTable.fields) {
-							once = true
-							extracted[field.name] = fromTablePrefixedValues[getTablePrefixedField(subTable, field.name, !tablePrefixed)]
-						}
-			 */
-
-			if (subTable.inline && isOptional) {
-				let rootTable = getNonInlinedTable(table);
-
-				const isNull =
-					!fromTablePrefixedValues[
-						getTablePrefixedField(
-							rootTable,
-							subTable.fields[subTable.fields.length - 1].name,
-						)
-					];
-
-				if (isNull) {
-					obj[field.key] = undefined;
-					return;
-				}
-			}
-
-			// TODO types
-			if (
-				subTable.primary !== false &&
-				fromTablePrefixedValues[
-					getTablePrefixedField(subTable, subTable.primary, !tablePrefixed)
-				] == null
-			) {
-				obj[field.key] = undefined;
-			} else {
-				const resolved = await resolveInstanceFromValue(
-					fromTablePrefixedValues,
-					tables,
-					subTable,
-					resolveChildren,
-					tablePrefixed,
-					subshape,
-				);
-
-				obj[field.key] = resolved;
-			}
-		}
-	};
-
-	for (const field of fields) {
-		if (shape && !shape[field.key]) {
-			continue;
-		}
-
-		const rootTable = getNonInlinedTable(table);
-		const referencedField = rootTable.fields.find(
-			(sqlField) => sqlField.from === field,
-		);
-		const fieldValue = referencedField
-			? fromTablePrefixedValues[
-					getTablePrefixedField(
-						rootTable,
-						referencedField!.name,
-						!tablePrefixed,
-					)
-				]
-			: undefined;
-		if (typeof field.type === "string" || isUint8ArrayType(field.type)) {
-			obj[field.key] = convertFromSQLType(fieldValue, field.type);
-		} else if (field.type instanceof OptionKind) {
-			if (
-				typeof field.type.elementType === "string" ||
-				isUint8ArrayType(field.type.elementType)
-			) {
-				obj[field.key] = convertFromSQLType(fieldValue, field.type.elementType);
-			} else if (field.type.elementType instanceof VecKind) {
-				await handleNested(field, true, true);
-			} else {
-				await handleNested(field, true, false);
-			}
-		} else if (field.type instanceof VecKind) {
-			await handleNested(field, false, true);
-		} else {
-			await handleNested(field, false, false);
+				instance[key] = found?.read(row, missing);
+			});
 		}
 	}
 
-	return Object.assign(Object.create(table.ctor.prototype), obj);
+	const { prototype } = table.ctor;
+	return (row, missing) => {
+		const instance = Object.create(prototype);
+		for (const readField of readFields) {
+			readField(instance, row, missing);
+		}
+		return instance;
+	};
 };
 
-export const fromRowToObj = (row: any, ctor: Constructor<any>) => {
-	const schema = getSchema(ctor);
-	const fields = schema.fields;
-	const obj: any = {};
-	for (const field of fields) {
-		obj[field.key] = row[field.key];
+/** Parses the child rows of `table` that a row holds as JSON. */
+const compileChildRowsParser = (table: Table) => {
+	const id = table.primary as string;
+	const stored = table.fields.filter((field) => field.name !== PARENT_TABLE_ID);
+	const integers = stored
+		.filter((field) => field.unwrappedType === "u64")
+		.map((field) => field.name);
+	const blobs = stored
+		.filter((field) => field.type === "BLOB")
+		.map((field) => field.name);
+	return (json: string) => {
+		// Without child rows, the join holds one of nulls.
+		const rows = (JSON.parse(json) as Record<string, any>[]).filter(
+			(row) => row[id] != null,
+		);
+		for (const row of rows) {
+			for (const name of integers) {
+				if (row[name] != null) {
+					row[name] = BigInt(row[name]);
+				}
+			}
+			for (const name of blobs) {
+				if (row[name] != null) {
+					row[name] = fromHexString(row[name]);
+				}
+			}
+		}
+		return rows;
+	};
+};
+
+const rowReaders = new WeakMap<Table, RowReader>();
+
+/** The reader of the rows that a search with `shape` returns for `table`. */
+export const getRowReader = (
+	table: Table,
+	tables: Map<string, Table>,
+	shape: types.Shape | undefined,
+): RowReader => {
+	if (shape) {
+		return compileRowReader(table, tables, shape, false);
 	}
-	return Object.assign(Object.create(ctor.prototype), obj);
+	let reader = rowReaders.get(table);
+	if (!reader) {
+		reader = compileRowReader(table, tables, undefined, false);
+		rowReaders.set(table, reader);
+	}
+	return reader;
 };
 
 export const convertDeleteRequestToQuery = (
@@ -2121,7 +2094,7 @@ const orderByKey = (order: OrderKey) =>
 		.map((term) => `"${term.alias}" ${SORT_DIRECTION_SQL(term.direction)}`)
 		.join(", ");
 
-const asSortArray = (sort: types.Sort[] | types.Sort | undefined) =>
+export const asSortArray = (sort: types.Sort[] | types.Sort | undefined) =>
 	sort ? (Array.isArray(sort) ? sort : [sort]) : [];
 
 /**
@@ -3009,11 +2982,12 @@ const _buildJoin = (
 			((usedColumns.length === 1 && usedColumns[0] === table.table.primary) ||
 				table.table === options?.primaryKeyTable);
 		if (options?.planner && !usesImplicitPrimaryKeyIndex) {
-			const indexKey = options.planner.resolveIndex(
+			const index = options.planner.resolveIndex(
 				table.table.name,
 				usedColumns,
+				table.table.primary || undefined,
 			);
-			indexedBy = options.planner.forceIndex ? ` INDEXED BY ${indexKey} ` : "";
+			indexedBy = index ? ` INDEXED BY ${index} ` : "";
 		} else {
 			indexedBy = "";
 		}

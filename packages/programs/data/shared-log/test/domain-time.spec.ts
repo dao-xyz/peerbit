@@ -160,9 +160,7 @@ describe("ReplicationDomainTime", function () {
 
 			await waitForResolved(async () =>
 				expect(
-					denormalizer("u32")(
-						await db2.log.calculateTotalParticipation({ sum: true }),
-					),
+					denormalizer("u32")(await db2.log.calculateTotalParticipation()),
 				).to.be.closeTo(factor, 1),
 			);
 

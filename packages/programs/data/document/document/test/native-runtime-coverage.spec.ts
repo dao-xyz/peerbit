@@ -63,7 +63,7 @@ describe("strict native runtime coverage", () => {
 		await source.docs.putMany(documents, { unique: true });
 
 		await session.peers[1].open(target, { args: openArgs() });
-		const documentPutSpy = sinon.spy(target.docs.index, "put");
+		const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 		const documentPreparedNativeStoredPutSpy = sinon.spy(
 			target.docs.index as any,
 			"_putPreparedNativeBackboneDocumentIndexStoredWithContext",

@@ -29,23 +29,6 @@ type NativePrepareNoNextDocumentIndexCompactTrimFacts = (
 	documentProjectionSigner: Uint8Array | undefined,
 ) => unknown[];
 
-type NativePrepareNoNextCachedDocumentIndexCompactTrimFacts = (
-	wallTime: bigint,
-	logical: number,
-	gid: string,
-	type: number,
-	metaData: Uint8Array | undefined,
-	payloadData: Uint8Array,
-	trimLengthTo: number,
-	documentKey: string,
-	documentExistingCreated: string,
-	documentByteElementIndexLimit: number,
-	documentDeleteTrimmedHeads: boolean,
-	documentProjectionPlanId: number,
-	documentProjectionEncodedDocument: Uint8Array,
-	documentProjectionSigner: Uint8Array | undefined,
-) => unknown[];
-
 type NativePrepareNoNextCachedPlainPutPayloadDocumentIndexCompactTrimFacts = (
 	wallTime: bigint,
 	logical: number,
@@ -701,10 +684,10 @@ type NativePeerbitBackboneHandle = {
 	clear: () => void;
 	clear_shared_log: () => void;
 	clear_entry_coordinates: () => void;
-	/** @internal */
 	full_replica_candidates_for: (
 		minReplicas: number,
 		selfHash: string,
+		includeStrict: boolean,
 	) => string[];
 	get_routing_full_replica_leaders?: (
 		replicas: number,
@@ -767,15 +750,6 @@ type NativePeerbitBackboneHandle = {
 		assignedToRangeBoundaries: Uint8Array,
 		requestedReplicas: Uint32Array,
 	) => void;
-	add_gid_peers: (gid: string, peers: string[], reset: boolean) => number;
-	remove_gid_peer: (peer: string, gid?: string) => void;
-	remove_gid_peers?: (peer: string, gids: string[]) => void;
-	delete_gid_peers: (gid: string) => boolean;
-	clear_gid_peers: () => void;
-	mark_entries_known_by_peer: (hashes: string[], peer: string) => void;
-	remove_entries_known_by_peer: (hashes: string[], peer: string) => void;
-	remove_peer_from_entry_known_peers: (peer: string) => void;
-	clear_entry_known_peers: () => void;
 	plan_entry_leaders_for_gid: (
 		gid: string,
 		replicas: number,
@@ -812,45 +786,8 @@ type NativePeerbitBackboneHandle = {
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
 	) => unknown[];
-	plan_request_prune_leader_hints?: (
+	leads_all: (
 		hashes: string[],
-		skipHashes: string[],
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_request_prune_leader_hint_columns?: (
-		hashes: string[],
-		skipHashes: string[],
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_request_prune_all_confirmed?: (
-		hashes: string[],
-		prunePeer: string,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_request_prune_all_confirmed_no_gid_return?: (
-		hashes: string[],
-		prunePeer: string,
 		roleAgeMs: number,
 		now: string,
 		peerFilter: string[] | undefined,
@@ -872,41 +809,6 @@ type NativePeerbitBackboneHandle = {
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
 	) => [unknown[], unknown[], boolean];
-	plan_repair_dispatch_for_entries: (
-		entryHashes: string[],
-		entryGids: string[],
-		entryRequestedReplicas: number[],
-		entryCoordinateBatches: string[][],
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticPeersByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_repair_dispatch_for_resident_entries: (
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticGidsByMode: string[][],
-		optimisticPeersByGidByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
 	plan_local_append_for_gid_compact: (
 		entryHash: string,
 		gid: string,
@@ -1041,16 +943,6 @@ type NativePeerbitBackboneHandle = {
 		payloadData: Uint8Array,
 		trimLengthTo: number | undefined,
 	) => unknown[];
-	prepare_plain_entry_commit_facts_trim_refs?: (
-		wallTime: bigint,
-		logical: number,
-		gid: string,
-		next: string[],
-		type: number,
-		metaData: Uint8Array | undefined,
-		payloadData: Uint8Array,
-		trimLengthTo: number,
-	) => unknown[];
 	prepare_plain_entry_commit_facts_document_index: (
 		wallTime: bigint,
 		logical: number,
@@ -1106,7 +998,7 @@ type NativePeerbitBackboneHandle = {
 		documentProjectionEncodedDocument: Uint8Array | undefined,
 		documentProjectionSigner: Uint8Array | undefined,
 	) => unknown[];
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact: (
+	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_plain_put_payload: (
 		wallTime: bigint,
 		logical: number,
 		gid: string,
@@ -1118,68 +1010,12 @@ type NativePeerbitBackboneHandle = {
 		documentByteElementIndexLimit: number,
 		documentDeleteTrimmedHeads: boolean,
 		documentProjectionPlanId: number,
-		documentProjectionEncodedDocument: Uint8Array,
-		documentProjectionSigner: Uint8Array | undefined,
-	) => unknown[];
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_plain_put_payload?: (
-		wallTime: bigint,
-		logical: number,
-		gid: string,
-		type: number,
-		metaData: Uint8Array | undefined,
-		payloadData: Uint8Array,
-		documentKey: string,
-		documentExistingCreated: string,
-		documentByteElementIndexLimit: number,
-		documentDeleteTrimmedHeads: boolean,
-		documentProjectionPlanId: number,
-		documentProjectionSigner: Uint8Array | undefined,
-	) => unknown[];
-	prepare_plain_entry_commit_no_next_facts_document_index_trim_hashes: (
-		wallTime: bigint,
-		logical: number,
-		gid: string,
-		type: number,
-		metaData: Uint8Array | undefined,
-		payloadData: Uint8Array,
-		trimLengthTo: number,
-		documentKey: string,
-		documentValuePrefixBytes: Uint8Array,
-		documentExistingCreated: string,
-		documentByteElementIndexLimit: number,
-		documentDeleteTrimmedHeads: boolean,
-		documentProjectionPlan:
-			| NativeBackboneSimpleDocumentProjectionPlan
-			| undefined,
-		documentProjectionEncodedDocument: Uint8Array | undefined,
 		documentProjectionSigner: Uint8Array | undefined,
 	) => unknown[];
 	prepare_plain_entry_commit_no_next_facts_document_index_compact_trim_hashes: NativePrepareNoNextDocumentIndexCompactTrimFacts;
-	prepare_plain_entry_commit_no_next_facts_document_index_compact_trim_refs?: NativePrepareNoNextDocumentIndexCompactTrimFacts;
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_trim_hashes: (
-		wallTime: bigint,
-		logical: number,
-		gid: string,
-		type: number,
-		metaData: Uint8Array | undefined,
-		payloadData: Uint8Array,
-		trimLengthTo: number,
-		documentKey: string,
-		documentExistingCreated: string,
-		documentByteElementIndexLimit: number,
-		documentDeleteTrimmedHeads: boolean,
-		documentProjectionPlanId: number,
-		documentProjectionEncodedDocument: Uint8Array,
-		documentProjectionSigner: Uint8Array | undefined,
-	) => unknown[];
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes: NativePrepareNoNextCachedDocumentIndexCompactTrimFacts;
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs?: NativePrepareNoNextCachedDocumentIndexCompactTrimFacts;
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes_plain_put_payload?: NativePrepareNoNextCachedPlainPutPayloadDocumentIndexCompactTrimFacts;
-	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs_plain_put_payload?: NativePrepareNoNextCachedPlainPutPayloadDocumentIndexCompactTrimFacts;
+	prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes_plain_put_payload: NativePrepareNoNextCachedPlainPutPayloadDocumentIndexCompactTrimFacts;
 	prepare_plain_entry_commit_latest_facts_document_index_trim_hashes: NativePrepareLatestDocumentIndexTrimFacts;
-	prepare_plain_entry_commit_latest_facts_document_index_trim_refs?: NativePrepareLatestDocumentIndexTrimFacts;
 	prepare_plain_entry_commit_latest_facts_document_index_cached_plan_trim_hashes: NativePrepareLatestCachedDocumentIndexTrimFacts;
-	prepare_plain_entry_commit_latest_facts_document_index_cached_plan_trim_refs?: NativePrepareLatestCachedDocumentIndexTrimFacts;
 	prepare_plain_entry_storage_facts_and_put: (
 		wallTime: bigint,
 		logical: number,
@@ -2335,7 +2171,7 @@ type NativeBackboneFindLeaderOptions = {
 	includeStrictFullReplica?: boolean;
 };
 
-type NativeBackboneAppendDeliveryPlan = {
+export type NativeBackboneAppendDeliveryPlan = {
 	hasRemoteRecipients: boolean;
 	noPeerError: boolean;
 	defaultSendSilent: boolean;
@@ -2346,7 +2182,7 @@ type NativeBackboneAppendDeliveryPlan = {
 	authoritativeRecipients: string[];
 };
 
-type NativeBackboneCoordinatePlan = {
+export type NativeBackboneCoordinatePlan = {
 	hash: string;
 	hashNumber: number | bigint;
 	hashNumberString: string;
@@ -2382,33 +2218,6 @@ type NativeBackboneLeaderGidBatchInput = {
 	replicas: number;
 };
 
-type NativeBackboneRequestPruneHints = {
-	entries: Map<
-		string,
-		{ hash: string; gid: string; data?: Uint8Array; replicas?: number }
-	>;
-	presentBlockHashes: Set<string>;
-	localLeaderHashes: Set<string>;
-	replicaCounts: Map<string, number>;
-	peerHistoryGids: string[];
-	peerHistoryRemovedHashes: Set<string>;
-};
-
-export type NativeBackboneRequestPruneHintColumns = {
-	gids: Array<string | undefined>;
-	data: Array<Uint8Array | undefined>;
-	presentBlockFlags: Uint8Array;
-	localLeaderFlags: Uint8Array;
-	replicaCounts: Uint32Array;
-	peerHistoryGids: string[];
-	peerHistoryRemovedFlags: Uint8Array;
-};
-
-type NativeBackboneRequestPruneAllConfirmed = {
-	allConfirmed: boolean;
-	peerHistoryGids: string[];
-};
-
 type NativeBackboneLeaderCursorBatchInput = {
 	cursors: Iterable<bigint | number | string>;
 	replicas: number;
@@ -2417,33 +2226,6 @@ type NativeBackboneLeaderCursorBatchInput = {
 type NativeBackboneEntryAssignmentPlan = NativeBackboneLeaderPlan & {
 	assignedToRangeBoundary: boolean;
 };
-
-type NativeBackboneRepairDispatchEntry = {
-	hash: string;
-	gid: string;
-	requestedReplicas: number;
-	coordinates: Iterable<bigint | number | string>;
-};
-
-type NativeBackboneRepairDispatchInput = {
-	entries: Iterable<NativeBackboneRepairDispatchEntry>;
-	pendingModes: Iterable<string>;
-	pendingPeersByMode: ReadonlyMap<string, Iterable<string>>;
-	optimisticPeersByMode?: ReadonlyMap<
-		string,
-		ReadonlyMap<string, Iterable<string>>
-	>;
-	fullReplicaRepairCandidates?: Iterable<string>;
-	fullReplicaRepairCandidateCount: number;
-	selfHash: string;
-};
-
-type NativeBackboneResidentRepairDispatchInput = Omit<
-	NativeBackboneRepairDispatchInput,
-	"entries"
->;
-
-type NativeBackboneRepairDispatchPlan = Map<string, Map<string, string[]>>;
 
 type NativeBackboneCommittedEntry = {
 	cid: string;
@@ -2763,7 +2545,6 @@ export type NativeBackboneAppendResult = {
 	assignedToRangeBoundary: boolean;
 	trimmed: NativeBackboneTrimmedEntry[];
 	trimmedHashes?: string[];
-	trimmedGids?: string[];
 	documentTrimmedHeadsProcessed?: boolean;
 	documentPreviousContext?: NativeBackboneDocumentContextFacts;
 };
@@ -2776,7 +2557,6 @@ type NativeBackboneStorageAppendResult = {
 	assignedToRangeBoundary: boolean;
 	trimmed: NativeBackboneTrimmedEntry[];
 	trimmedHashes?: string[];
-	trimmedGids?: string[];
 	documentTrimmedHeadsProcessed?: boolean;
 	documentPreviousContext?: NativeBackboneDocumentContextFacts;
 };
@@ -3793,22 +3573,6 @@ const rowsToSamples = (
 	return out;
 };
 
-const rowsToRepairDispatchPlan = (
-	rows: unknown[],
-): NativeBackboneRepairDispatchPlan => {
-	const plan: NativeBackboneRepairDispatchPlan = new Map();
-	for (const row of rows) {
-		const [mode, target, hashes] = row as [string, string, string[]];
-		let targets = plan.get(mode);
-		if (!targets) {
-			targets = new Map();
-			plan.set(mode, targets);
-		}
-		targets.set(target, hashes);
-	}
-	return plan;
-};
-
 // Coordinate plans frequently cross the wasm boundary with many decimal-string
 // values while callers typically read only one representation, so the numeric
 // and string views are materialized lazily on first access (and cached, so
@@ -4263,8 +4027,6 @@ const storageAppendResultFromRow = (
 		trimHashRows,
 		documentTrimmedHeadsProcessed,
 		documentPreviousContextRow,
-		_trimGidExtension,
-		trimGidRows,
 	] = row as [
 		unknown[],
 		unknown[] | undefined,
@@ -4275,8 +4037,6 @@ const storageAppendResultFromRow = (
 		unknown[] | undefined,
 		boolean | undefined,
 		unknown[] | undefined,
-		undefined,
-		string[] | undefined,
 	];
 	return {
 		entry: storageFactsEntryFromRow(entryRow),
@@ -4285,8 +4045,6 @@ const storageAppendResultFromRow = (
 		assignedToRangeBoundary,
 		coordinate: appendCoordinatePlanFromRow(resolution, coordinateRow),
 		...trimmedRowsAndHashesResult(trimRows, trimHashRows),
-		trimmedGids:
-			trimGidRows ?? (trimRows as unknown[][]).map((trim) => trim[1] as string),
 		documentTrimmedHeadsProcessed,
 		documentPreviousContext: documentContextFactsFromRow(
 			documentPreviousContextRow,
@@ -4308,8 +4066,6 @@ const committedStorageAppendResultFromRow = (
 		trimHashRows,
 		documentTrimmedHeadsProcessed,
 		documentPreviousContextRow,
-		_trimGidExtension,
-		trimGidRows,
 	] = row as [
 		unknown[],
 		unknown[] | undefined,
@@ -4320,8 +4076,6 @@ const committedStorageAppendResultFromRow = (
 		unknown[] | undefined,
 		boolean | undefined,
 		unknown[] | undefined,
-		undefined,
-		string[] | undefined,
 	];
 	return {
 		entry: committedStorageFactsEntryFromRow(entryRow),
@@ -4330,8 +4084,6 @@ const committedStorageAppendResultFromRow = (
 		assignedToRangeBoundary,
 		coordinate: appendCoordinatePlanFromRow(resolution, coordinateRow),
 		...trimmedRowsAndHashesResult(trimRows, trimHashRows),
-		trimmedGids:
-			trimGidRows ?? (trimRows as unknown[][]).map((trim) => trim[1] as string),
 		documentTrimmedHeadsProcessed,
 		documentPreviousContext: documentContextFactsFromRow(
 			documentPreviousContextRow,
@@ -4343,14 +4095,7 @@ const compactCommittedNoNextStorageAppendResultFromRow = (
 	resolution: RangeResolution,
 	row: unknown[],
 ): NativeBackboneAppendResult => {
-	const appendedTrimGids =
-		row.length >= 12 &&
-		row[row.length - 2] === undefined &&
-		Array.isArray(row[row.length - 1])
-			? (row[row.length - 1] as string[])
-			: undefined;
-	const baseRow = appendedTrimGids ? row.slice(0, -2) : row;
-	const [hash, byteLength, metaBytes, fourth] = baseRow as [
+	const [hash, byteLength, metaBytes, fourth] = row as [
 		string,
 		number,
 		Uint8Array | undefined,
@@ -4358,7 +4103,7 @@ const compactCommittedNoNextStorageAppendResultFromRow = (
 	];
 	const hasDigestRow = fourth instanceof Uint8Array;
 	const hashDigestBytes = hasDigestRow ? (fourth as Uint8Array) : undefined;
-	const rest = baseRow.slice(hasDigestRow ? 4 : 3);
+	const rest = row.slice(hasDigestRow ? 4 : 3);
 	const usesNestedCoordinateRow = Array.isArray(rest[0]);
 	let coordinate: NativeBackboneCoordinatePlan;
 	let leaderRows: unknown[] | undefined;
@@ -4441,7 +4186,6 @@ const compactCommittedNoNextStorageAppendResultFromRow = (
 		coordinate,
 		trimmed: [],
 		trimmedHashes: trimHashRows ?? [],
-		trimmedGids: appendedTrimGids,
 		documentTrimmedHeadsProcessed,
 	};
 };
@@ -4450,13 +4194,6 @@ const compactCommittedLatestStorageAppendResultFromRow = (
 	resolution: RangeResolution,
 	row: unknown[],
 ): NativeBackboneAppendResult => {
-	const appendedTrimGids =
-		row.length >= 13 &&
-		row[row.length - 2] === undefined &&
-		Array.isArray(row[row.length - 1])
-			? (row[row.length - 1] as string[])
-			: undefined;
-	const baseRow = appendedTrimGids ? row.slice(0, -2) : row;
 	const [
 		hash,
 		byteLength,
@@ -4470,7 +4207,7 @@ const compactCommittedLatestStorageAppendResultFromRow = (
 		tenth,
 		eleventh,
 		twelfth,
-	] = baseRow as [
+	] = row as [
 		string,
 		number,
 		Uint8Array | undefined,
@@ -4515,7 +4252,6 @@ const compactCommittedLatestStorageAppendResultFromRow = (
 		coordinate,
 		trimmed: [],
 		trimmedHashes: trimHashRows ?? [],
-		trimmedGids: appendedTrimGids,
 		documentTrimmedHeadsProcessed,
 		documentPreviousContext: documentContextFactsFromRow(
 			documentPreviousContextRow,
@@ -4525,37 +4261,11 @@ const compactCommittedLatestStorageAppendResultFromRow = (
 
 const preparedCommitFactsFromRow = (
 	row: unknown[],
-): NativeBackboneCommittedEntry & {
-	trimmedEntries?: NativeBackboneLogEntry[];
-} => {
-	const isTrimRow =
-		Array.isArray(row) &&
-		row.length === 2 &&
-		Array.isArray(row[0]) &&
-		Array.isArray(row[1]);
-	const entryRow = (isTrimRow ? row[0] : row) as unknown[];
-	const prepared = committedStorageFactsEntryFromRow(entryRow);
-	if (isTrimRow) {
-		return {
-			...prepared,
-			trimmedEntries: (row[1] as unknown[]).map(nativeLogEntryFromTrimRow),
-		};
-	}
-	return prepared;
-};
-
-const preparedCommitFactsWithTrimRefsFromRow = (
-	row: unknown[],
-): NativeBackboneCommittedEntry & {
-	trimmedEntryHashes: string[];
-	trimmedEntryGids: string[];
-} => {
-	const prepared = committedStorageFactsEntryFromRow(row[0] as unknown[]);
-	return {
-		...prepared,
-		trimmedEntryHashes: row[1] as string[],
-		trimmedEntryGids: row[2] as string[],
-	};
+): NativeBackboneCommittedEntry & { trimmedEntryHashes?: string[] } => {
+	const [entryRow, trimmedEntryHashes] = Array.isArray(row[0])
+		? (row as [unknown[], string[]])
+		: [row];
+	return { ...committedStorageFactsEntryFromRow(entryRow), trimmedEntryHashes };
 };
 
 const preparedCommitFactsWithLatestDocumentContextFromRow = (
@@ -4575,36 +4285,6 @@ const preparedCommitFactsWithLatestDocumentContextFromRow = (
 	return {
 		...committedStorageFactsEntryFromRow(entryRow),
 		trimmedEntryHashes: trimHashRows ?? [],
-		documentTrimmedHeadsProcessed,
-		documentPreviousContext: documentContextFactsFromRow(contextRow),
-	};
-};
-
-const preparedCommitFactsWithLatestDocumentContextAndTrimRefsFromRow = (
-	row: unknown[],
-): NativeBackboneCommittedEntry & {
-	trimmedEntryHashes: string[];
-	trimmedEntryGids: string[];
-	documentTrimmedHeadsProcessed?: boolean;
-	documentPreviousContext?: NativeBackboneDocumentContextFacts;
-} => {
-	const [
-		entryRow,
-		trimHashRows,
-		trimGidRows,
-		documentTrimmedHeadsProcessed,
-		contextRow,
-	] = row as [
-		unknown[],
-		string[],
-		string[],
-		boolean | undefined,
-		unknown[] | undefined,
-	];
-	return {
-		...committedStorageFactsEntryFromRow(entryRow),
-		trimmedEntryHashes: trimHashRows,
-		trimmedEntryGids: trimGidRows,
 		documentTrimmedHeadsProcessed,
 		documentPreviousContext: documentContextFactsFromRow(contextRow),
 	};
@@ -4647,27 +4327,6 @@ const compactPreparedCommitFactsWithTrimHashesFromRow = (
 	return {
 		...entry,
 		trimmedEntryHashes: trimHashRows ?? [],
-		documentTrimmedHeadsProcessed,
-	};
-};
-
-const compactPreparedCommitFactsWithTrimRefsFromRow = (
-	row: unknown[],
-): NativeBackboneCommittedEntry & {
-	trimmedEntryHashes: string[];
-	trimmedEntryGids: string[];
-	documentTrimmedHeadsProcessed?: boolean;
-} => {
-	const { entry, trimRowOffset } = compactPreparedCommitFactsBaseFromRow(row);
-	const trimHashRows = row[trimRowOffset] as string[];
-	const trimGidRows = row[trimRowOffset + 1] as string[];
-	const documentTrimmedHeadsProcessed = row[trimRowOffset + 2] as
-		| boolean
-		| undefined;
-	return {
-		...entry,
-		trimmedEntryHashes: trimHashRows,
-		trimmedEntryGids: trimGidRows,
 		documentTrimmedHeadsProcessed,
 	};
 };
@@ -5497,9 +5156,7 @@ class NativeBackboneLogGraph {
 		_blockStore: unknown,
 	):
 		| (NativeBackboneCommittedEntry & {
-				trimmedEntries?: NativeBackboneLogEntry[];
 				trimmedEntryHashes?: string[];
-				trimmedEntryGids?: string[];
 				documentTrimmedHeadsProcessed?: boolean;
 				documentPreviousContext?: NativeBackboneDocumentContextFacts;
 		  })
@@ -5518,16 +5175,9 @@ class NativeBackboneLogGraph {
 		const entryType = input.type ?? 0;
 		const hasNoNext = input.next == null || input.next.length === 0;
 		const documentIndex = input.documentIndex;
-		const documentIndexArgs = nativeDocumentIndexArgs(documentIndex);
-		const projection = documentIndex?.projection;
-		if (
-			!documentIndexArgs &&
-			input.resolveTrimmedEntries === false &&
-			input.trimLengthTo != null &&
-			this.native.prepare_plain_entry_commit_facts_trim_refs
-		) {
-			return preparedCommitFactsWithTrimRefsFromRow(
-				this.native.prepare_plain_entry_commit_facts_trim_refs(
+		if (!documentIndex) {
+			return preparedCommitFactsFromRow(
+				this.native.prepare_plain_entry_commit_facts(
 					wallTime,
 					logical,
 					input.gid,
@@ -5539,9 +5189,10 @@ class NativeBackboneLogGraph {
 				),
 			);
 		}
+		const documentIndexArgs = nativeDocumentIndexArgs(documentIndex);
+		const projection = documentIndex.projection;
 		if (
-			documentIndex?.useLatestContext &&
-			documentIndexArgs &&
+			documentIndex.useLatestContext &&
 			input.resolveTrimmedEntries === false
 		) {
 			if (projection && this.options?.documentProjectionPlanId) {
@@ -5560,14 +5211,6 @@ class NativeBackboneLogGraph {
 					projection.encodedDocument,
 					projection.signer,
 				] as const;
-				const prepareTrimRefs =
-					this.native
-						.prepare_plain_entry_commit_latest_facts_document_index_cached_plan_trim_refs;
-				if (prepareTrimRefs) {
-					return preparedCommitFactsWithLatestDocumentContextAndTrimRefsFromRow(
-						prepareTrimRefs.call(this.native, ...args),
-					);
-				}
 				return preparedCommitFactsWithLatestDocumentContextFromRow(
 					this.native.prepare_plain_entry_commit_latest_facts_document_index_cached_plan_trim_hashes(
 						...args,
@@ -5590,14 +5233,6 @@ class NativeBackboneLogGraph {
 				projection?.encodedDocument,
 				projection?.signer,
 			] as const;
-			const prepareTrimRefs =
-				this.native
-					.prepare_plain_entry_commit_latest_facts_document_index_trim_refs;
-			if (prepareTrimRefs) {
-				return preparedCommitFactsWithLatestDocumentContextAndTrimRefsFromRow(
-					prepareTrimRefs.call(this.native, ...args),
-				);
-			}
 			return preparedCommitFactsWithLatestDocumentContextFromRow(
 				this.native.prepare_plain_entry_commit_latest_facts_document_index_trim_hashes(
 					...args,
@@ -5605,7 +5240,6 @@ class NativeBackboneLogGraph {
 			);
 		}
 		if (
-			documentIndexArgs &&
 			projection &&
 			this.options?.documentProjectionPlanId &&
 			input.resolveTrimmedEntries === false &&
@@ -5615,76 +5249,27 @@ class NativeBackboneLogGraph {
 			const projectionPlanId = this.options.documentProjectionPlanId(
 				projection.plan,
 			);
-			const plainPutPayloadArgs = [
-				wallTime,
-				logical,
-				input.gid,
-				entryType,
-				input.metaData,
-				input.payloadData,
-				input.trimLengthTo,
-				documentIndex.key,
-				documentIndex.existingCreated == null
-					? ""
-					: integerString(documentIndex.existingCreated),
-				documentIndex.byteElementIndexLimit ?? 0,
-				documentIndex.deleteTrimmedHeads === true,
-				projectionPlanId,
-				projection.signer,
-			] as const;
-			const plainPutPayloadCommitWithTrimRefs =
-				this.native
-					.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs_plain_put_payload;
-			if (plainPutPayloadCommitWithTrimRefs) {
-				return compactPreparedCommitFactsWithTrimRefsFromRow(
-					plainPutPayloadCommitWithTrimRefs.call(
-						this.native,
-						...plainPutPayloadArgs,
-					),
-				);
-			}
-			const plainPutPayloadCommit =
-				this.native
-					.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes_plain_put_payload;
-			if (plainPutPayloadCommit) {
-				return compactPreparedCommitFactsWithTrimHashesFromRow(
-					plainPutPayloadCommit.call(this.native, ...plainPutPayloadArgs),
-				);
-			}
-			const args = [
-				wallTime,
-				logical,
-				input.gid,
-				entryType,
-				input.metaData,
-				input.payloadData,
-				input.trimLengthTo,
-				documentIndex.key,
-				documentIndex.existingCreated == null
-					? ""
-					: integerString(documentIndex.existingCreated),
-				documentIndex.byteElementIndexLimit ?? 0,
-				documentIndex.deleteTrimmedHeads === true,
-				projectionPlanId,
-				projection.encodedDocument,
-				projection.signer,
-			] as const;
-			const prepareTrimRefs =
-				this.native
-					.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs;
-			if (prepareTrimRefs) {
-				return compactPreparedCommitFactsWithTrimRefsFromRow(
-					prepareTrimRefs.call(this.native, ...args),
-				);
-			}
 			return compactPreparedCommitFactsWithTrimHashesFromRow(
-				this.native.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes(
-					...args,
+				this.native.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes_plain_put_payload(
+					wallTime,
+					logical,
+					input.gid,
+					entryType,
+					input.metaData,
+					input.payloadData,
+					input.trimLengthTo,
+					documentIndex.key,
+					documentIndex.existingCreated == null
+						? ""
+						: integerString(documentIndex.existingCreated),
+					documentIndex.byteElementIndexLimit ?? 0,
+					documentIndex.deleteTrimmedHeads === true,
+					projectionPlanId,
+					projection.signer,
 				),
 			);
 		}
 		if (
-			documentIndexArgs &&
 			projection &&
 			this.options?.documentProjectionPlanId &&
 			input.trimLengthTo == null &&
@@ -5693,32 +5278,8 @@ class NativeBackboneLogGraph {
 			const projectionPlanId = this.options.documentProjectionPlanId(
 				projection.plan,
 			);
-			const plainPutPayloadCommit =
-				this.native
-					.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_plain_put_payload;
-			if (plainPutPayloadCommit) {
-				return preparedCommitFactsFromRow(
-					plainPutPayloadCommit.call(
-						this.native,
-						wallTime,
-						logical,
-						input.gid,
-						entryType,
-						input.metaData,
-						input.payloadData,
-						documentIndex.key,
-						documentIndex.existingCreated == null
-							? ""
-							: integerString(documentIndex.existingCreated),
-						documentIndex.byteElementIndexLimit ?? 0,
-						documentIndex.deleteTrimmedHeads === true,
-						projectionPlanId,
-						projection.signer,
-					),
-				);
-			}
 			return preparedCommitFactsFromRow(
-				this.native.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact(
+				this.native.prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_plain_put_payload(
 					wallTime,
 					logical,
 					input.gid,
@@ -5732,16 +5293,11 @@ class NativeBackboneLogGraph {
 					documentIndex.byteElementIndexLimit ?? 0,
 					documentIndex.deleteTrimmedHeads === true,
 					projectionPlanId,
-					projection.encodedDocument,
 					projection.signer,
 				),
 			);
 		}
-		if (
-			documentIndexArgs &&
-			projection &&
-			this.options?.documentProjectionPlanId
-		) {
+		if (projection && this.options?.documentProjectionPlanId) {
 			const baseArgs = [
 				wallTime,
 				logical,
@@ -5767,7 +5323,7 @@ class NativeBackboneLogGraph {
 				),
 			);
 		}
-		if (documentIndexArgs && input.trimLengthTo == null && hasNoNext) {
+		if (input.trimLengthTo == null && hasNoNext) {
 			return preparedCommitFactsFromRow(
 				this.native.prepare_plain_entry_commit_no_next_facts_document_index_compact(
 					wallTime,
@@ -5781,29 +5337,10 @@ class NativeBackboneLogGraph {
 			);
 		}
 		if (
-			documentIndexArgs &&
 			input.resolveTrimmedEntries === false &&
 			input.trimLengthTo != null &&
 			hasNoNext
 		) {
-			const prepareTrimRefs =
-				this.native
-					.prepare_plain_entry_commit_no_next_facts_document_index_compact_trim_refs;
-			if (prepareTrimRefs) {
-				return compactPreparedCommitFactsWithTrimRefsFromRow(
-					prepareTrimRefs.call(
-						this.native,
-						wallTime,
-						logical,
-						input.gid,
-						entryType,
-						input.metaData,
-						input.payloadData,
-						input.trimLengthTo,
-						...documentIndexArgs,
-					),
-				);
-			}
 			return compactPreparedCommitFactsWithTrimHashesFromRow(
 				this.native.prepare_plain_entry_commit_no_next_facts_document_index_compact_trim_hashes(
 					wallTime,
@@ -5817,23 +5354,18 @@ class NativeBackboneLogGraph {
 				),
 			);
 		}
-		const baseArgs = [
-			wallTime,
-			logical,
-			input.gid,
-			input.next ?? [],
-			entryType,
-			input.metaData,
-			input.payloadData,
-			input.trimLengthTo,
-		] as const;
 		return preparedCommitFactsFromRow(
-			documentIndexArgs
-				? this.native.prepare_plain_entry_commit_facts_document_index(
-						...baseArgs,
-						...documentIndexArgs,
-					)
-				: this.native.prepare_plain_entry_commit_facts(...baseArgs),
+			this.native.prepare_plain_entry_commit_facts_document_index(
+				wallTime,
+				logical,
+				input.gid,
+				input.next ?? [],
+				entryType,
+				input.metaData,
+				input.payloadData,
+				input.trimLengthTo,
+				...documentIndexArgs,
+			),
 		);
 	}
 
@@ -6296,10 +5828,16 @@ type NativeBackboneStorageAppendArgs = readonly [
 	boolean,
 ];
 
-const nativeDocumentIndexArgs = (
-	documentIndex?: NativeBackboneAppendInput["documentIndex"],
-): NativeBackboneDocumentIndexArgs | undefined =>
-	documentIndex
+function nativeDocumentIndexArgs(
+	documentIndex: NonNullable<NativeBackboneAppendInput["documentIndex"]>,
+): NativeBackboneDocumentIndexArgs;
+function nativeDocumentIndexArgs(
+	documentIndex: NativeBackboneAppendInput["documentIndex"],
+): NativeBackboneDocumentIndexArgs | undefined;
+function nativeDocumentIndexArgs(
+	documentIndex: NativeBackboneAppendInput["documentIndex"],
+): NativeBackboneDocumentIndexArgs | undefined {
+	return documentIndex
 		? [
 				documentIndex.key,
 				documentIndex.valuePrefixBytes ?? EMPTY_UINT8_ARRAY,
@@ -6313,6 +5851,7 @@ const nativeDocumentIndexArgs = (
 				documentIndex.projection?.signer,
 			]
 		: undefined;
+}
 
 const nativeNoNextAppendArgs = (
 	input: NativeBackboneAppendInput,
@@ -7469,9 +7008,16 @@ export class NativePeerbitBackbone {
 		this.native.clear_shared_log();
 	}
 
-	/** @internal */
-	fullReplicaCandidatesFor(minReplicas: number, selfHash: string): string[] {
-		return this.native.full_replica_candidates_for(minReplicas, selfHash);
+	fullReplicaCandidatesFor(
+		minReplicas: number,
+		selfHash: string,
+		includeStrict = true,
+	): string[] {
+		return this.native.full_replica_candidates_for(
+			minReplicas,
+			selfHash,
+			includeStrict,
+		);
 	}
 
 	getRoutingFullReplicaLeaders(
@@ -7648,49 +7194,6 @@ export class NativePeerbitBackbone {
 		);
 	}
 
-	addGidPeers(gid: string, peers: Iterable<string>, reset = false): number {
-		return this.native.add_gid_peers(gid, iterableToArray(peers), reset);
-	}
-
-	removeGidPeer(peer: string, gid?: string): void {
-		this.native.remove_gid_peer(peer, gid);
-	}
-
-	removeGidPeers(peer: string, gids: Iterable<string>): void {
-		const gidArray = iterableToArray(gids);
-		if (this.native.remove_gid_peers) {
-			this.native.remove_gid_peers(peer, gidArray);
-			return;
-		}
-		for (const gid of gidArray) {
-			this.native.remove_gid_peer(peer, gid);
-		}
-	}
-
-	deleteGidPeers(gid: string): boolean {
-		return this.native.delete_gid_peers(gid);
-	}
-
-	clearGidPeers(): void {
-		this.native.clear_gid_peers();
-	}
-
-	markEntriesKnownByPeer(hashes: Iterable<string>, peer: string): void {
-		this.native.mark_entries_known_by_peer(iterableToArray(hashes), peer);
-	}
-
-	removeEntriesKnownByPeer(hashes: Iterable<string>, peer: string): void {
-		this.native.remove_entries_known_by_peer(iterableToArray(hashes), peer);
-	}
-
-	removePeerFromEntryKnownPeers(peer: string): void {
-		this.native.remove_peer_from_entry_known_peers(peer);
-	}
-
-	clearEntryKnownPeers(): void {
-		this.native.clear_entry_known_peers();
-	}
-
 	getGrid(
 		from: bigint | number | string,
 		count: number,
@@ -7780,122 +7283,15 @@ export class NativePeerbitBackbone {
 		);
 	}
 
-	planRequestPruneLeaderHints(
+	/** Whether this log holds and leads all of these entries. */
+	leadsAll(
 		hashes: Iterable<string>,
-		skipHashes: Iterable<string>,
 		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRequestPruneHints | undefined {
-		if (!this.native.plan_request_prune_leader_hints) {
-			return undefined;
-		}
-		const [
-			entryRows,
-			presentBlockHashes,
-			localLeaderHashes,
-			peerHistoryGids,
-			peerHistoryRemovedHashes,
-		] = this.native.plan_request_prune_leader_hints(
-			[...hashes],
-			[...skipHashes],
-			...findLeaderArguments(options),
-		) as [unknown[], string[], string[], string[], string[]];
-		const entries = new Map<
-			string,
-			{ hash: string; gid: string; data?: Uint8Array; replicas?: number }
-		>();
-		const replicaCounts = new Map<string, number>();
-		for (const row of entryRows) {
-			const entry = requestPruneEntryFromRow(row);
-			entries.set(entry.hash, entry);
-			if (entry.replicas != null) {
-				replicaCounts.set(entry.hash, entry.replicas);
-			}
-		}
-		return {
-			entries,
-			presentBlockHashes: new Set(presentBlockHashes),
-			localLeaderHashes: new Set(localLeaderHashes),
-			replicaCounts,
-			peerHistoryGids,
-			peerHistoryRemovedHashes: new Set(peerHistoryRemovedHashes),
-		};
-	}
-
-	planRequestPruneLeaderHintColumns(
-		hashes: Iterable<string>,
-		skipHashes: Iterable<string>,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRequestPruneHintColumns | undefined {
-		if (!this.native.plan_request_prune_leader_hint_columns) {
-			return undefined;
-		}
-		const [
-			gids,
-			data,
-			presentBlockFlags,
-			localLeaderFlags,
-			replicaCounts,
-			peerHistoryGids,
-			peerHistoryRemovedFlags,
-		] = this.native.plan_request_prune_leader_hint_columns(
+	): boolean {
+		return this.native.leads_all(
 			iterableToArray(hashes),
-			iterableToArray(skipHashes),
 			...findLeaderArguments(options),
-		) as [
-			Array<string | undefined>,
-			Array<Uint8Array | undefined>,
-			Uint8Array,
-			Uint8Array,
-			Uint32Array,
-			string[],
-			Uint8Array,
-		];
-		return {
-			gids,
-			data,
-			presentBlockFlags,
-			localLeaderFlags,
-			replicaCounts,
-			peerHistoryGids,
-			peerHistoryRemovedFlags,
-		};
-	}
-
-	planRequestPruneAllConfirmed(
-		hashes: Iterable<string>,
-		prunePeer: string,
-		options?: NativeBackboneFindLeaderOptions & {
-			omitPeerHistoryGids?: boolean;
-		},
-	): NativeBackboneRequestPruneAllConfirmed | undefined {
-		const hashArray = iterableToArray(hashes);
-		if (
-			options?.omitPeerHistoryGids === true &&
-			this.native.plan_request_prune_all_confirmed_no_gid_return
-		) {
-			return {
-				allConfirmed:
-					this.native.plan_request_prune_all_confirmed_no_gid_return(
-						hashArray,
-						prunePeer,
-						...findLeaderArguments(options),
-					),
-				peerHistoryGids: [],
-			};
-		}
-		if (!this.native.plan_request_prune_all_confirmed) {
-			return undefined;
-		}
-		const [allConfirmed, peerHistoryGids] =
-			this.native.plan_request_prune_all_confirmed(
-				hashArray,
-				prunePeer,
-				...findLeaderArguments(options),
-			) as [boolean, string[]];
-		return {
-			allConfirmed,
-			peerHistoryGids,
-		};
+		);
 	}
 
 	planEntryAssignmentForGid(
@@ -7914,79 +7310,6 @@ export class NativePeerbitBackbone {
 			leaders: rowsToSamples(leaderRows) ?? new Map(),
 			assignedToRangeBoundary,
 		};
-	}
-
-	planRepairDispatchForEntries(
-		input: NativeBackboneRepairDispatchInput,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRepairDispatchPlan {
-		const entries = [...input.entries];
-		const pendingModes = [...input.pendingModes];
-		const rows = this.native.plan_repair_dispatch_for_entries(
-			entries.map((entry) => entry.hash),
-			entries.map((entry) => entry.gid),
-			entries.map((entry) => entry.requestedReplicas),
-			entries.map((entry) => [...entry.coordinates].map(integerString)),
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			pendingModes.map((mode) => {
-				const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-				return entries.map((entry) => [
-					...(optimisticByGid?.get(entry.gid) ?? []),
-				]);
-			}),
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-		return rowsToRepairDispatchPlan(rows);
-	}
-
-	planRepairDispatchForResidentEntries(
-		input: NativeBackboneResidentRepairDispatchInput,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRepairDispatchPlan {
-		const pendingModes = [...input.pendingModes];
-		const optimisticGidsByMode: string[][] = [];
-		const optimisticPeersByGidByMode: string[][][] = [];
-		for (const mode of pendingModes) {
-			const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-			const gids: string[] = [];
-			const peersByGid: string[][] = [];
-			if (optimisticByGid) {
-				for (const [gid, peers] of optimisticByGid) {
-					gids.push(gid);
-					peersByGid.push([...peers]);
-				}
-			}
-			optimisticGidsByMode.push(gids);
-			optimisticPeersByGidByMode.push(peersByGid);
-		}
-
-		const rows = this.native.plan_repair_dispatch_for_resident_entries(
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			optimisticGidsByMode,
-			optimisticPeersByGidByMode,
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-		return rowsToRepairDispatchPlan(rows);
 	}
 
 	planLocalAppendForGidCompact(

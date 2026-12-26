@@ -3573,7 +3573,16 @@ describe("durable native commit acknowledgement", function () {
 			"partial-new-2",
 			"partial-new-3",
 		]);
-		expect(changes[0]!.removed).deep.equal([]);
+		expect(changes[0]!.removed.map((document) => document.id)).deep.equal([
+			"partial-old",
+			"partial-new-1",
+			"partial-new-2",
+		]);
+		expect(
+			(
+				await store.docs.index.iterate({}, { local: true, remote: false }).all()
+			).map((document) => document.id),
+		).deep.equal(["partial-new-3"]);
 		expect(wrapper.pendingNativeDeleteCleanup.size).to.be.greaterThan(0);
 		expect(wrapper.nativeCommitOwnerships.size).equal(0);
 
@@ -3636,19 +3645,16 @@ describe("durable native commit acknowledgement", function () {
 	});
 
 	it("mirrors and then removes rows trimmed inside one native batch", async () => {
-		const { store, sharedLog, durable, backbone } = await openStore(true);
+		const { store, durable, backbone } = await openStore(true);
 		const docs = [
 			new Document({ id: "trim-batch-1", name: "trim-batch-1" }),
 			new Document({ id: "trim-batch-2", name: "trim-batch-2" }),
 			new Document({ id: "trim-batch-3", name: "trim-batch-3" }),
 		];
-		const cleanup = sinon.spy(sharedLog, "scheduleDeadGidPeerHistoryReclaim");
-		const appended = await store.docs
-			.putMany(docs, {
-				unique: true,
-				target: "none",
-			})
-			.finally(() => cleanup.restore());
+		const appended = await store.docs.putMany(docs, {
+			unique: true,
+			target: "none",
+		});
 
 		expect(appended.entries).to.have.length(docs.length);
 		expect(store.docs.log.log.length).equal(1);
@@ -3657,11 +3663,6 @@ describe("durable native commit acknowledgement", function () {
 			expect(await durable.has(entry.hash)).equal(false);
 		}
 		const kept = appended.entries.at(-1)!;
-		expect(
-			cleanup.args.flatMap(([gids]) => [...(gids as Iterable<string>)]),
-		).to.have.members(
-			appended.entries.slice(0, -1).map((entry) => entry.meta.gid),
-		);
 		expect(backbone.blocks.has(kept.hash)).equal(true);
 		expect(await durable.has(kept.hash)).equal(true);
 	});

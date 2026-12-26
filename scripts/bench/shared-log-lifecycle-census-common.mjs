@@ -299,7 +299,7 @@ export const optionalSize = (value) =>
 		? (value.size ?? value.length)
 		: null;
 
-export const mapEdges = (value) => {
+const mapEdges = (value) => {
 	if (!(value instanceof Map)) return null;
 	let count = 0;
 	for (const nested of value.values()) count += collectionSize(nested);
@@ -311,33 +311,16 @@ export const collectLifecycleDebt = (
 	backbone,
 	includeLiveRepair = false,
 ) => {
-	const cleanup = log._gidPeerHistoryCleanupState;
 	const writeThrough = log.remoteBlocks?.localStore;
-	const warmup = log.joinWarmup;
 	const active = (owner, key) =>
 		owner != null && key in owner ? Number(Boolean(owner[key])) : null;
 	const values = {
-		pendingGidCleanup: cleanup?.pending.size ?? null,
 		pendingIHave: optionalSize(log._pendingIHave),
 		pendingIHaveCallbacks: optionalSize(log._pendingIHaveCallbacks),
 		pendingMaturityOwners: optionalSize(log.pendingMaturity),
 		pendingMaturityRanges: mapEdges(log.pendingMaturity),
 		repairRetryTimers: optionalSize(log._repairRetryTimers),
-		repairPendingModes: optionalSize(log._repairSweepPendingModes),
-		repairPendingPeers: mapEdges(log._repairSweepPendingPeersByMode),
-		repairFrontierTargets: mapEdges(log._repairFrontierByMode),
-		repairFrontierActiveTargets: mapEdges(
-			log._repairFrontierActiveTargetsByMode,
-		),
-		repairFrontierBypassKnownPeers: mapEdges(
-			log._repairFrontierBypassKnownPeersByMode,
-		),
-		repairOptimisticGids: optionalSize(
-			log._repairSweepOptimisticGidPeersPending,
-		),
-		repairOptimisticPeers: optionalSize(log._repairSweepOptimisticGidsByPeer),
-		appendBackfillTargets: optionalSize(log._appendBackfillPendingByTarget),
-		appendBackfillRows: mapEdges(log._appendBackfillPendingByTarget),
+		repairPeers: optionalSize(log._repair?.peers),
 		checkedPrunePendingDeletes: optionalSize(log._checkedPrune?.pendingDeletes),
 		checkedPruneRetries: optionalSize(log._checkedPrune?.retries),
 		writeThroughPendingDurableWrites: optionalSize(
@@ -365,23 +348,6 @@ export const collectLifecycleDebt = (
 			backbone.documentSignerPendingJournalByteLength,
 		...(includeLiveRepair
 			? {
-					repairSweepRunning: active(log, "_repairSweepRunning"),
-					joinAuthoritativeRepairTimers: optionalSize(
-						log._joinAuthoritativeRepairTimersByDelay,
-					),
-					joinAuthoritativeRepairPeers: mapEdges(
-						log._joinAuthoritativeRepairPeersByDelay,
-					),
-					repairSweepWarmupSessions: optionalSize(
-						warmup?._repairSweepWarmupSessionByTarget,
-					),
-					joinWarmupRetryTimers: mapEdges(
-						warmup?._joinWarmupRetryTimersByTarget,
-					),
-					joinWarmupScheduledRetryTargets: optionalSize(
-						warmup?._joinWarmupScheduledRetriesByTarget,
-					),
-					appendBackfillTimer: active(log, "_appendBackfillTimer"),
 					checkedPruneAuditTimer: active(log, "_checkedPruneAuditTimer"),
 				}
 			: {}),
@@ -399,28 +365,16 @@ export const collectLifecycleDebt = (
 
 export const waitForLifecycleQuiescence = async (
 	log,
-	{ cleanup = true, storage = true, label = "lifecycle cleanup" } = {},
+	{ label = "lifecycle cleanup" } = {},
 ) => {
 	const started = performance.now();
 	for (let attempt = 0; attempt < 100; attempt++) {
-		const cleanupState = cleanup ? log._gidPeerHistoryCleanupState : undefined;
-		await cleanupState?.tail;
-		if (storage) {
-			await log._coordinates?.flushNativeBackboneCoordinateJournal?.();
-			await log.log.blocks.waitForDurableWrites?.();
-		}
-		const writeThrough = storage ? log.remoteBlocks?.localStore : undefined;
-		if (writeThrough?.nativeDeleteCleanupRunning) {
-			await writeThrough.nativeDeleteCleanupRunning;
-		}
+		await log._coordinates?.flushNativeBackboneCoordinateJournal?.();
+		await log.log.blocks.waitForDurableWrites?.();
+		const writeThrough = log.remoteBlocks?.localStore;
+		await writeThrough?.nativeDeleteCleanupRunning;
 		await new Promise((resolve) => setImmediate(resolve));
-		if (
-			(!cleanupState ||
-				(cleanupState.pending.size === 0 && cleanupState.draining === false)) &&
-			!writeThrough?.nativeDeleteCleanupRunning
-		) {
-			return elapsed(started);
-		}
+		if (!writeThrough?.nativeDeleteCleanupRunning) return elapsed(started);
 	}
 	throw new Error(`${label} did not quiesce`);
 };

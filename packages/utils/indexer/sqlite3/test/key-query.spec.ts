@@ -14,10 +14,10 @@ import {
 } from "@peerbit/indexer-interface";
 import { expect } from "chai";
 import type { SQLiteIndex } from "../src/engine.js";
-import { PlannableQuery } from "../src/query-planner.js";
 import {
 	AFTER_CURSOR_ALIAS,
 	type BindableValue,
+	type ChildRows,
 	KeyQueryParameter,
 	type KeyTermType,
 	KeyTypeMismatchError,
@@ -34,9 +34,9 @@ import {
 	convertSearchRequestToQuery,
 	convertToSQLType,
 	encodeKeyList,
+	getRowReader,
 	getTablePrefixedField,
 	keyListSubquery,
-	resolveInstanceFromValue,
 	sortTermAlias,
 	u64ToI64,
 } from "../src/schema.js";
@@ -460,9 +460,10 @@ const run = async (
 };
 
 const planner = (store: Store, request: Request) =>
-	store.planner.scope(
-		new PlannableQuery({ query: request.query, sort: request.sort }),
-	);
+	store.planner.scope({
+		query: request.query,
+		sort: request.sort ? [request.sort].flat() : [],
+	});
 
 const hex = (bytes: Uint8Array) =>
 	Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -848,15 +849,12 @@ const onePerKey = (keys: string[]) => {
 	});
 };
 
-const decode = (store: Store, table: Table, row: Row, shape?: Shape) =>
-	resolveInstanceFromValue(
-		row,
-		store.tables,
-		table,
-		store["resolveDependencies"].bind(store),
-		true,
-		shape,
-	);
+const decode = async (store: Store, table: Table, row: Row, shape?: Shape) => {
+	const missing: ChildRows[] = [];
+	const value = getRowReader(table, store.tables, shape)(row, missing);
+	await store["readChildRows"](missing);
+	return value;
+};
 
 const tableOf = (store: Store, row: Row) =>
 	store.rootTables[Number(row[ROOT_ORDINAL_ALIAS] ?? 0)];
@@ -2073,9 +2071,10 @@ describe("key statements", () => {
 						).to.be.false;
 						expect(
 							plan.some((detail) =>
-								new RegExp(`^SEARCH ${root} USING .*\\((id|rowid)=\\?`).test(
-									detail,
-								),
+								// An index ends at the primary key, so it can seek one too.
+								new RegExp(
+									`^SEARCH ${root} USING .*\\((rank=\\? AND )?(id|rowid)=\\?`,
+								).test(detail),
 							),
 							at,
 						).to.be.true;

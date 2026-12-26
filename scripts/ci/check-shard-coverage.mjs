@@ -119,7 +119,8 @@ const arrayStrings = (src, identifier) => {
 	);
 	return m ? [...m[1].matchAll(/["'`]([^"'`]+)["'`]/g)].map((x) => x[1]) : [];
 };
-const setupNames = (src) => {
+const setupNames = () => {
+	const src = readFileSync(path.join(testDir, "utils.ts"), "utf8");
 	const m = stripBlockComments(src).match(
 		/\btestSetups\b[^=]*=\s*\[([\s\S]*?)\n\];/,
 	);
@@ -129,7 +130,7 @@ const PARAMETERIZED = {
 	// describe("ranges: " + resolution, ...) over `resolutions`
 	"ranges.spec.ts": (src) =>
 		arrayStrings(src, "resolutions").map((r) => `ranges: ${r}`),
-	// describe(setup.name, ...) over the file's own `testSetups`
+	// describe(setup.name, ...) over the `testSetups` in utils.ts
 	"sharding.spec.ts": setupNames,
 	"replication.spec.ts": setupNames,
 	// describe(`durable restart conformance (${backend})`, ...) over `BACKENDS`

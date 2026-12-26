@@ -47,10 +47,6 @@ describe("waitForReplicator", () => {
 						},
 					},
 				},
-				syncronizer: {
-					syncInFlight: new Set<string>(),
-				},
-				_gidPeersHistory: new Map(),
 				getAllReplicationSegments: async () => [],
 				getPrunable: async () => [],
 				createCoordinates: async () => [],

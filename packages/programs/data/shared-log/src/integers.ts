@@ -40,6 +40,21 @@ export const bytesToNumber = <R extends "u32" | "u64">(
 	}) as (arr: Uint8Array) => NumberFromType<R>;
 };
 
+/**
+ * The hash number of an entry: the start of its digest. Big-endian, so that
+ * entries in the order of their numbers are in the order of their hashes, which
+ * is the order in which indexes store them.
+ */
+export const digestToHashNumber = <R extends "u32" | "u64">(
+	resolution: R,
+	digest: Uint8Array,
+): NumberFromType<R> => {
+	const view = new DataView(digest.buffer, digest.byteOffset, digest.length);
+	return (
+		resolution === "u32" ? view.getUint32(0) : view.getBigUint64(0)
+	) as NumberFromType<R>;
+};
+
 export interface Numbers<T extends "u32" | "u64"> {
 	zero: NumberFromType<T>;
 	maxValue: NumberFromType<T>;

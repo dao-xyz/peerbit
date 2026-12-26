@@ -1375,6 +1375,8 @@ export abstract class DirectStream<
 	public queue: Queue;
 	public multicodecs: string[];
 	public seenCache: Cache<number>;
+	/** What this peer has acknowledged, for when an acknowledgement gets lost. */
+	private readonly acknowledged = new Cache({ max: 10_000, ttl: 60_000 });
 	private _registrarTopologyIds: string[] | undefined;
 	private _peerConnectListener?: (ev: any) => void;
 	private _peerDisconnectListener?: (ev: any) => void;
@@ -1450,15 +1452,16 @@ export abstract class DirectStream<
 		string,
 		{
 			promise: Promise<void>;
-			shared: boolean;
 			callback: (
 				ack: ACK,
 				messageThrough: PeerStreams,
 				messageFrom?: PeerStreams,
 			) => void;
 			clear: () => void;
-			bindDirectAttempt?: (peer: PeerStreams) => void;
-			onPeerReplacement?: (current: PeerStreams) => void;
+			/** The message is on its way over this stream. */
+			onWrite: (peer: PeerStreams) => void;
+			/** Repeats the message to a recipient that has a new stream. */
+			onStreamReady: (peer: PeerStreams) => void;
 		}
 	>;
 
@@ -2077,6 +2080,7 @@ export abstract class DirectStream<
 		this.peers.clear();
 		this.seenCache.clear();
 		this.rustSeenCache?.clear();
+		this.acknowledged.clear();
 		for (const pending of this.pendingNativeWireFrames) {
 			pending.done.resolve();
 		}
@@ -2693,10 +2697,8 @@ export abstract class DirectStream<
 					peerStreams.isWritable
 				) {
 					writableNotified = true;
-					if (existing) {
-						for (const callback of this._ackCallbacks.values()) {
-							callback.onPeerReplacement?.(peerStreams);
-						}
+					for (const { onStreamReady } of this._ackCallbacks.values()) {
+						onStreamReady(peerStreams);
 					}
 					// Wake peer-scoped recovery, including when the predecessor was
 					// already removed. This does not establish an authenticated session.
@@ -3260,6 +3262,7 @@ export abstract class DirectStream<
 			if (!shouldAcknowledge) {
 				return;
 			}
+			this.acknowledged.add(toBase64(message.id));
 			const signers = [...getDeliveryHopTrace(message.header.mode)];
 
 			void this.publishMessageMaybe(
@@ -3303,6 +3306,16 @@ export abstract class DirectStream<
 		message: DataMessage,
 	) {
 		const seenBefore = await this.modifySeenCache(messageBytes);
+		if (
+			seenBefore > 0 &&
+			peerStream.publicKey.equals(from) &&
+			this.shouldIgnore(message, seenBefore) &&
+			this.acknowledged.has(toBase64(message.id))
+		) {
+			// Its sender repeats it, so it did not get the acknowledgement.
+			await this.maybeAcknowledgeMessage(peerStream, message, 0);
+			return false;
+		}
 
 		return this.onDataMessage(from, peerStream, message, seenBefore);
 	}
@@ -3714,7 +3727,7 @@ export abstract class DirectStream<
 		promise: Promise<void>;
 		startTimeout: () => void;
 		clear: () => void;
-		bindDirectAttempt?: (peer: PeerStreams) => void;
+		onWrite?: (peer: PeerStreams) => void;
 	}> {
 		if (isAnyWhereDeliveryMode(message.header.mode)) {
 			return {
@@ -3729,14 +3742,11 @@ export abstract class DirectStream<
 
 		const existing = this._ackCallbacks.get(idString);
 		if (existing) {
-			// Another same-ID publish may use viable relay/explicit paths. The shared
-			// wait must then retain normal ACK/timeout semantics, not one direct owner.
-			existing.shared = true;
 			return {
 				promise: existing.promise,
 				startTimeout: () => {},
 				clear: existing.clear,
-				bindDirectAttempt: existing.bindDirectAttempt,
+				onWrite: existing.onWrite,
 			};
 		}
 
@@ -3749,17 +3759,6 @@ export abstract class DirectStream<
 			}
 		}
 		const haveReceivers = messageToSet.size > 0;
-		const directTarget =
-			!relayed &&
-			from.hashcode() === this.publicKeyHash &&
-			message instanceof DataMessage &&
-			isAcknowledgeDeliveryMode(message.header.mode) &&
-			message.header.mode.redundancy === 1 &&
-			message.header.mode.to.length === 1 &&
-			messageToSet.size === 1
-				? message.header.mode.to[0]
-				: undefined;
-		let directAttempt: PeerStreams | undefined;
 
 		if (haveReceivers && this.peers.size === 0) {
 			return {
@@ -3844,7 +3843,6 @@ export abstract class DirectStream<
 				return;
 			}
 			cleared = true;
-			directAttempt = undefined;
 			timeout && clearTimeout(timeout);
 			onUnreachable &&
 				this.removeEventListener("peer:unreachable", onUnreachable);
@@ -3939,53 +3937,33 @@ export abstract class DirectStream<
 			return false;
 		};
 
-		const onPeerReplacement = (current: PeerStreams): void => {
+		const writtenTo = new Set<PeerStreams>();
+		const onStreamReady = (peer: PeerStreams): void => {
+			const recipient = peer.publicKey.hashcode();
 			if (
-				!directTarget ||
-				cleared ||
-				ackCallback.shared ||
-				this._ackCallbacks.get(idString) !== ackCallback ||
-				uniqueAcks.has(directTarget) ||
-				!directAttempt?.isClosed ||
-				current === directAttempt ||
-				current.publicKey.hashcode() !== directTarget ||
-				this.peers.get(directTarget) !== current ||
-				current.isClosed ||
-				!current.isWritable
+				relayed ||
+				!messageToSet.has(recipient) ||
+				uniqueAcks.has(recipient) ||
+				writtenTo.has(peer)
 			) {
 				return;
 			}
-			// A replacement may skip an intermediate object that never became writable.
-			// Fail only the wait bound to the closed direct attempt, not the peer session.
-			clear();
-			deliveryDeferredPromise.reject(
-				new DeliveryError(
-					"Direct delivery stream was replaced before acknowledgement",
-				),
-			);
-		};
-		const bindDirectAttempt = (peer: PeerStreams): void => {
-			if (
-				!directTarget ||
-				cleared ||
-				ackCallback.shared ||
-				this._ackCallbacks.get(idString) !== ackCallback ||
-				uniqueAcks.has(directTarget) ||
-				peer.publicKey.hashcode() !== directTarget
-			) {
-				return;
-			}
-			directAttempt ??= peer;
-			// Readiness may have fired while publishMessage was awaiting earlier work.
-			const current = this.peers.get(directTarget);
-			if (current) onPeerReplacement(current);
+			// It was sent before this stream existed, so it may be lost.
+			writtenTo.add(peer);
+			this.waitForPeerWrite(
+				peer,
+				message.bytes(),
+				message.header.priority,
+				signal,
+			).catch(() => {}); // The wait itself ends if the message does not arrive.
 		};
 
 		const ackCallback = {
 			promise: deliveryDeferredPromise.promise,
-			shared: false,
-			bindDirectAttempt: directTarget ? bindDirectAttempt : undefined,
-			onPeerReplacement: directTarget ? onPeerReplacement : undefined,
+			onWrite: (peer: PeerStreams): void => {
+				writtenTo.add(peer);
+			},
+			onStreamReady,
 			callback: (
 				ack: ACK,
 				messageThrough: PeerStreams,
@@ -4076,7 +4054,7 @@ export abstract class DirectStream<
 			promise: deliveryDeferredPromise.promise,
 			startTimeout,
 			clear: ackCallback.clear,
-			bindDirectAttempt: ackCallback.bindDirectAttempt,
+			onWrite: ackCallback.onWrite,
 		};
 	}
 
@@ -4095,7 +4073,7 @@ export abstract class DirectStream<
 		let delivereyPromise: Promise<void> | undefined = undefined as any;
 		let startDeliveryTimeout: (() => void) | undefined;
 		let clearDelivery: (() => void) | undefined;
-		let bindDirectAttempt: ((peer: PeerStreams) => void) | undefined;
+		let onWrite: ((peer: PeerStreams) => void) | undefined;
 
 		if (
 			(!message.header.signatures ||
@@ -4123,11 +4101,20 @@ export abstract class DirectStream<
 			delivereyPromise = deliveryDeferredPromise.promise;
 			startDeliveryTimeout = deliveryDeferredPromise.startTimeout;
 			clearDelivery = deliveryDeferredPromise.clear;
-			bindDirectAttempt = deliveryDeferredPromise.bindDirectAttempt;
+			onWrite = deliveryDeferredPromise.onWrite;
 		}
 
 		try {
 			const bytes = message.bytes();
+			const write = (stream: PeerStreams, data = bytes) => {
+				onWrite?.(stream);
+				return this.waitForPeerWrite(
+					stream,
+					data,
+					message.header.priority,
+					signal,
+				);
+			};
 
 			if (!isRelayed) {
 				await this.modifySeenCache(bytes);
@@ -4167,26 +4154,9 @@ export abstract class DirectStream<
 							if (!stream) continue;
 							if (isSilentDeliveryMode(message.header.mode)) {
 								message.header.mode.to = [..._distantPeers.keys()];
-								promises.push(
-									this.waitForPeerWrite(
-										stream,
-										message.bytes(),
-										message.header.priority,
-										signal,
-									),
-								);
+								promises.push(write(stream, message.bytes()));
 							} else {
-								if (fanout.size === 1) {
-									bindDirectAttempt?.(stream);
-								}
-								promises.push(
-									this.waitForPeerWrite(
-										stream,
-										bytes,
-										message.header.priority,
-										signal,
-									),
-								);
+								promises.push(write(stream));
 							}
 							usedNeighbours.add(neighbour);
 						}
@@ -4213,14 +4183,7 @@ export abstract class DirectStream<
 									const stream = this.peers.get(neighbour);
 									if (!stream) continue;
 									usedNeighbours.add(neighbour);
-									promises.push(
-										this.waitForPeerWrite(
-											stream,
-											bytes,
-											message.header.priority,
-											signal,
-										),
-									);
+									promises.push(write(stream));
 								}
 							} else {
 								for (const [neighbour, stream] of this.peers) {
@@ -4229,14 +4192,7 @@ export abstract class DirectStream<
 									}
 									if (usedNeighbours.has(neighbour)) continue;
 									usedNeighbours.add(neighbour);
-									promises.push(
-										this.waitForPeerWrite(
-											stream,
-											bytes,
-											message.header.priority,
-											signal,
-										),
-									);
+									promises.push(write(stream));
 								}
 							}
 						}
@@ -4273,14 +4229,7 @@ export abstract class DirectStream<
 							const stream = this.peers.get(recipient);
 							if (!stream) continue;
 							message.header.mode.to = [recipient];
-							promises.push(
-								this.waitForPeerWrite(
-									stream,
-									message.bytes(),
-									message.header.priority,
-									signal,
-								),
-							);
+							promises.push(write(stream, message.bytes()));
 						}
 						message.header.mode.to = originalTo;
 						if (promises.length > 0) {
@@ -4316,14 +4265,7 @@ export abstract class DirectStream<
 				);
 				for (const index of kept) {
 					sentOnce = true;
-					promises.push(
-						this.waitForPeerWrite(
-							candidates[index],
-							bytes,
-							message.header.priority,
-							signal,
-						),
-					);
+					promises.push(write(candidates[index]));
 				}
 			} else {
 				for (const stream of peers.values()) {
@@ -4343,9 +4285,7 @@ export abstract class DirectStream<
 						continue;
 					}
 					sentOnce = true;
-					promises.push(
-						this.waitForPeerWrite(id, bytes, message.header.priority, signal),
-					);
+					promises.push(write(id));
 				}
 			}
 			await Promise.all(promises);

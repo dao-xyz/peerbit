@@ -1,12 +1,13 @@
 import type { RemoteBlocks } from "@peerbit/blocks";
-import type { Cache } from "@peerbit/cache";
 import {
+	Compare,
 	type DeleteOptions,
 	type Index,
-	type IndexKeyScan,
-	type IndexKeyScanOptions,
-	type IndexKeyScanPage,
+	IntegerCompare,
 	Or,
+	type ReturnTypeFromShape,
+	type Shape,
+	Sort,
 	StringMatch,
 	toId,
 } from "@peerbit/indexer-interface";
@@ -21,15 +22,11 @@ import {
 import type {
 	NativeBackboneAppendProfile,
 	NativeBackboneCoordinateCommitColumns,
+	NativeBackboneCoordinatePlan,
 	NativeBackboneLogCommitEntry,
 	NativePeerbitBackbone,
 } from "@peerbit/native-backbone";
-import type {
-	NativeAppendCoordinatePlan,
-	SharedLogNativeState,
-	SharedLogRangePlanner,
-} from "@peerbit/shared-log-rust";
-import { equals } from "uint8arrays";
+import type { SharedLogRangePlanner } from "@peerbit/shared-log-rust";
 import { getPreparedRawExchangeTimestamp } from "./exchange-heads.js";
 import type {
 	CoordinatePersistBatchItem,
@@ -43,12 +40,11 @@ import type {
 	NativeBackboneReceiveCoordinateRow,
 	PreparedCoordinatePersistence,
 	PutAndDeleteIndex,
-	RepairDispatchEntry,
 	ResidentCoordinateEntry,
 	ReusableReceiveCoordinatePlan,
 	SharedLogCoordinateNativeFields,
 } from "./index.js";
-import type { NumberFromType } from "./integers.js";
+import { MAX_U32, MAX_U64, type NumberFromType } from "./integers.js";
 import {
 	type EntryReplicated,
 	isEntryReplicated,
@@ -96,7 +92,6 @@ type PreparedCoordinateWrite<R extends "u32" | "u64"> = {
 	nextHashes: string[];
 	coordinates: NumberFromType<R>[];
 	replicas: number;
-	commitNative?: boolean;
 	commitNativeBackbone?: boolean;
 	deleteHashes?: string[];
 };
@@ -121,116 +116,6 @@ export const normalizedHashValues = (hashes: Iterable<string>): string[] => {
 	}
 	return values;
 };
-
-/**
- * The persisted columns of an `EntryReplicatedU32` or `EntryReplicatedU64`
- * row, in schema order. `coordinateRowsEqual` compares each of them; a test
- * checks this list against the borsh schema, so a column added later cannot
- * be left out of the comparison.
- */
-export const PERSISTED_COORDINATE_ROW_FIELDS = [
-	"hash",
-	"hashNumber",
-	"gid",
-	"coordinates",
-	"wallTime",
-	"assignedToRangeBoundary",
-	"_meta",
-] as const;
-
-/**
- * True only when both values hold the same integer, each as a number or a
- * bigint (an index may read a stored integer back as either). A number that
- * is not a safe integer, NaN and undefined never compare equal.
- */
-export const sameStoredInteger = (a: unknown, b: unknown): boolean => {
-	if (typeof a === "number") {
-		if (!Number.isSafeInteger(a)) return false;
-		if (typeof b === "number") return a === b;
-		return typeof b === "bigint" && BigInt(a) === b;
-	}
-	if (typeof a === "bigint") {
-		if (typeof b === "bigint") return a === b;
-		return typeof b === "number" && Number.isSafeInteger(b) && a === BigInt(b);
-	}
-	return false;
-};
-
-/**
- * True only when two coordinate rows store the same value in every persisted
- * column (`PERSISTED_COORDINATE_ROW_FIELDS`). Anything unexpected, including a
- * thrown error, compares unequal, so a doubtful row is written again.
- */
-export const coordinateRowsEqual = (
-	stored: EntryReplicated<any> | undefined,
-	next: EntryReplicated<any> | undefined,
-): boolean => {
-	try {
-		if (!stored || !next) return false;
-		if (typeof stored.hash !== "string" || stored.hash !== next.hash) {
-			return false;
-		}
-		if (typeof stored.gid !== "string" || stored.gid !== next.gid) {
-			return false;
-		}
-		if (
-			!sameStoredInteger(stored.hashNumber, next.hashNumber) ||
-			!sameStoredInteger(stored.wallTime, next.wallTime)
-		) {
-			return false;
-		}
-		if (
-			typeof stored.assignedToRangeBoundary !== "boolean" ||
-			stored.assignedToRangeBoundary !== next.assignedToRangeBoundary
-		) {
-			return false;
-		}
-		const storedCoordinates = stored.coordinates;
-		const nextCoordinates = next.coordinates;
-		const length = storedCoordinates.length;
-		if (!Number.isInteger(length) || length !== nextCoordinates.length) {
-			return false;
-		}
-		for (let i = 0; i < length; i++) {
-			if (!sameStoredInteger(storedCoordinates[i], nextCoordinates[i])) {
-				return false;
-			}
-		}
-		const storedMeta = stored.getMetaBytes();
-		const nextMeta = next.getMetaBytes();
-		return (
-			storedMeta instanceof Uint8Array &&
-			nextMeta instanceof Uint8Array &&
-			equals(storedMeta, nextMeta)
-		);
-	} catch {
-		return false;
-	}
-};
-
-type NativeCoordinateWriter = Extract<
-	keyof PutAndDeleteIndex<any>,
-	`putSharedLogCoordinate${string}`
->;
-
-// A record over every `putSharedLogCoordinate*` member of `PutAndDeleteIndex`:
-// a writer added there later does not compile until it is listed here.
-const NATIVE_COORDINATE_WRITER_NAMES: Record<NativeCoordinateWriter, true> = {
-	putSharedLogCoordinateAndDeleteIds: true,
-	putSharedLogCoordinateFieldsAndDeleteIds: true,
-	putSharedLogCoordinateFieldsAndDeleteHashes: true,
-	putSharedLogCoordinateFieldsAndDeleteHashesNoReturn: true,
-	putSharedLogCoordinateFieldsEncodedAndDeleteHashesNoReturn: true,
-	putSharedLogCoordinatesAndDeleteIdsBatch: true,
-	putSharedLogCoordinateFieldsAndDeleteIdsBatch: true,
-	putSharedLogCoordinateFieldsAndDeleteHashesBatch: true,
-	putSharedLogCoordinateFieldsAndDeleteHashesBatchNoReturn: true,
-};
-
-/** The writers in `PutAndDeleteIndex` that only a native indexer provides. */
-export const NATIVE_COORDINATE_WRITERS = Object.keys(
-	NATIVE_COORDINATE_WRITER_NAMES,
-) as NativeCoordinateWriter[];
 
 export const combineCoordinateDeleteHashes = (
 	nextHashes: string[],
@@ -262,8 +147,8 @@ export const combineCoordinateDeleteHashes = (
 /**
  * Host dependencies of the moved methods, every one a LATE-BOUND closure into
  * the live SharedLog instance: `_nativeBackbone`, `_nativeRangePlanner`,
- * `_nativeSharedLogState`, the coordinate index, `remoteBlocks`,
- * `coordinateToHash`, `timeUntilRoleMaturity`, and the durability/drop flags
+ * the coordinate index, `remoteBlocks`,
+ * `timeUntilRoleMaturity`, and the durability/drop flags
  * are all re-assigned across open/close/drop cycles, so nothing may be
  * captured by value; the ownership-lifecycle helpers stay host methods so
  * sinon spies and the fold onto InstanceLifecycle keep working. Prepared-join
@@ -279,14 +164,12 @@ export interface CoordinatePersistenceDeps<R extends "u32" | "u64"> {
 	host(): any;
 	nativeBackbone(): NativePeerbitBackbone | undefined;
 	nativeRangePlanner(): SharedLogRangePlanner | undefined;
-	nativeSharedLogState(): SharedLogNativeState | undefined;
 	/** The host getter (throws ClosedError when stopped, like every legacy read). */
 	entryCoordinatesIndex(): Index<EntryReplicated<R>>;
 	log(): Log<any>;
 	remoteBlocks(): RemoteBlocks | undefined;
 	domain(): ReplicationDomain<any, any, R>;
 	indexableDomain(): IndexableDomain<R>;
-	coordinateToHash(): Cache<string>;
 	timeUntilRoleMaturity(): number;
 	getEntryGid(entry: ShallowOrFullEntry<any> | EntryReplicated<R>): string;
 	getEntryNext(entry: ShallowOrFullEntry<any> | EntryReplicated<R>): string[];
@@ -426,7 +309,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 					if (!(await index.getShallow(hash))) absent.push(hash);
 				}
 				if (absent.length === 0) return;
-				resources.nativeState?.deleteEntryCoordinatesBatch(absent);
 				resources.backbone?.deleteEntryCoordinatesBatch(absent);
 				for (const hash of absent) resources.resident?.delete(hash);
 				await this.deleteCoordinateIndexHashes(resources.index, absent, () => {
@@ -445,11 +327,9 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			index: this.deps.entryCoordinatesIndex() as PutAndDeleteIndex<
 				EntryReplicated<R>
 			>,
-			nativeState: this.deps.nativeSharedLogState(),
 			backbone: this.deps.nativeBackbone(),
 			persistence: this._nativeBackboneCoordinatePersistence,
 			resident: this._residentEntryCoordinatesByHash,
-			coordinateToHash: this.deps.coordinateToHash(),
 		};
 	}
 
@@ -506,7 +386,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				nextHashes: [...this.deps.getEntryNext(item.entry)],
 				coordinates: [...item.coordinates],
 				replicas: item.replicas,
-				commitNative: item.commitNative,
 				commitNativeBackbone: item.commitNativeBackbone,
 				prepared: {
 					assignedToRangeBoundary: prepared.assignedToRangeBoundary,
@@ -524,7 +403,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			this.materializePreparedCoordinateEntry(plan.prepared);
 		}
 		let released = false;
-		const handledHashes = new Set<string>();
 		const assertOwned = () => {
 			this.deps.throwIfReplicationOwnershipPoisoned();
 			if (released || this.deps.log().entryIndex !== index) {
@@ -534,14 +412,13 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			}
 		};
 		return {
-			handledHashes,
 			complete: async (
 				hashes: readonly string[],
 				owner?: EntryIndexHashMutationLockOwner,
 			) => {
 				assertOwned();
 				const pending = [...new Set(hashes)].filter(
-					(hash) => !handledHashes.has(hash) && (plans.has(hash) || owner),
+					(hash) => plans.has(hash) || owner,
 				);
 				if (pending.length === 0) return;
 				const lockedHashes = pending.flatMap((hash) => [
@@ -587,8 +464,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 						() => resources,
 						backboneOnly,
 					);
-					// Obsolete heads are handled too: the outer pipeline must not upsert them.
-					for (const hash of pending) handledHashes.add(hash);
 				} finally {
 					if (!owner) index.releaseHashMutationLocks(owned);
 				}
@@ -686,7 +561,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		owner: EntryIndexHashMutationLockOwner,
 	) {
 		this.deps.log().entryIndex.assertHashMutationLocks(owner, values);
-		this.deps.nativeSharedLogState()?.deleteEntryCoordinatesBatch(values);
 		this.deps.nativeBackbone()?.deleteEntryCoordinatesBatch(values);
 		this.forgetResidentCoordinateStateForHashValues(values, owner);
 	}
@@ -746,9 +620,9 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 	}
 
 	async getCoordinates(entry: { hash: string }) {
-		const nativeCoordinates = (
-			this.deps.nativeBackbone() ?? this.deps.nativeSharedLogState()
-		)?.getEntryCoordinates(entry.hash);
+		const nativeCoordinates = this.deps
+			.nativeBackbone()
+			?.getEntryCoordinates(entry.hash);
 		if (nativeCoordinates) {
 			return nativeCoordinates as NumberFromType<R>[];
 		}
@@ -913,7 +787,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 	): Promise<Set<string>> {
 		const mirrorStartedAt = syncProfileStart(profile);
 		const persistedHashes = new Set<string>();
-		const coordinateToHashRows: [NumberFromType<R>, string][] = [];
 		let deleteCount = 0;
 		for (const { item, prepared, fields, deleteHashes } of batch.rows) {
 			persistedHashes.add(item.entry.hash);
@@ -925,16 +798,12 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				this._residentEntryCoordinatesByHash?.delete(deletedHash);
 				deleteCount++;
 			}
-			for (const coordinate of item.coordinates) {
-				coordinateToHashRows.push([coordinate, item.entry.hash]);
-			}
 		}
-		this.deps.coordinateToHash().addMany(coordinateToHashRows);
 		emitSyncProfileDuration(profile, mirrorStartedAt, {
 			name: "sharedLog.receive.coordinateResidentMirror",
 			component: "shared-log",
 			entries: batch.rows.length,
-			count: coordinateToHashRows.length,
+			count: batch.rows.length,
 			messages: 1,
 			details: { deletes: deleteCount },
 		});
@@ -953,113 +822,14 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		return persistedHashes;
 	}
 
-	rollbackBackboneOnlyReceiveCoordinateBatch(
-		batch: NativeBackboneReceiveCoordinateBatch<R>,
-	): void {
-		for (const { item } of batch.rows) {
-			this.rollbackNativeBackboneCoordinateAppend(
-				item.entry.hash,
-				batch.rollbackCoordinateEntries,
-			);
+	/** Writes the rows of those entries that are still heads of the log. */
+	async persistHeads(items: CoordinatePersistBatchItem<R>[]): Promise<void> {
+		const rows = this.prepareReceiveCoordinateCompletion(items);
+		try {
+			await rows.complete(items.map(({ entry }) => entry.hash));
+		} finally {
+			rows.release();
 		}
-	}
-
-	// Another receive may have committed some of our entries and already
-	// superseded them. Recheck lower head state under the same locks as both
-	// persistence paths; admission alone isn't authority to restore a row.
-	async persistBorrowedReceiveHeads(
-		items: CoordinatePersistBatchItem<R>[],
-		nativeHashes?: Set<string>,
-	) {
-		const lifecycle = this.deps.captureReplicationOwnershipLifecycle();
-		const index = this.deps.log().entryIndex;
-		return this.withCoordinateMutationOwner(
-			items.flatMap(({ entry }) => [
-				entry.hash,
-				...this.deps.getEntryNext(entry),
-			]),
-			async (owner, assertOwned) => {
-				const heads: CoordinatePersistBatchItem<R>[] = [];
-				for (const item of items) {
-					if (
-						!nativeHashes?.has(item.entry.hash) &&
-						(await index.getShallow(item.entry.hash))?.value.head
-					)
-						heads.push(item);
-				}
-				assertOwned();
-				this.deps.throwIfReplicationOwnershipLifecycleInactive(lifecycle);
-				const native =
-					nativeHashes ??
-					(await this.persistBackboneOnlyReceiveCoordinateBatch(heads, owner));
-				const rest = native
-					? heads.filter(({ entry }) => !native.has(entry.hash))
-					: heads;
-				const written = rest.length
-					? await this.persistCoordinatesBatch(rest, lifecycle, owner, {
-							skipStoredUnchanged: true,
-						})
-					: [];
-				return { native, unchanged: written.filter((w) => !w).length };
-			},
-		);
-	}
-
-	async persistBackboneOnlyReceiveCoordinateBatch(
-		items: CoordinatePersistBatchItem<R>[],
-		owner?: EntryIndexHashMutationLockOwner,
-	): Promise<Set<string> | undefined> {
-		if (
-			items.length === 0 ||
-			!this.deps.nativeBackbone() ||
-			!this.canUseBackboneOnlyCoordinatePersistence()
-		) {
-			return undefined;
-		}
-		const lifecycle = this.deps.captureReplicationOwnershipLifecycle();
-		return this.withCoordinateMutationOwner(
-			items.flatMap((item) => [
-				item.entry.hash,
-				...this.deps.getEntryNext(item.entry),
-			]),
-			async (owned, assertOwned) => {
-				this.deps.throwIfReplicationOwnershipLifecycleInactive(lifecycle);
-				const backbone = this.deps.nativeBackbone();
-				const batch = this.createBackboneOnlyReceiveCoordinateBatch(items);
-				if (!backbone || !batch) {
-					return undefined;
-				}
-				batch.rollbackCoordinateEntries =
-					this.snapshotResidentCoordinateEntries(
-						batch.rows.flatMap((row) => [
-							row.item.entry.hash,
-							...row.deleteHashes,
-						]),
-						owned,
-					);
-				try {
-					backbone.commitEntryCoordinatesColumnsBatch(
-						this.nativeBackboneReceiveCoordinateRowsToColumns(batch.rows),
-					);
-					const result =
-						await this.finishBackboneOnlyReceiveCoordinateBatch(batch);
-					assertOwned();
-					return result;
-				} catch (error) {
-					this.rollbackBackboneOnlyReceiveCoordinateBatch(batch);
-					await this.flushNativeBackboneCoordinateJournal();
-					throw error;
-				} finally {
-					// The token cannot escape this function: both outcomes are
-					// observed here, and the catch arm has already consumed it by the
-					// time this runs.
-					this.settleResidentCoordinateSnapshot(
-						batch.rollbackCoordinateEntries,
-					);
-				}
-			},
-			owner,
-		);
 	}
 
 	emitNativeBackboneRawCommitProfile(
@@ -1382,7 +1152,7 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 
 	createCoordinatePersistenceEntryFromNativePlan(properties: {
 		entry: ShallowOrFullEntry<any> | EntryReplicated<R>;
-		plan: NativeAppendCoordinatePlan;
+		plan: NativeBackboneCoordinatePlan;
 		prev?: EntryReplicated<R>;
 	}): PreparedCoordinatePersistence<R> | false {
 		if (
@@ -1503,213 +1273,73 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		return (await this.deps.entryCoordinatesIndex().get(toId(hash)))?.value;
 	}
 
-	/** Same authority as the inventory getter, without materializing a coordinate. */
-	hasAuthoritativeCoordinateForInventory(hash: string): MaybePromise<boolean> {
-		this.deps.captureReplicationOwnershipLifecycle();
+	async countRows(): Promise<number> {
+		return this.deps.canUseNativeBackboneResidentCoordinateState()
+			? this._residentEntryCoordinatesByHash!.size
+			: this.deps.entryCoordinatesIndex().count();
+	}
+
+	/** Rows with a hash number in [from, to), ordered by it. */
+	async rowsByHashNumber<S extends Shape | undefined = undefined>(
+		from: bigint,
+		to: bigint | undefined,
+		options?: { limit?: number; shape?: S },
+	): Promise<ReturnTypeFromShape<EntryReplicated<R>, S>[]> {
 		if (this.deps.canUseNativeBackboneResidentCoordinateState()) {
-			return this._residentEntryCoordinatesByHash?.has(hash) === true;
+			return this.residentRowsByHashNumber(
+				from,
+				to,
+				options?.limit,
+			) as ReturnTypeFromShape<EntryReplicated<R>, S>[];
 		}
-		return mapMaybePromise(
-			this.deps.entryCoordinatesIndex().get(toId(hash), {
-				shape: { hash: true },
-			}),
-			(row) => row?.value != null,
-		);
-	}
-
-	/** Non-durable presence, including runtime-only native coordinate state. */
-	getAuthoritativeCoordinateEntryForInventory(
-		hash: string,
-	): MaybePromise<EntryReplicated<R> | undefined> {
-		this.deps.captureReplicationOwnershipLifecycle();
-		if (this.deps.canUseNativeBackboneResidentCoordinateState()) {
-			const resident = this._residentEntryCoordinatesByHash?.get(hash);
-			return resident
-				? this.materializeResidentCoordinateEntry(resident)
-				: undefined;
-		}
-		return mapMaybePromise(
-			this.deps.entryCoordinatesIndex().get(toId(hash)),
-			(row) => row?.value,
-		);
-	}
-
-	/**
-	 * Bounded, provisional held-coordinate membership. Native admission spans
-	 * resident changes through lower durable finalization, so neither a partially
-	 * committed mirror nor a backend page can complete across that boundary.
-	 * No generic query fallback: absent raw-scan support remains unsupported.
-	 */
-	scanAuthoritativeCoordinateKeys({
-		pageSize,
-		signal,
-	}: IndexKeyScanOptions): IndexKeyScan | undefined {
-		if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 4096) {
-			throw new RangeError(
-				"Key scan pageSize must be an integer from 1 to 4096",
-			);
-		}
-		const lifecycle = this.deps.captureReplicationOwnershipLifecycle();
-		const native = this.deps.canUseNativeBackboneResidentCoordinateState();
-		const coordinateIndex = native
-			? undefined
-			: this.deps.entryCoordinatesIndex();
-		if (!native && !coordinateIndex!.scanKeyPrimitives) return undefined;
-		let state:
-			| {
-					owner: CoordinatePersistenceCoordinator<R>;
-					index: Log<any>["entryIndex"];
-					lifecycle: AbortController;
-					coordinateIndex: typeof coordinateIndex;
-					rows: Map<string, ResidentCoordinateEntry<R>> | undefined;
-					backbone: NativePeerbitBackbone | undefined;
-			  }
-			| undefined = {
-			owner: this,
-			index: this.deps.log().entryIndex,
-			lifecycle,
-			coordinateIndex,
-			rows: native ? this._residentEntryCoordinatesByHash : undefined,
-			backbone: native ? this.deps.nativeBackbone() : undefined,
-		};
-		const generation = state.index.captureMutationGeneration();
-		let remaining = state.rows?.size ?? 0;
-		let cursor: MapIterator<string> | undefined;
-		let delegate: IndexKeyScan | undefined;
-		let terminal: Exclude<IndexKeyScanPage["status"], "more"> | undefined;
-		let cleanup: Promise<void> | undefined;
-		const finish = (status: NonNullable<typeof terminal>) => {
-			if (!terminal) {
-				terminal = status;
-				signal?.removeEventListener("abort", onAbort);
-				state?.lifecycle.signal.removeEventListener("abort", onClose);
-				state = undefined;
-				cursor = undefined;
-				const closing = delegate;
-				delegate = undefined;
-				cleanup = Promise.resolve().then(() => closing?.close());
-				// Abort callbacks have no rejection channel; next/close still await
-				// the original cleanup promise and report any release error.
-				void cleanup.catch(() => {});
-			}
-			return cleanup;
-		};
-		const onAbort = () => {
-			void finish("aborted");
-		};
-		const onClose = () => {
-			void finish("closed");
-		};
-		const check = () => {
-			if (terminal) return;
-			if (signal?.aborted) return finish("aborted");
-			const current = state!;
-			current.owner.deps.throwIfReplicationOwnershipPoisoned();
-			if (current.lifecycle.signal.aborted) return finish("closed");
-			current.owner.deps.throwIfReplicationOwnershipLifecycleInactive(
-				current.lifecycle,
-			);
-			if (
-				current.owner.deps.log().entryIndex !== current.index ||
-				generation === undefined ||
-				!current.index.isMutationGenerationCurrent(generation) ||
-				current.owner.deps.canUseNativeBackboneResidentCoordinateState() !==
-					native ||
-				(native
-					? current.owner._residentEntryCoordinatesByHash !== current.rows ||
-						current.owner.deps.nativeBackbone() !== current.backbone
-					: current.owner.deps.entryCoordinatesIndex() !==
-						current.coordinateIndex)
-			)
-				return finish("invalidated");
-		};
-		check();
-		if (!terminal) {
-			try {
-				if (native) {
-					if (!state!.rows)
-						throw new Error(
-							"Authoritative native coordinate state is unavailable",
-						);
-					cursor = state!.rows.keys();
-				} else
-					delegate = coordinateIndex!.scanKeyPrimitives!({ pageSize, signal });
-				signal?.addEventListener("abort", onAbort, { once: true });
-				lifecycle.signal.addEventListener("abort", onClose, { once: true });
-				// A custom delegate may synchronously abort or admit mutation while
-				// constructing its cursor, before these listeners are registered.
-				check();
-			} catch (error) {
-				void finish("failed");
-				throw error;
-			}
-		}
-		let pending = Promise.resolve();
-		const next = async (): Promise<IndexKeyScanPage> => {
-			try {
-				check();
-				if (terminal) {
-					await cleanup;
-					return { status: terminal, keys: [] };
-				}
-				let page: IndexKeyScanPage;
-				if (delegate) page = await delegate.next();
-				else {
-					const keys: string[] = [];
-					while (keys.length < pageSize && remaining > 0) {
-						const item = cursor!.next();
-						if (item.done)
-							throw new Error(
-								"Coordinate key scan ended before its captured size",
-							);
-						keys.push(item.value);
-						remaining--;
-					}
-					page = { status: remaining === 0 ? "complete" : "more", keys };
-				}
-				check();
-				if (terminal) {
-					await cleanup;
-					return { status: terminal, keys: [] };
-				}
-				if (page.status !== "more") await finish(page.status);
-				return page;
-			} catch (error) {
-				await finish("failed")?.catch(() => {});
-				terminal = "failed";
-				cleanup = undefined;
-				throw error;
-			}
-		};
-		return {
-			next: () => {
-				const result = pending.then(next);
-				pending = result.then(
-					() => {},
-					() => {},
-				);
-				return result;
+		const isU32 = this.deps.domain().resolution === "u32";
+		const compare = (compare: Compare, value: bigint) =>
+			new IntegerCompare({
+				key: "hashNumber",
+				compare,
+				value: isU32 ? Number(value) : value,
+			});
+		const iterator = this.deps.entryCoordinatesIndex().iterate(
+			{
+				query: [
+					compare(Compare.GreaterOrEqual, from),
+					...(to === undefined ? [] : [compare(Compare.Less, to)]),
+				],
+				sort: new Sort({ key: "hashNumber" }),
 			},
-			close: async () => {
-				try {
-					await finish("closed");
-				} catch (error) {
-					terminal = "failed";
-					cleanup = undefined;
-					throw error;
-				}
-			},
-		};
+			{ shape: options?.shape },
+		);
+		try {
+			const rows =
+				options?.limit === undefined
+					? await iterator.all()
+					: await iterator.next(options.limit);
+			return rows.map(({ value }) => value);
+		} finally {
+			await iterator.close();
+		}
 	}
 
-	materializeRepairDispatchEntries(
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-	): Map<string, EntryReplicated<R>> {
-		const materialized = new Map<string, EntryReplicated<R>>();
-		for (const [hash, entry] of entries) {
-			materialized.set(hash, this.materializeResidentCoordinateEntry(entry));
-		}
-		return materialized;
+	private residentRowsByHashNumber(
+		from: bigint,
+		to: bigint | undefined,
+		limit = MAX_U32,
+	): EntryReplicated<R>[] {
+		const native = this.deps.nativeBackbone()!;
+		// A range ends before its end, so the last number needs its own.
+		const max = this.deps.domain().resolution === "u32" ? MAX_U32 : MAX_U64;
+		const numbers = native.getEntryHashNumbersInRangeU64Limited({
+			start1: from,
+			end1: to ?? max,
+			start2: to === undefined ? max : 0,
+			end2: 0,
+			limit,
+		})!;
+		return native
+			.getEntryHashListForHashNumbersU64(numbers)!
+			.map((hash) => this._residentEntryCoordinatesByHash!.get(hash)!)
+			.filter(Boolean)
+			.map((row) => this.materializeResidentCoordinateEntry(row));
 	}
 
 	snapshotResidentCoordinateEntries(
@@ -1808,7 +1438,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				continue;
 			}
 			backbone.deleteEntryCoordinates(hash);
-			this.deps.nativeSharedLogState()?.deleteEntryCoordinates(hash);
 			this._residentEntryCoordinatesByHash?.delete(hash);
 			const entry = rollback?.entries.get(hash);
 			if (!entry) {
@@ -1834,16 +1463,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				requestedReplicas,
 				fields.hashNumber,
 			);
-			this.deps
-				.nativeSharedLogState()
-				?.putEntryCoordinates(
-					fields.hash,
-					fields.gid,
-					fields.coordinates,
-					fields.assignedToRangeBoundary,
-					requestedReplicas,
-					fields.hashNumber,
-				);
 			this._residentEntryCoordinatesByHash?.set(hash, entry);
 		}
 	}
@@ -2011,17 +1630,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			properties.nextHashes,
 			properties.deleteHashes,
 		);
-		if (properties.commitNative !== false) {
-			current.nativeState?.commitEntryCoordinates(
-				properties.hash,
-				fields.gid,
-				properties.coordinates,
-				nativeDeleteHashes,
-				assignedToRangeBoundary,
-				properties.replicas,
-				fields.hashNumber,
-			);
-		}
 		if (properties.commitNativeBackbone !== false) {
 			current.backbone?.commitEntryCoordinates(
 				properties.hash,
@@ -2042,111 +1650,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				current.resident.delete(nextHash);
 			}
 		}
-
-		for (const coordinate of properties.coordinates) {
-			current.coordinateToHash.add(coordinate, properties.hash);
-		}
-	}
-
-	persistPreparedCoordinateNativeTransaction(
-		properties: {
-			coordinateIndex: PutAndDeleteIndex<EntryReplicated<R>>;
-			prepared: PreparedCoordinatePersistence<R>;
-			hash: string;
-			nextHashes: string[];
-			coordinates: NumberFromType<R>[];
-			deleteHashes?: string[];
-			commitNative?: boolean;
-			commitNativeBackbone?: boolean;
-		},
-		ownershipLifecycleController = this.deps.captureReplicationOwnershipLifecycle(),
-		owner?: EntryIndexHashMutationLockOwner,
-	): MaybePromise<boolean> {
-		const hashes = [
-			properties.hash,
-			...properties.nextHashes,
-			...(properties.deleteHashes ?? []),
-		];
-		if (!owner) {
-			return this.withCoordinateMutationOwner(hashes, (owned) =>
-				this.persistPreparedCoordinateNativeTransaction(
-					properties,
-					ownershipLifecycleController,
-					owned,
-				),
-			);
-		}
-		this.deps.log().entryIndex.assertHashMutationLocks(owner, hashes);
-		this.deps.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const { fields } = properties.prepared;
-		const putNative =
-			properties.coordinateIndex
-				.putSharedLogCoordinateFieldsEncodedAndDeleteHashesNoReturn ??
-			properties.coordinateIndex
-				.putSharedLogCoordinateFieldsAndDeleteHashesNoReturn;
-		if (!putNative) {
-			return false;
-		}
-		const putResult = putNative.call(
-			properties.coordinateIndex,
-			fields,
-			combineCoordinateDeleteHashes(
-				properties.nextHashes,
-				properties.deleteHashes,
-			),
-		);
-		const finish = () => {
-			this.deps.log().entryIndex.assertHashMutationLocks(owner, hashes);
-			this.deps.throwIfReplicationOwnershipLifecycleInactive(
-				ownershipLifecycleController,
-			);
-			const nativeDeleteHashes = combineCoordinateDeleteHashes(
-				properties.nextHashes,
-				properties.deleteHashes,
-			);
-			if (properties.commitNative !== false) {
-				this.deps
-					.nativeSharedLogState()
-					?.commitEntryCoordinates(
-						properties.hash,
-						fields.gid,
-						properties.coordinates,
-						nativeDeleteHashes,
-						properties.prepared.assignedToRangeBoundary,
-						properties.coordinates.length,
-						fields.hashNumber,
-					);
-			}
-			if (properties.commitNativeBackbone !== false) {
-				this.deps
-					.nativeBackbone()
-					?.commitEntryCoordinates(
-						properties.hash,
-						fields.gid,
-						properties.coordinates,
-						nativeDeleteHashes,
-						properties.prepared.assignedToRangeBoundary,
-						properties.coordinates.length,
-						fields.hashNumber,
-					);
-			}
-			if (this._residentEntryCoordinatesByHash) {
-				this._residentEntryCoordinatesByHash.set(
-					properties.hash,
-					properties.prepared.coordinateEntry ?? fields,
-				);
-				for (const nextHash of nativeDeleteHashes) {
-					this._residentEntryCoordinatesByHash.delete(nextHash);
-				}
-			}
-			for (const coordinate of properties.coordinates) {
-				this.deps.coordinateToHash().add(coordinate, properties.hash);
-			}
-			return true;
-		};
-		return mapMaybePromise(putResult, finish);
 	}
 
 	persistBackboneCoordinateFieldsNativeTransaction(
@@ -2183,25 +1686,11 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			this.deps.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			this.deps
-				.nativeSharedLogState()
-				?.commitEntryCoordinates(
-					properties.hash,
-					fields.gid,
-					properties.coordinates,
-					properties.deleteHashes,
-					fields.assignedToRangeBoundary,
-					properties.coordinates.length,
-					fields.hashNumber,
-				);
 			if (this._residentEntryCoordinatesByHash) {
 				this._residentEntryCoordinatesByHash.set(properties.hash, fields);
 				for (const deletedHash of properties.deleteHashes) {
 					this._residentEntryCoordinatesByHash.delete(deletedHash);
 				}
-			}
-			for (const coordinate of properties.coordinates) {
-				this.deps.coordinateToHash().add(coordinate, properties.hash);
 			}
 			if (this._nativeBackboneCoordinatePersistence) {
 				const flushed = this.flushNativeBackboneCoordinateJournalOnAppend();
@@ -2390,7 +1879,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			replicas: number;
 			prev?: EntryReplicated<R>;
 			assignedToRangeBoundary?: boolean;
-			commitNative?: boolean;
 			commitNativeBackbone?: boolean;
 			deleteHashes?: string[];
 			hashNumber?: NumberFromType<R>;
@@ -2415,7 +1903,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				nextHashes: properties.nextHashes ?? properties.entry.meta.next,
 				coordinates: properties.coordinates,
 				replicas: properties.replicas,
-				commitNative: properties.commitNative,
 				commitNativeBackbone: properties.commitNativeBackbone,
 				deleteHashes: properties.deleteHashes,
 			},
@@ -2424,161 +1911,10 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 		);
 	}
 
-	/**
-	 * Skipping a stored row is sound only while every writer and remover of
-	 * coordinate rows holds the entry-index hash locks of the rows it touches.
-	 * `persistCoordinatesBatch`, `persistPreparedCoordinate`, the coordinate
-	 * deletes and the in-join completion take them. Native rollback asserts,
-	 * before it writes, that its owner is live and either exclusive, which no
-	 * hash-lock holder can overlap, or holds the lock of every row it restores.
-	 * The native write paths, and the native journal and resident state that
-	 * are authoritative with backbone-only persistence, are not part of this
-	 * argument, so the skip is off whenever a native backbone, backbone-only
-	 * persistence or a native coordinate writer (the `putSharedLogCoordinate*`
-	 * methods) can be in play.
-	 */
-	private canSkipStoredUnchangedCoordinates(
-		index: PutAndDeleteIndex<EntryReplicated<R>>,
-	): boolean {
-		return (
-			!this.canUseBackboneOnlyCoordinatePersistence() &&
-			this.deps.nativeBackbone() === undefined &&
-			!NATIVE_COORDINATE_WRITERS.some((name) => index[name] != null)
-		);
-	}
-
-	/**
-	 * Returns the hashes of the writes whose identical row is already stored
-	 * and whose delete hashes have no row, so writing them changes nothing.
-	 *
-	 * The caller holds the entry-index hash locks for every write's hash, next
-	 * hashes and delete hashes, and every other writer and remover of these
-	 * rows takes the same locks (see `canSkipStoredUnchangedCoordinates`), so
-	 * the rows cannot change between these reads and the caller's writes.
-	 * A write that another write in the same call depends on is never skipped.
-	 *
-	 * This also depends on the index reading committed rows only. The SQLite
-	 * index admits every read through its connection-wide operation queue,
-	 * which keeps reads out of savepoints that may still roll back. Two tests
-	 * in indexer-sqlite3's test/put-batch.spec.ts pin this: "keeps reads and
-	 * lazy planner DDL outside a rollback savepoint" and "serializes batches
-	 * with writes from another scope on the same database".
-	 *
-	 * Each read waits for its turn in that queue while the caller holds the
-	 * locks, and receipts flush under the same locks. The reads therefore run
-	 * in two steps, the writes' rows and then the delete-hash rows of the writes
-	 * whose stored row is identical, and all reads of a step are issued before
-	 * the first is awaited. The queue then runs them back to back, and the
-	 * check waits behind other writes on the connection once per step, not once
-	 * per row. One `Or` query per 64 hashes would also take few turns, but
-	 * `HashmapIndex` answers such a query by scanning every row.
-	 */
-	private async findStoredUnchangedCoordinateWrites(
-		writes: PreparedCoordinateWrite<R>[],
-		index: PutAndDeleteIndex<EntryReplicated<R>>,
-		assertOwned: () => void,
-	): Promise<Set<string>> {
-		const unchanged = new Set<string>();
-		if (!this.canSkipStoredUnchangedCoordinates(index)) {
-			return unchanged;
-		}
-		const writesByHash = new Map<string, number>();
-		const deletedByCall = new Set<string>();
-		for (const write of writes) {
-			writesByHash.set(write.hash, (writesByHash.get(write.hash) ?? 0) + 1);
-			for (const hash of combineCoordinateDeleteHashes(
-				write.nextHashes,
-				write.deleteHashes,
-			)) {
-				deletedByCall.add(hash);
-			}
-		}
-		const candidates: {
-			write: PreparedCoordinateWrite<R>;
-			deleteHashes: string[];
-		}[] = [];
-		for (const write of writes) {
-			const deleteHashes = combineCoordinateDeleteHashes(
-				write.nextHashes,
-				write.deleteHashes,
-			);
-			if (
-				writesByHash.get(write.hash) !== 1 ||
-				deletedByCall.has(write.hash) ||
-				deleteHashes.some((hash) => writesByHash.has(hash))
-			) {
-				continue;
-			}
-			candidates.push({ write, deleteHashes });
-		}
-		const stored = await this.readCoordinateRowsByHash(
-			index,
-			candidates.map(({ write }) => write.hash),
-		);
-		const sameRow = candidates.filter(({ write }) => {
-			try {
-				return coordinateRowsEqual(
-					stored.rows.get(write.hash),
-					this.materializePreparedCoordinateEntry(write.prepared),
-				);
-			} catch {
-				return false;
-			}
-		});
-		const deleteRows = await this.readCoordinateRowsByHash(
-			index,
-			normalizedHashValues(sameRow.flatMap(({ deleteHashes }) => deleteHashes)),
-		);
-		for (const { write, deleteHashes } of sameRow) {
-			if (
-				deleteHashes.every(
-					(hash) => !deleteRows.rows.has(hash) && !deleteRows.unread.has(hash),
-				)
-			) {
-				unchanged.add(write.hash);
-			}
-		}
-		assertOwned();
-		return unchanged;
-	}
-
-	/**
-	 * Reads the stored coordinate rows of `hashes` with one `get` per hash, all
-	 * issued before the first is awaited. A read that fails proves nothing
-	 * about its hash: the hash is returned in `unread`, and a caller that skips
-	 * writes treats it as changed.
-	 */
-	private async readCoordinateRowsByHash(
-		index: PutAndDeleteIndex<EntryReplicated<R>>,
-		hashes: string[],
-	): Promise<{ rows: Map<string, EntryReplicated<R>>; unread: Set<string> }> {
-		const rows = new Map<string, EntryReplicated<R>>();
-		const unread = new Set<string>();
-		await Promise.all(
-			hashes.map(async (hash) => {
-				try {
-					const stored = await index.get(toId(hash));
-					if (stored) {
-						rows.set(hash, stored.value);
-					}
-				} catch {
-					unread.add(hash);
-				}
-			}),
-		);
-		return { rows, unread };
-	}
-
-	/**
-	 * `options.skipStoredUnchanged` leaves out the writes whose identical row is
-	 * already stored (see `findStoredUnchangedCoordinateWrites`); their results
-	 * are false. The in-memory mirrors are updated for every write either way.
-	 */
 	async persistCoordinatesBatch(
 		items: CoordinatePersistBatchItem<R>[],
 		ownershipLifecycleController = this.deps.captureReplicationOwnershipLifecycle(),
 		owner?: EntryIndexHashMutationLockOwner,
-		options?: { skipStoredUnchanged?: boolean },
 	): Promise<boolean[]> {
 		this.deps.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
@@ -2610,45 +1946,31 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			deleteHashes: item.deleteHashes,
 			coordinates: item.coordinates,
 			replicas: item.replicas,
-			commitNative: item.commitNative,
 			commitNativeBackbone: item.commitNativeBackbone,
 		}));
-		let storedUnchanged: Set<string> | undefined;
 		await this.withCoordinateMutationOwner(
 			writes.flatMap((write) => [
 				write.hash,
 				...write.nextHashes,
 				...(write.deleteHashes ?? []),
 			]),
-			async (_owned, assertOwned) => {
+			(_owned, assertOwned) => {
 				const resources = this.coordinateWriteResources();
-				const assertWriteOwned = () => {
-					assertOwned();
-					this.deps.throwIfReplicationOwnershipLifecycleInactive(
-						ownershipLifecycleController,
-					);
-				};
-				if (options?.skipStoredUnchanged) {
-					storedUnchanged = await this.findStoredUnchangedCoordinateWrites(
-						writes,
-						resources.index,
-						assertWriteOwned,
-					);
-				}
 				return this.persistPreparedCoordinatesOwned(
 					writes,
-					assertWriteOwned,
+					() => {
+						assertOwned();
+						this.deps.throwIfReplicationOwnershipLifecycleInactive(
+							ownershipLifecycleController,
+						);
+					},
 					() => resources,
-					false,
-					storedUnchanged,
 				);
 			},
 			owner,
 		);
 		const changedHashes = new Set(
-			changed
-				.map(({ prepared }) => prepared.fields.hash)
-				.filter((hash) => !storedUnchanged?.has(hash)),
+			changed.map(({ prepared }) => prepared.fields.hash),
 		);
 		return items.map((item) => changedHashes.has(item.entry.hash));
 	}
@@ -2660,7 +1982,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			CoordinatePersistenceCoordinator<R>["coordinateWriteResources"]
 		>,
 		backboneOnly = false,
-		storedUnchanged?: ReadonlySet<string>,
 	): Promise<void> {
 		assertOwned();
 		if (writes.length === 0) return;
@@ -2710,67 +2031,23 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				})),
 			);
 		} else if (canUseGenericPutBatch) {
-			// Rows already stored unchanged are not written again; the mirror
-			// updates below still cover every write.
-			const changedWrites = storedUnchanged?.size
-				? writes.filter((write) => !storedUnchanged.has(write.hash))
-				: writes;
-			if (changedWrites.length > 0) {
-				await coordinateIndex.putBatch!(
-					changedWrites.map(({ prepared }) =>
-						this.materializePreparedCoordinateEntry(prepared),
-					),
-				);
-			}
+			await coordinateIndex.putBatch!(
+				writes.map(({ prepared }) =>
+					this.materializePreparedCoordinateEntry(prepared),
+				),
+			);
 		} else {
 			for (const write of writes) {
-				if (storedUnchanged?.has(write.hash)) {
-					assertOwned();
-					this.commitCoordinateMirrorOwned(write, resources());
-				} else {
-					await this.persistPreparedCoordinateOwned(
-						write,
-						assertOwned,
-						resources,
-					);
-				}
+				await this.persistPreparedCoordinateOwned(
+					write,
+					assertOwned,
+					resources,
+				);
 				assertOwned();
 			}
 			return;
 		}
 		assertOwned();
-
-		const nativeCoordinateCommits = writes.filter(
-			(write) => write.commitNative !== false,
-		);
-		const nativeSharedLogState = current.nativeState;
-		if (nativeCoordinateCommits.length > 0 && nativeSharedLogState) {
-			if (nativeSharedLogState.commitEntryCoordinatesBatch) {
-				nativeSharedLogState.commitEntryCoordinatesBatch(
-					nativeCoordinateCommits.map((write) => ({
-						hash: write.hash,
-						gid: write.prepared.fields.gid,
-						coordinates: write.coordinates,
-						nextHashes: deleteHashes(write),
-						assignedToRangeBoundary: write.prepared.assignedToRangeBoundary,
-						requestedReplicas: write.replicas,
-						hashNumber: write.prepared.fields.hashNumber,
-					})),
-				);
-			} else {
-				for (const write of nativeCoordinateCommits) {
-					nativeSharedLogState.commitEntryCoordinates(
-						write.hash,
-						write.prepared.fields.gid,
-						write.coordinates,
-						deleteHashes(write),
-						write.prepared.assignedToRangeBoundary,
-						write.replicas,
-						write.prepared.fields.hashNumber,
-					);
-				}
-			}
-		}
 
 		const nativeBackboneCoordinateCommits = writes.filter(
 			(write) => write.commitNativeBackbone !== false,
@@ -2813,9 +2090,6 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 				for (const nextHash of deleteHashes(write)) {
 					current.resident.delete(nextHash);
 				}
-			}
-			for (const coordinate of write.coordinates) {
-				current.coordinateToHash.add(coordinate, write.hash);
 			}
 		}
 

@@ -22,14 +22,6 @@ type LivenessTestHooks = {
 const getLivenessTestHooks = (store: LivenessTestStore): LivenessTestHooks =>
 	(store.log as any)._liveness as LivenessTestHooks;
 
-type SubscriberTestHooks = {
-	_getTopicSubscribers(topic: string): Promise<PublicSignKey[] | undefined>;
-};
-
-const getSubscriberTestHooks = (
-	store: LivenessTestStore,
-): SubscriberTestHooks => store.log as unknown as SubscriberTestHooks;
-
 describe("waitForReplicator liveness", () => {
 	let session: TestSession;
 	let directory: string | undefined;
@@ -234,7 +226,7 @@ describe("waitForReplicator liveness", () => {
 				}
 				return originalResolve(hash);
 			});
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 
 		try {
 			hooks.markReplicatorActivity(peerHash, Date.now() - 60_000);
@@ -305,7 +297,7 @@ describe("waitForReplicator liveness", () => {
 				}
 				return originalResolve(hash);
 			});
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 
 		try {
 			hooks.markReplicatorActivity(peerHash, Date.now() - 60_000);
@@ -369,7 +361,7 @@ describe("waitForReplicator liveness", () => {
 
 		const blockerStarted = pDefer<void>();
 		const releaseBlocker = pDefer<void>();
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 
 		try {
 			const blocker = log.withReplicationInfoApplyQueue(peerHash, async () => {
@@ -489,11 +481,11 @@ describe("waitForReplicator liveness", () => {
 		);
 
 		const hooks = getLivenessTestHooks(db0);
-		const subscriberHooks = getSubscriberTestHooks(db0);
 		const pubsub = session.peers[0].services.pubsub;
 		const originalGetSubscribers = pubsub.getSubscribers.bind(pubsub);
-		const originalGetTopicSubscribers =
-			subscriberHooks._getTopicSubscribers.bind(subscriberHooks);
+		const reachable = sinon
+			.stub(db0.log as any, "getReachablePeers")
+			.resolves(new Set([peerHash]));
 		const originalSend = db0.log.rpc.send.bind(db0.log.rpc);
 		let pingFailuresLeft = 2;
 		pubsub.getSubscribers = (topic: string) => {
@@ -501,12 +493,6 @@ describe("waitForReplicator liveness", () => {
 				return [];
 			}
 			return originalGetSubscribers(topic);
-		};
-		subscriberHooks._getTopicSubscribers = async (topic: string) => {
-			if (topic === db0.log.rpc.topic) {
-				return [session.peers[1].identity.publicKey];
-			}
-			return originalGetTopicSubscribers(topic);
 		};
 		db0.log.rpc.send = async (...args: Parameters<typeof originalSend>) => {
 			const [message] = args;
@@ -535,120 +521,8 @@ describe("waitForReplicator liveness", () => {
 		} finally {
 			scheduleRecovery.restore();
 			pubsub.getSubscribers = originalGetSubscribers;
-			subscriberHooks._getTopicSubscribers = originalGetTopicSubscribers;
+			reachable.restore();
 			db0.log.rpc.send = originalSend;
-		}
-	});
-
-	it("starts subscriber discovery while rebalancing during open", async () => {
-		session = await TestSession.connected(1);
-
-		const store = new EventStore<string, any>();
-		const hooks = getLivenessTestHooks(store);
-		const subscriberHooks = getSubscriberTestHooks(store);
-		const originalGetTopicSubscribers =
-			subscriberHooks._getTopicSubscribers.bind(subscriberHooks);
-		const originalRebalanceParticipation =
-			store.log.rebalanceParticipation.bind(store.log);
-
-		let rebalanceStarted = false;
-		let subscribersStarted = false;
-		let releaseRebalance!: () => void;
-		const rebalanceGate = new Promise<void>((resolve) => {
-			releaseRebalance = resolve;
-		});
-
-		subscriberHooks._getTopicSubscribers = async (topic: string) => {
-			subscribersStarted = true;
-			return originalGetTopicSubscribers(topic);
-		};
-		store.log.rebalanceParticipation = async () => {
-			rebalanceStarted = true;
-			await rebalanceGate;
-			return originalRebalanceParticipation();
-		};
-
-		const openPromise = session.peers[0].open(store, {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-			},
-		});
-
-		try {
-			await waitForResolved(() => expect(rebalanceStarted).to.be.true, {
-				timeout: 5_000,
-				delayInterval: 20,
-			});
-			await waitForResolved(() => expect(subscribersStarted).to.be.true, {
-				timeout: 1_000,
-				delayInterval: 20,
-			});
-		} finally {
-			releaseRebalance();
-			subscriberHooks._getTopicSubscribers = originalGetTopicSubscribers;
-			store.log.rebalanceParticipation = originalRebalanceParticipation;
-		}
-
-		await openPromise;
-	});
-
-	it("invalidates cached topic subscribers when the cache is cleared", async () => {
-		session = await TestSession.connected(2);
-
-		const store = new EventStore<string, any>();
-		const db0 = await session.peers[0].open(store, {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-			},
-		});
-		await session.peers[1].open(store.clone(), {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-			},
-		});
-
-		const peerHash = session.peers[1].identity.publicKey.hashcode();
-		const hooks = getLivenessTestHooks(db0);
-		const subscriberHooks = getSubscriberTestHooks(db0);
-		const syntheticTopic = `${db0.log.topic}/synthetic-cache`;
-		const pubsub = session.peers[0].services.pubsub;
-		const originalGetSubscribers = pubsub.getSubscribers.bind(pubsub);
-
-		pubsub.getSubscribers = ((topic: string) => {
-			if (topic === syntheticTopic) {
-				return [peerHash];
-			}
-			return originalGetSubscribers(topic);
-		}) as typeof pubsub.getSubscribers;
-
-		try {
-			const cachedHashes = (
-				await subscriberHooks._getTopicSubscribers(syntheticTopic)
-			)?.map((key) => key.hashcode());
-			expect(cachedHashes).to.include(peerHash);
-			expect((db0.log as any)._topicSubscribersCache.has(syntheticTopic)).to.be
-				.true;
-
-			pubsub.getSubscribers = ((topic: string) => {
-				if (topic === syntheticTopic) {
-					return [];
-				}
-				return originalGetSubscribers(topic);
-			}) as typeof pubsub.getSubscribers;
-
-			const stillCached = (
-				await subscriberHooks._getTopicSubscribers(syntheticTopic)
-			)?.map((key) => key.hashcode());
-			expect(stillCached).to.include(peerHash);
-
-			(db0.log as any).invalidateTopicSubscribersCache(syntheticTopic);
-			expect((db0.log as any)._topicSubscribersCache.has(syntheticTopic)).to.be
-				.false;
-		} finally {
-			pubsub.getSubscribers = originalGetSubscribers;
 		}
 	});
 

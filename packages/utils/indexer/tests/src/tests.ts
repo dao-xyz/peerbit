@@ -368,6 +368,11 @@ export const tests = (
 				let result = await store.get(toId(docId));
 				expect(result).to.exist;
 				checkDocument(result.value, doc);
+				const twice = await store.getMany([toId(docId), toId(docId)]);
+				expect(twice).to.have.length(2);
+				for (const found of twice) {
+					checkDocument(found?.value, doc);
+				}
 				let deleteQueryObject = {};
 				let current = deleteQueryObject;
 				for (const [i, path] of idProperty.entries()) {
@@ -386,6 +391,10 @@ export const tests = (
 				result = await store.get(toId(docId));
 
 				expect(result).equal(undefined);
+				expect(await store.getMany([toId(docId), toId(docId)])).to.deep.equal([
+					undefined,
+					undefined,
+				]);
 			};
 
 			describe("string", () => {
@@ -452,6 +461,27 @@ export const tests = (
 					expect((await store.get(toId(helloWorld)))?.value.value).equal(
 						helloWorld,
 					);
+				});
+
+				it("gets several by id, in the order of the ids", async () => {
+					const { store } = await setup({ schema: SimpleDocument });
+					for (const id of ["b", "a", "c"]) {
+						await store.put(
+							new SimpleDocument({ id, value: `value of ${id}` }),
+						);
+					}
+					const found = await store.getMany(
+						["c", "missing", "a", "c"].map((id) => toId(id)),
+					);
+					expect(
+						found.map((row) => row && [row.id.primitive, row.value.value]),
+					).to.deep.equal([
+						["c", "value of c"],
+						undefined,
+						["a", "value of a"],
+						["c", "value of c"],
+					]);
+					expect(await store.getMany([])).to.deep.equal([]);
 				});
 
 				it("can StringQuery index", async () => {
@@ -3032,6 +3062,25 @@ export const tests = (
 						expect(doc.value).to.be.instanceOf(DocumentNext);
 					});
 
+					it("gets several versions by id", async () => {
+						const next = new DocumentNext({ anotherField: "hello" });
+						const old = new Document({ id: uuid(), name: "old", tags: [] });
+						await store.put(old);
+						await store.put(next);
+						const found = await store.getMany([
+							toId(next.id),
+							toId("missing"),
+							toId(old.id),
+						]);
+						expect(found.map((row) => row?.value.constructor)).to.deep.equal([
+							DocumentNext,
+							undefined,
+							Document,
+						]);
+						expect(found[0]!.value.anotherField).to.equal("hello");
+						expect(found[2]!.value.name).to.equal("old");
+					});
+
 					it("can query multiple versions at once", async () => {
 						let name = uuid();
 						await store.put(new DocumentNext({ name }));
@@ -3540,6 +3589,250 @@ export const tests = (
 							d1.nested[0],
 						);
 					});
+				});
+			});
+		});
+
+		describe("stored values", () => {
+			@variant("stored_point")
+			class Point {
+				@field({ type: "u32" })
+				x: number;
+
+				@field({ type: option("u64") })
+				y?: bigint;
+
+				constructor(x: number, y?: bigint) {
+					this.x = x;
+					this.y = y;
+				}
+			}
+
+			@variant("stored_segment")
+			class Segment {
+				@field({ type: Point })
+				from: Point;
+
+				@field({ type: Point })
+				to: Point;
+
+				constructor(from: Point, to: Point) {
+					this.from = from;
+					this.to = to;
+				}
+			}
+
+			abstract class Figure {}
+
+			@variant(0)
+			class Circle extends Figure {
+				@field({ type: Point })
+				center: Point;
+
+				constructor(center: Point) {
+					super();
+					this.center = center;
+				}
+			}
+
+			@variant(1)
+			class Path extends Figure {
+				@field({ type: vec(Point) })
+				points: Point[];
+
+				constructor(points: Point[]) {
+					super();
+					this.points = points;
+				}
+			}
+
+			@variant("stored_layer")
+			class Layer {
+				@field({ type: Figure })
+				figure: Figure;
+
+				@field({ type: option(Segment) })
+				segment?: Segment;
+
+				@field({ type: option("u64") })
+				size?: bigint;
+
+				@field({ type: option(Uint8Array) })
+				data?: Uint8Array;
+
+				@field({ type: vec("u64") })
+				numbers: bigint[];
+
+				constructor(properties: Layer) {
+					this.figure = properties.figure;
+					this.segment = properties.segment;
+					this.size = properties.size;
+					this.data = properties.data;
+					this.numbers = properties.numbers;
+				}
+			}
+
+			@variant("stored_drawing")
+			class Drawing {
+				@id({ type: "string" })
+				id: string;
+
+				@field({ type: Point })
+				from: Point;
+
+				@field({ type: Point })
+				to: Point;
+
+				@field({ type: option(Segment) })
+				segment?: Segment;
+
+				@field({ type: option(Figure) })
+				figure?: Figure;
+
+				@field({ type: vec(Layer) })
+				layers: Layer[];
+
+				constructor(properties: Drawing) {
+					this.id = properties.id;
+					this.from = properties.from;
+					this.to = properties.to;
+					this.segment = properties.segment;
+					this.figure = properties.figure;
+					this.layers = properties.layers;
+				}
+			}
+
+			const full = new Drawing({
+				id: "full",
+				from: new Point(1, 2n),
+				to: new Point(3, 2n ** 64n - 1n),
+				segment: new Segment(new Point(4), new Point(5, 6n)),
+				figure: new Path([new Point(7), new Point(8, 9n)]),
+				layers: [
+					new Layer({
+						figure: new Circle(new Point(10, 11n)),
+						segment: new Segment(new Point(12, 13n), new Point(14)),
+						size: 15n,
+						data: new Uint8Array([16, 17]),
+						numbers: [18n, 2n ** 64n - 1n],
+					}),
+					new Layer({
+						figure: new Path([new Point(19), new Point(20, 21n)]),
+						segment: undefined,
+						size: undefined,
+						data: new Uint8Array(0),
+						numbers: [],
+					}),
+				],
+			});
+			const sparse = new Drawing({
+				id: "sparse",
+				from: new Point(1),
+				to: new Point(2),
+				segment: undefined,
+				figure: undefined,
+				layers: [
+					new Layer({
+						figure: new Path([]),
+						segment: undefined,
+						size: undefined,
+						data: undefined,
+						numbers: [],
+					}),
+				],
+			});
+
+			beforeEach(async () => {
+				({ store } = await setup({ schema: Drawing }));
+				await store.put(full);
+				await store.put(sparse);
+			});
+
+			// Without classes: engines can return bytes as a Uint8Array subclass.
+			const plain = (value: any): any =>
+				value instanceof Uint8Array
+					? new Uint8Array(value)
+					: Array.isArray(value)
+						? value.map(plain)
+						: value && typeof value === "object"
+							? Object.fromEntries(
+									Object.entries(value).map(([key, value]) => [
+										key,
+										plain(value),
+									]),
+								)
+							: value;
+
+			it("are returned as they were put", async () => {
+				const all = await search(store, { query: [] });
+				expect(all).to.have.length(2);
+				for (const drawing of [full, sparse]) {
+					for (const got of [
+						(await store.get(toId(drawing.id)))?.value,
+						(await store.getMany([toId("missing"), toId(drawing.id)]))[1]
+							?.value,
+						all.find(({ value }) => value.id === drawing.id)?.value,
+					]) {
+						expect(plain(got)).to.deep.equal(plain(drawing));
+						expect(got).to.be.instanceOf(Drawing);
+						expect(got.to).to.be.instanceOf(Point);
+						expect(
+							got.layers.map((layer: Layer) => layer.figure.constructor),
+						).to.deep.equal(
+							drawing.layers.map((layer) => layer.figure.constructor),
+						);
+					}
+				}
+			});
+
+			it("are found by the field that holds them", async () => {
+				const byX = (path: string, value: number) =>
+					search(store, {
+						query: new IntegerCompare({
+							key: [path, "x"],
+							compare: Compare.Equal,
+							value,
+						}),
+					});
+				expect(await byX("to", 1)).to.be.empty;
+				expect((await byX("to", 2)).map(({ value }) => value.id)).to.deep.equal(
+					["sparse"],
+				);
+				expect(await byX("from", 1)).to.have.length(2);
+			});
+
+			it("are returned in part", async () => {
+				if (!properties.shapingSupported) {
+					return;
+				}
+				const shape = {
+					id: true,
+					to: { x: true },
+					segment: { to: { x: true } },
+					layers: [{ segment: { from: { x: true } }, numbers: true }],
+				} as const;
+				const part = async (id: string) => {
+					const one = await store.get(toId(id), { shape: shape as any });
+					const many = await store.getMany([toId(id), toId("missing")], {
+						shape: shape as any,
+					});
+					expect(plain(many[0]?.value)).to.deep.equal(plain(one?.value));
+					return plain(one?.value);
+				};
+				expect(await part("full")).to.deep.equal({
+					id: "full",
+					to: { x: 3 },
+					segment: { to: { x: 5 } },
+					layers: [
+						{ segment: { from: { x: 12 } }, numbers: [18n, 2n ** 64n - 1n] },
+						{ segment: undefined, numbers: [] },
+					],
+				});
+				expect(await part("sparse")).to.deep.equal({
+					id: "sparse",
+					to: { x: 2 },
+					segment: undefined,
+					layers: [{ segment: undefined, numbers: [] }],
 				});
 			});
 		});

@@ -2,6 +2,7 @@
 import type {
 	CountOptions,
 	DeleteOptions,
+	IdKey,
 	Index,
 	IndexEngineInitProperties,
 	IndexIterator,
@@ -87,13 +88,11 @@ export class CachedIndex<T extends Record<string, any>, Nested = unknown>
 
 	/* --------------------- read operations (may use cache) ------------------ */
 
-	get scanKeyPrimitives(): Index<T, Nested>["scanKeyPrimitives"] {
-		// Keep optional inventory ownership at the origin, outside query caching.
-		return this.origin.scanKeyPrimitives?.bind(this.origin);
-	}
-
 	get(id: any, o?: { shape: Shape }) {
 		return this.origin.get(id, o);
+	}
+	getMany(ids: IdKey[], o?: { shape: Shape }) {
+		return this.origin.getMany(ids, o);
 	}
 	sum(opts: SumOptions) {
 		return this.origin.sum(opts);

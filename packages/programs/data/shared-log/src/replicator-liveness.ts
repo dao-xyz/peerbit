@@ -58,9 +58,7 @@ export type ReplicatorLivenessDeps = {
 		peer: PublicSignKey,
 		replicationLifecycleController: AbortController,
 	) => void;
-	getTopicSubscribers: (
-		topic: string,
-	) => Promise<PublicSignKey[] | undefined>;
+	getReachablePeers: () => Promise<ReadonlySet<string>>;
 	// Late-bound through the SharedLog instance so tests can override the
 	// presence check on the log while probes are in flight.
 	confirmReplicatorSubscriberPresence: (peerHash: string) => Promise<boolean>;
@@ -397,19 +395,8 @@ export class ReplicatorLivenessMonitor {
 	}
 
 	async confirmReplicatorSubscriberPresence(peerHash: string) {
-		try {
-			const subscribers = await this.deps.getTopicSubscribers(
-				this.deps.getRpc().topic,
-			);
-			if (
-				subscribers?.some((subscriber) => subscriber.hashcode() === peerHash)
-			) {
-				return true;
-			}
-		} catch (error) {
-			if (isNotStartedError(error as Error)) {
-				return false;
-			}
+		if ((await this.deps.getReachablePeers()).has(peerHash)) {
+			return true;
 		}
 
 		try {
@@ -429,10 +416,7 @@ export class ReplicatorLivenessMonitor {
 				},
 			);
 			return true;
-		} catch (error) {
-			if (isNotStartedError(error as Error)) {
-				return false;
-			}
+		} catch {
 			return false;
 		}
 	}

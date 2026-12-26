@@ -13,6 +13,7 @@ use peerbit_indexer_core::schema::{
     extract_encoded_document_fields_from_parts as extract_core_encoded_document_fields_from_parts,
     NativeSchemaIr as CoreNativeSchemaIr,
 };
+use peerbit_wasm_allocator as _;
 use wasm_bindgen::prelude::*;
 
 pub use peerbit_indexer_core::{planner, storage};
@@ -247,19 +248,6 @@ impl NativeRustIndex {
 
     pub fn len(&self) -> usize {
         self.store.len()
-    }
-
-    /// Direct dense-index access: visiting a page never walks its preceding keys.
-    /// The JS owner invalidates cursors on mutation, including shift-removals.
-    pub fn key_page(&self, offset: usize, limit: usize) -> Array {
-        let keys = Array::new();
-        let end = offset.saturating_add(limit.min(4096)).min(self.store.len());
-        for index in offset..end {
-            if let Some((key, _)) = self.store.entries.get_index(index) {
-                keys.push(&JsValue::from_str(key));
-            }
-        }
-        keys
     }
 
     pub fn put(
@@ -839,24 +827,6 @@ impl NativeRustIndex {
             .index
             .search_page(&query, &sort, offset, Some(limit));
         Ok(self.store.entries_for_keys(&keys))
-    }
-
-    pub fn query_exact_string_first_batch(&self, field: u32, values: Array) -> Array {
-        let out = Array::new();
-        let field = FieldPath::Id(field);
-        for value in values.iter() {
-            let entry = value
-                .as_string()
-                .and_then(|value| {
-                    self.planner
-                        .index
-                        .exact_first(&field, &FieldValue::from(value))
-                })
-                .map(|key| self.store.get(&key))
-                .unwrap_or(JsValue::UNDEFINED);
-            out.push(&entry);
-        }
-        out
     }
 
     pub fn count(&self, query_bytes: Vec<u8>) -> Result<usize, JsValue> {

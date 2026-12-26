@@ -314,7 +314,7 @@ describe("index", () => {
 					store.docs.index,
 					"_putStoredIdentityWithContext",
 				);
-				const documentPutSpy = sinon.spy(store.docs.index, "putWithContext");
+				const documentPutSpy = sinon.spy(store.docs.index, "putManyWithContext");
 				const backendIndex = store.docs.index.index as any;
 				const originalBackendPutWithContext = backendIndex.putWithContext;
 				const originalBackendPut = backendIndex.put;
@@ -514,22 +514,9 @@ describe("index", () => {
 					store.docs.index,
 					"putManyWithContext",
 				);
-				const documentIndexPutSpy = sinon.spy(
-					store.docs.index,
-					"putWithContext",
-				);
 				const nativeBatchCommitSpy = sinon.spy(
 					store.docs as any,
 					"commitNativeDocumentAppendMany",
-				);
-				const nativeState = (store.docs.log as any)._nativeSharedLogState;
-				const nativeLocalPlanSpy = sinon.spy(
-					nativeState,
-					"planLocalAppendForGid",
-				);
-				const nativeBatchPlanSpy = sinon.spy(
-					nativeState,
-					"planAppendForGidsBatch",
 				);
 
 				try {
@@ -551,9 +538,6 @@ describe("index", () => {
 					expect(nativeBatchCommitSpy.callCount).equal(1);
 					expect(documentBatchIndexSpy.callCount).equal(1);
 					expect(documentGenericBatchIndexSpy.callCount).equal(1);
-					expect(documentIndexPutSpy.callCount).equal(0);
-					expect(nativeBatchPlanSpy.callCount).equal(1);
-					expect(nativeLocalPlanSpy.callCount).equal(0);
 					expect(appended.entries).to.have.length(3);
 					expect(
 						new Set(appended.entries.map((entry) => entry.meta.gid)).size,
@@ -607,10 +591,7 @@ describe("index", () => {
 						expect((await store.docs.get(doc.id))?.name).equal(doc.name);
 					}
 				} finally {
-					nativeBatchPlanSpy.restore();
-					nativeLocalPlanSpy.restore();
 					nativeBatchCommitSpy.restore();
-					documentIndexPutSpy.restore();
 					documentGenericBatchIndexSpy.restore();
 					documentBatchIndexSpy.restore();
 					appendSpy.restore();
@@ -732,42 +713,6 @@ describe("index", () => {
 				}
 			});
 
-			it("uses native shared-log planning for replicated target-none puts", async () => {
-				store = new TestStore({
-					docs: new Documents<Document>(),
-				});
-				await session.peers[0].open(store, {
-					args: {
-						replicate: { factor: 1 },
-						timeUntilRoleMaturity: 0,
-					},
-				});
-				const nativeState = (store.docs.log as any)._nativeSharedLogState;
-				expect(nativeState).to.exist;
-				const nativePlanSpy = sinon.spy(
-					nativeState,
-					"planLocalAppendForGidCompact",
-				);
-				const planEntryLeadersSpy = sinon.spy(
-					store.docs.log as any,
-					"planEntryLeaders",
-				);
-
-				try {
-					await store.docs.put(new Document({ id: uuid(), name: "native" }), {
-						unique: true,
-						replicate: false,
-						target: "none",
-					});
-
-					expect(nativePlanSpy.callCount).equal(1);
-					expect(planEntryLeadersSpy.callCount).equal(0);
-				} finally {
-					planEntryLeadersSpy.restore();
-					nativePlanSpy.restore();
-				}
-			});
-
 			it("uses commit-only local puts when coordinate persistence is deferred", async () => {
 				const rustSession = await TestSession.connected(
 					1,
@@ -849,7 +794,6 @@ describe("index", () => {
 				});
 				const sharedLog = store.docs.log as any;
 				expect(sharedLog._nativeBackbone).to.exist;
-				expect(sharedLog._nativeSharedLogState).equal(undefined);
 				expect(sharedLog._nativeRangePlanner).equal(undefined);
 				const backboneCommitSpy = sinon.spy(
 					store.docs.log.log as any,
@@ -1403,7 +1347,7 @@ describe("index", () => {
 				);
 				const genericCoordinatePersistSpy = sinon.spy(
 					sharedLog._coordinates,
-					"persistPreparedCoordinateNativeTransaction",
+					"persistPreparedCoordinate",
 				);
 				const backendIndex = store.docs.index.index as any;
 				const backboneDocumentPutSpy = sinon.spy(
@@ -1503,7 +1447,7 @@ describe("index", () => {
 				);
 				const genericCoordinatePersistSpy = sinon.spy(
 					sharedLog._coordinates,
-					"persistPreparedCoordinateNativeTransaction",
+					"persistPreparedCoordinate",
 				);
 				const backboneCoordinatePersistSpy = sinon.spy(
 					sharedLog._coordinates,
@@ -1511,7 +1455,6 @@ describe("index", () => {
 				);
 
 				try {
-					expect(sharedLog._nativeSharedLogState).equal(undefined);
 					expect(sharedLog._residentEntryCoordinatesByHash).to.be.instanceOf(
 						Map,
 					);
@@ -1635,7 +1578,7 @@ describe("index", () => {
 				);
 				const documentIndexPutSpy = sinon.spy(
 					localStore.docs.index,
-					"putWithContext",
+					"putManyWithContext",
 				);
 				try {
 					const doc = new Document({ id: uuid(), name: "backbone-pick" });
@@ -1751,7 +1694,7 @@ describe("index", () => {
 				);
 				const documentIndexPutSpy = sinon.spy(
 					localStore.docs.index,
-					"putWithContext",
+					"putManyWithContext",
 				);
 				const documentIndexTransformSpy = sinon.spy(
 					localStore.docs.index,
@@ -1879,7 +1822,7 @@ describe("index", () => {
 				);
 				const documentIndexPutSpy = sinon.spy(
 					localStore.docs.index,
-					"putWithContext",
+					"putManyWithContext",
 				);
 				const documentPreparedNativePutSpy = sinon.spy(
 					localStore.docs.index as any,
@@ -2350,7 +2293,7 @@ describe("index", () => {
 				}
 			});
 
-			it("removes unobserved trimmed native puts through synchronous head cleanup", async () => {
+			it("removes a trimmed native put by its head, without reading the entry", async () => {
 				const rustSession = await TestSession.connected(
 					1,
 					createRustPeerbitOptions(),
@@ -2382,11 +2325,8 @@ describe("index", () => {
 					store.docs.log.log.entryIndex,
 					"get",
 				);
-				const headKeySpy = sinon.spy(
-					store.docs.index,
-					"tryGetIdentityIndexedKeyByHead",
-				);
-				const delManyMaybeSpy = sinon.spy(store.docs.index, "delManyMaybe");
+				const byHeadSpy = sinon.spy(store.docs.index, "getIdsByHead");
+				const deleteSpy = sinon.spy(store.docs.index, "delIfHead");
 
 				try {
 					await store.docs.put(
@@ -2398,19 +2338,16 @@ describe("index", () => {
 						},
 					);
 
-					expect(
-						headKeySpy.withArgs(first.entry.hash).callCount,
-						"head key cleanup lookup",
-					).equal(1);
-					expect(delManyMaybeSpy.callCount, "document index delete").equal(1);
+					expect(byHeadSpy.args).to.deep.equal([[[first.entry.hash]]]);
+					expect(deleteSpy.callCount).equal(1);
 					expect(lowerLogGetSpy.withArgs(first.entry.hash).callCount).equal(0);
 					expect(entryIndexGetSpy.withArgs(first.entry.hash).callCount).equal(
 						0,
 					);
 					expect(await store.docs.get(firstId)).to.be.undefined;
 				} finally {
-					delManyMaybeSpy.restore();
-					headKeySpy.restore();
+					deleteSpy.restore();
+					byHeadSpy.restore();
 					entryIndexGetSpy.restore();
 					lowerLogGetSpy.restore();
 					await store.close();
@@ -3387,24 +3324,15 @@ describe("index", () => {
 							},
 						},
 					});
-					const removedHashesSpy = sinon.spy(
-						store.docs as any,
-						"tryHandlePreparedPlainPutCommitRemovedHashesFromHeads",
-					);
-					const removedEntriesSpy = sinon.spy(
-						store.docs as any,
-						"tryHandlePreparedPlainPutCommitRemovedFromHeads",
-					);
+					const removeSpy = sinon.spy(store.docs as any, "removeVersions");
 					try {
 						const id = uuid();
 						await store.docs.put(new Document({ id, name: "native-trim-1" }));
 						await store.docs.put(new Document({ id, name: "native-trim-2" }));
-						expect(removedHashesSpy.callCount).equal(0);
-						expect(removedEntriesSpy.callCount).equal(0);
+						expect(removeSpy.callCount).equal(0);
 						expect((await store.docs.get(id))?.name).equal("native-trim-2");
 					} finally {
-						removedEntriesSpy.restore();
-						removedHashesSpy.restore();
+						removeSpy.restore();
 						await rustSession.stop();
 					}
 				});
@@ -3465,7 +3393,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const resolveEntrySpy = sinon.spy(store.docs as any, "_resolveEntry");
 					try {
@@ -4037,7 +3965,7 @@ describe("index", () => {
 						);
 						const contextBatchSpy = sinon.spy(
 							reopenedStore.docs.index.index as any,
-							"getContextByIdBatch",
+							"getMany",
 						);
 						const resolveEntrySpy = sinon.spy(
 							reopenedStore.docs as any,
@@ -4219,10 +4147,8 @@ describe("index", () => {
 						store.docs.index.valueEncoding,
 						"decoder",
 					);
-					const backbone = (store.docs.log as any)._nativeBackbone as any;
-					const originalDocumentContext = backbone.documentContext;
 					const nativeContextSpy = sinon.spy(
-						backbone.native,
+						((store.docs.log as any)._nativeBackbone as any).native,
 						"document_context",
 					);
 					const nativeIndex = (store.docs.index as any).index as {
@@ -4246,23 +4172,15 @@ describe("index", () => {
 							});
 						try {
 							decoderSpy.resetHistory();
+							nativeContextSpy.resetHistory();
 							expect(await (store.docs as any).canAppend(replayEntry)).equal(
 								true,
 							);
 							expect(decoderSpy.callCount).equal(0);
 							expect(getPayloadValueSpy.callCount).equal(0);
-							expect(nativeContextSpy.callCount).greaterThan(0);
-							expect(contextLookupSpy?.callCount ?? 0).equal(0);
-							nativeContextSpy.resetHistory();
-							contextLookupSpy?.resetHistory();
-							backbone.documentContext = undefined;
-							expect(await (store.docs as any).canAppend(replayEntry)).equal(
-								false,
-							);
 							expect(nativeContextSpy.callCount).equal(0);
 							expect(contextLookupSpy?.callCount ?? 0).equal(0);
 						} finally {
-							backbone.documentContext = originalDocumentContext;
 							getPayloadValueSpy.restore();
 						}
 					} finally {
@@ -4530,12 +4448,13 @@ describe("index", () => {
 							});
 						try {
 							decoderSpy.resetHistory();
+							nativeContextSpy.resetHistory();
 							expect(await (store.docs as any).canAppend(replayEntry)).equal(
 								true,
 							);
 							expect(decoderSpy.callCount).equal(0);
 							expect(getPayloadValueSpy.callCount).equal(0);
-							expect(nativeContextSpy.callCount).greaterThan(0);
+							expect(nativeContextSpy.callCount).equal(0);
 							expect(contextLookupSpy?.callCount ?? 0).equal(0);
 						} finally {
 							getPayloadValueSpy.restore();
@@ -5193,7 +5112,7 @@ describe("index", () => {
 					});
 					await rustSession.peers[0].open(source, { args: openArgs() });
 					await rustSession.peers[1].open(target, { args: openArgs() });
-					const documentPutSpy = sinon.spy(target.docs.index, "put");
+					const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 					const documentPreparedNativePutSpy = sinon.spy(
 						target.docs.index as any,
 						"_putPreparedNativeBackboneDocumentIndexWithContext",
@@ -5286,9 +5205,7 @@ describe("index", () => {
 					const contextLookupSpy = backendIndex.getContextById
 						? sinon.spy(backendIndex, "getContextById")
 						: undefined;
-					const contextLookupBatchSpy = backendIndex.getContextByIdBatch
-						? sinon.spy(backendIndex, "getContextByIdBatch")
-						: undefined;
+					const contextLookupBatchSpy = sinon.spy(backendIndex, "getMany");
 					const nativeContextSpy = sinon.spy(
 						store.docs as any,
 						"getNativeIndexedContext",
@@ -5316,7 +5233,7 @@ describe("index", () => {
 							target: "none",
 						});
 						contextLookupSpy?.resetHistory();
-						contextLookupBatchSpy?.resetHistory();
+						contextLookupBatchSpy.resetHistory();
 						nativeContextSpy.resetHistory();
 						documentPreparedNativeStoredPutSpy.resetHistory();
 						decoderSpy.resetHistory();
@@ -5332,7 +5249,7 @@ describe("index", () => {
 
 						expect(nativeContextSpy.callCount).greaterThan(0);
 						expect(contextLookupSpy?.callCount ?? 0).equal(0);
-						expect(contextLookupBatchSpy?.callCount ?? 0).equal(0);
+						expect(contextLookupBatchSpy.callCount).equal(0);
 						expect(decoderSpy.callCount).equal(0);
 						expect(
 							documentPreparedNativeStoredPutSpy.callCount,
@@ -5344,7 +5261,7 @@ describe("index", () => {
 						decoderSpy.restore();
 						documentPreparedNativeStoredPutSpy.restore();
 						nativeContextSpy.restore();
-						contextLookupBatchSpy?.restore();
+						contextLookupBatchSpy.restore();
 						contextLookupSpy?.restore();
 						await rustSession.stop();
 					}
@@ -5375,9 +5292,7 @@ describe("index", () => {
 					const contextLookupSpy = backendIndex.getContextById
 						? sinon.spy(backendIndex, "getContextById")
 						: undefined;
-					const contextLookupBatchSpy = backendIndex.getContextByIdBatch
-						? sinon.spy(backendIndex, "getContextByIdBatch")
-						: undefined;
+					const contextLookupBatchSpy = sinon.spy(backendIndex, "getMany");
 					const nativeContextSpy = sinon.spy(
 						store.docs as any,
 						"getNativeIndexedContext",
@@ -5386,7 +5301,7 @@ describe("index", () => {
 						store.docs.index as any,
 						"_putPreparedNativeBackboneDocumentIndexWithContext",
 					);
-					const documentPutSpy = sinon.spy(store.docs.index, "put");
+					const documentPutSpy = sinon.spy(store.docs.index, "putManyWithContext");
 					const decoderSpy = sinon.spy(
 						store.docs.index.valueEncoding,
 						"decoder",
@@ -5411,7 +5326,7 @@ describe("index", () => {
 						});
 						store.docs.events.addEventListener("change", listener);
 						contextLookupSpy?.resetHistory();
-						contextLookupBatchSpy?.resetHistory();
+						contextLookupBatchSpy.resetHistory();
 						nativeContextSpy.resetHistory();
 						documentPreparedNativePutSpy.resetHistory();
 						documentPutSpy.resetHistory();
@@ -5431,7 +5346,7 @@ describe("index", () => {
 
 						expect(nativeContextSpy.callCount).greaterThan(0);
 						expect(contextLookupSpy?.callCount ?? 0).equal(0);
-						expect(contextLookupBatchSpy?.callCount ?? 0).equal(0);
+						expect(contextLookupBatchSpy.callCount).equal(0);
 						expect(decoderSpy.callCount).equal(0);
 						expect(documentPutSpy.callCount).equal(0);
 						expect(documentPreparedNativePutSpy.callCount).greaterThan(0);
@@ -5445,173 +5360,8 @@ describe("index", () => {
 						documentPutSpy.restore();
 						documentPreparedNativePutSpy.restore();
 						nativeContextSpy.restore();
-						contextLookupBatchSpy?.restore();
+						contextLookupBatchSpy.restore();
 						contextLookupSpy?.restore();
-						await rustSession.stop();
-					}
-				});
-
-				it("uses native id extraction for strict native removed put collection", async () => {
-					const rustSession = await TestSession.connected(
-						1,
-						createRustPeerbitOptions(),
-					);
-					store = new TestStore({
-						docs: new Documents<Document>(),
-					});
-					await rustSession.peers[0].open(store, {
-						args: {
-							mode: "native",
-							replicate: false,
-							nativeGraph: true,
-							nativeBackbone: nativeBackboneDocumentIndexOptions(),
-							canPerform: policy.allowAll<Document>(),
-							index: {
-								type: Document,
-								transform: transform.identity<Document>(),
-							},
-						},
-					});
-					const decoderSpy = sinon.spy(
-						store.docs.index.valueEncoding,
-						"decoder",
-					);
-					const nativeIdSpy = sinon.spy(
-						store.docs as any,
-						"getNativeDocumentIdFromPutOperation",
-					);
-					const delManySpy = sinon.spy(store.docs.index, "delMany");
-					try {
-						const doc = new Document({
-							id: uuid(),
-							name: "native-removed-put-event",
-						});
-						const prepared = (store.docs as any).preparePlainPut(doc);
-						const operation = new PutOperation({
-							data: prepared.encodedDocument,
-						});
-						const put = await store.docs.put(doc, {
-							unique: true,
-							replicate: false,
-							target: "none",
-						});
-						expect(put.entry).to.exist;
-						const documentsChanged: DocumentsChange<Document, Document> = {
-							added: [],
-							removed: [],
-						};
-						decoderSpy.resetHistory();
-						nativeIdSpy.resetHistory();
-						delManySpy.resetHistory();
-
-						await (store.docs as any).collectRemovedDocumentChange(
-							operation,
-							new Set(),
-							documentsChanged,
-						);
-
-						expect(nativeIdSpy.callCount).greaterThan(0);
-						expect(decoderSpy.callCount).equal(0);
-						expect(delManySpy.callCount).equal(1);
-						expect(documentsChanged.removed).to.have.length(1);
-						expect(documentsChanged.removed[0]!.name).equal(
-							"native-removed-put-event",
-						);
-						expect(await store.docs.get(doc.id)).equal(undefined);
-					} finally {
-						delManySpy.restore();
-						nativeIdSpy.restore();
-						decoderSpy.restore();
-						await rustSession.stop();
-					}
-				});
-
-				it("uses native operation reader for strict native removed entry fallback cleanup", async () => {
-					const rustSession = await TestSession.connected(
-						1,
-						createRustPeerbitOptions(),
-					);
-					store = new TestStore({
-						docs: new Documents<Document>(),
-					});
-					await rustSession.peers[0].open(store, {
-						args: {
-							mode: "native",
-							replicate: false,
-							nativeGraph: true,
-							nativeBackbone: nativeBackboneDocumentIndexOptions(),
-							canPerform: policy.allowAll<Document>(),
-							index: {
-								type: Document,
-								transform: transform.identity<Document>(),
-							},
-						},
-					});
-					const decoderSpy = sinon.spy(
-						store.docs.index.valueEncoding,
-						"decoder",
-					);
-					const nativeIdSpy = sinon.spy(
-						store.docs as any,
-						"getNativeDocumentIdFromPutOperation",
-					);
-					const operationReaderSpy = sinon.spy(
-						store.docs as any,
-						"getAppendOperation",
-					);
-					const collectByHeadStub = sinon
-						.stub(
-							store.docs as any,
-							"collectRemovedDocumentChangesFromIndexedHeads",
-						)
-						.resolves(new Set());
-					try {
-						const doc = new Document({
-							id: uuid(),
-							name: "native-removed-entry-fallback",
-						});
-						const put = await store.docs.put(doc, {
-							unique: true,
-							replicate: false,
-							target: "none",
-						});
-						const payloadStub = sinon
-							.stub(put.entry, "getPayloadValue")
-							.callsFake(async () => {
-								throw new Error("Unexpected payload materialization");
-							});
-						const documentsChanged: DocumentsChange<Document, Document> = {
-							added: [],
-							removed: [],
-						};
-						try {
-							decoderSpy.resetHistory();
-							nativeIdSpy.resetHistory();
-							operationReaderSpy.resetHistory();
-
-							await (store.docs as any).handlePreparedPlainPutCommitRemoved(
-								[put.entry],
-								new Set(),
-								documentsChanged,
-							);
-
-							expect(operationReaderSpy.callCount).greaterThan(0);
-							expect(nativeIdSpy.callCount).greaterThan(0);
-							expect(payloadStub.callCount).equal(0);
-							expect(decoderSpy.callCount).equal(0);
-							expect(documentsChanged.removed).to.have.length(1);
-							expect(documentsChanged.removed[0]!.name).equal(
-								"native-removed-entry-fallback",
-							);
-							expect(await store.docs.get(doc.id)).equal(undefined);
-						} finally {
-							payloadStub.restore();
-						}
-					} finally {
-						collectByHeadStub.restore();
-						operationReaderSpy.restore();
-						nativeIdSpy.restore();
-						decoderSpy.restore();
 						await rustSession.stop();
 					}
 				});
@@ -5660,7 +5410,7 @@ describe("index", () => {
 					});
 					await rustSession.peers[0].open(source, { args: openArgs() });
 					await rustSession.peers[1].open(target, { args: openArgs() });
-					const documentPutSpy = sinon.spy(target.docs.index, "put");
+					const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 					const documentPreparedNativePutSpy = sinon.spy(
 						target.docs.index as any,
 						"_putPreparedNativeBackboneDocumentIndexWithContext",
@@ -5782,7 +5532,7 @@ describe("index", () => {
 						});
 						await rustSession.peers[0].open(source, { args: openArgs() });
 						await rustSession.peers[1].open(target, { args: openArgs() });
-						const documentPutSpy = sinon.spy(target.docs.index, "put");
+						const documentPutSpy = sinon.spy(target.docs.index, "putManyWithContext");
 						const documentPreparedNativePutSpy = sinon.spy(
 							target.docs.index as any,
 							"_putPreparedNativeBackboneDocumentIndexWithContext",
@@ -6785,10 +6535,7 @@ describe("index", () => {
 						store.docs.log.log.entryIndex as any,
 						"consumeNativeTrimmedEntriesMaybe",
 					);
-					const removedHeadsSpy = sinon.spy(
-						store.docs as any,
-						"tryHandlePreparedPlainPutCommitRemovedFromHeads",
-					);
+					const removeSpy = sinon.spy(store.docs as any, "removeVersions");
 					const transactionSpy = sinon.spy(
 						store.docs as any,
 						"createNativeDocumentAppendTransaction",
@@ -6802,14 +6549,14 @@ describe("index", () => {
 						expect(hashTrimNoReturnSpy.callCount).greaterThan(0);
 						expect(hashTrimSpy.callCount).equal(0);
 						expect(entryTrimSpy.callCount).equal(0);
-						expect(removedHeadsSpy.callCount).equal(0);
+						expect(removeSpy.callCount).equal(0);
 						expect(secondTransaction?.removed).to.deep.equal([]);
 						expect(secondTransaction?.removedHashes).to.have.length(1);
 						expect(await store.docs.get(first.id)).equal(undefined);
 						expect((await store.docs.get(second.id))?.name).equal("kept");
 					} finally {
 						transactionSpy.restore();
-						removedHeadsSpy.restore();
+						removeSpy.restore();
 						entryTrimSpy.restore();
 						hashTrimNoReturnSpy.restore();
 						hashTrimSpy.restore();
@@ -6870,10 +6617,7 @@ describe("index", () => {
 						localStore.docs.log.log.entryIndex,
 						"get",
 					);
-					const documentDelSpy = sinon.spy(localStore.docs.index, "del");
-					const backendIndex = localStore.docs.index.index as any;
-					const getIdByHeadSpy = sinon.spy(backendIndex, "getIdByContextHead");
-					const delIdsNoReturnSpy = sinon.spy(backendIndex, "delIdsNoReturn");
+					const byHeadSpy = sinon.spy(localStore.docs.index, "getIdsByHead");
 					try {
 						const firstDoc = new Document({
 							id: uuid(),
@@ -6882,8 +6626,6 @@ describe("index", () => {
 						const first = await localStore.docs.put(firstDoc, {
 							unique: true,
 						});
-						getIdByHeadSpy.resetHistory();
-						delIdsNoReturnSpy.resetHistory();
 						entryIndexGetSpy.resetHistory();
 
 						const second = new Document({
@@ -6895,20 +6637,14 @@ describe("index", () => {
 						expect(entryIndexGetSpy.withArgs(first.entry.hash).callCount).equal(
 							0,
 						);
-						expect(
-							getIdByHeadSpy.withArgs(first.entry.hash).callCount,
-						).greaterThan(0);
-						expect(documentDelSpy.callCount).equal(0);
-						expect(delIdsNoReturnSpy.callCount).greaterThan(0);
+						expect(byHeadSpy.args).to.deep.equal([[[first.entry.hash]]]);
 						expect(await localStore.docs.get(firstDoc.id)).equal(undefined);
 						expect(changes).to.have.length(2);
 						expect(changes[1]?.removed.map((doc) => doc.id)).to.deep.equal([
 							firstDoc.id,
 						]);
 					} finally {
-						delIdsNoReturnSpy.restore();
-						getIdByHeadSpy.restore();
-						documentDelSpy.restore();
+						byHeadSpy.restore();
 						entryIndexGetSpy.restore();
 						await localStore.close();
 						store = undefined;
@@ -7109,16 +6845,6 @@ describe("index", () => {
 							message: "fanout",
 						},
 						{
-							name: "syncronizer",
-							options: { syncronizer: class CustomSyncronizer {} as any },
-							message: "custom syncronizer",
-						},
-						{
-							name: "sync priority",
-							options: { sync: { priority: () => 0 } },
-							message: "custom sync priority",
-						},
-						{
 							name: "sync profile",
 							options: { sync: { profile: () => undefined } },
 							message: "custom sync profile",
@@ -7188,13 +6914,8 @@ describe("index", () => {
 							nativeBackbone: nativeBackboneDocumentIndexOptions(),
 							canPerform: policy.allowAll<Document>(),
 							sync: {
-								maxConvergentTrackedHashes: 16,
-								maxSimpleCoordinatesPerMessage: 16,
-								maxSimpleEntries: 16,
-								maxSimpleHashesPerMessage: 16,
 								rawExchangeHeads: true,
 								rawExchangeHeadsVerifySignaturesDuringPrepare: true,
-								repairSweepTargetBufferSize: 16,
 							},
 						},
 					});
@@ -7585,7 +7306,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					try {
 						const docs = [
@@ -7646,7 +7367,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const latestBatchTransactionSpy = sinon.spy(
 						(store.docs.log as any)._nativeBackbone as any,
@@ -7771,7 +7492,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						localStore.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const nativeContextSignerBatchSpy = sinon.spy(
 						((localStore.docs.log as any)._nativeBackbone as any).native,
@@ -7921,7 +7642,7 @@ describe("index", () => {
 						backbone.documentPreviousSignaturePublicKey;
 					const contextBatchSpy = sinon.spy(
 						store.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const nativeBatchSpy = sinon.spy(
 						store.docs as any,
@@ -8207,7 +7928,7 @@ describe("index", () => {
 					);
 					const contextBatchSpy = sinon.spy(
 						localStore.docs.index.index as any,
-						"getContextByIdBatch",
+						"getMany",
 					);
 					const transformSpy = sinon.spy(localStore.docs.index, "transformer");
 						const latestBatchTransactionSpy = sinon.spy(
@@ -8595,7 +8316,6 @@ describe("index", () => {
 							).equal("native-replicated-delete"),
 						);
 
-						const documentDelSpy = sinon.spy(target.docs.index, "del");
 						const backendIndex = target.docs.index.index as any;
 						const delIdsNoReturnSpy = sinon.spy(backendIndex, "delIdsNoReturn");
 						const delIdsSpy = sinon.spy(backendIndex, "delIds");
@@ -8609,13 +8329,11 @@ describe("index", () => {
 									}),
 								).equal(undefined),
 							);
-							expect(documentDelSpy.callCount).equal(0);
 							expect(delIdsNoReturnSpy.callCount).greaterThan(0);
 							expect(delIdsSpy.callCount).equal(0);
 						} finally {
 							delIdsSpy.restore();
 							delIdsNoReturnSpy.restore();
-							documentDelSpy.restore();
 						}
 					} finally {
 						await target.close();
@@ -8704,7 +8422,6 @@ describe("index", () => {
 							expect(indexed?.head).equal(put.entry.hash);
 						});
 
-						const documentDelSpy = sinon.spy(target.docs.index, "del");
 						const transformSpy = sinon.spy(target.docs.index, "transformer");
 						const decoderSpy = sinon.spy(target.docs.index.valueEncoding, "decoder");
 						const backendIndex = target.docs.index.index as any;
@@ -8733,7 +8450,6 @@ describe("index", () => {
 									}),
 								).equal(undefined);
 							});
-							expect(documentDelSpy.callCount).equal(0);
 							expect(delIdsNoReturnSpy.callCount).greaterThan(0);
 							expect(delIdsSpy.callCount).equal(0);
 							expect(deleteDocumentsSpy?.callCount ?? 0).greaterThan(0);
@@ -8745,7 +8461,6 @@ describe("index", () => {
 							delIdsNoReturnSpy.restore();
 							decoderSpy.restore();
 							transformSpy.restore();
-							documentDelSpy.restore();
 						}
 					} finally {
 						await target.close();
@@ -10271,7 +9986,7 @@ describe("index", () => {
 				const appendSpy = sinon.spy(store.docs.log, "append");
 				const nativeTransactionSpy = sinon.spy(
 					store.docs.log as any,
-					"finishPreparedPayloadNativeAppendTransaction",
+					"finishPreparedPayloadCommitOnlyAppend",
 				);
 
 				try {
@@ -10792,6 +10507,28 @@ describe("index", () => {
 					const documentFetched = await store.docs.index.get(doc.id);
 					expect(documentFetched.name).to.eq("Goodbye");
 				});
+
+				for (const strictHistory of [false, true]) {
+					it(`${strictHistory ? "looks" : "does not look"} up the existing document when ${strictHistory ? "enabled" : "disabled"}`, async () => {
+						store = new TestStore({
+							docs: new Documents<Document>(),
+						});
+						await session.peers[0].open(store, {
+							args: {
+								replicate: 1,
+								strictHistory,
+							},
+						});
+						const lookups = sinon.spy(
+							store.docs as any,
+							"getLocalIndexedContext",
+						);
+						await store.docs.put(new Document({ id: uuid(), name: "Hello" }), {
+							unique: true,
+						});
+						expect(lookups.callCount).to.equal(strictHistory ? 1 : 0);
+					});
+				}
 			});
 		});
 
@@ -13830,13 +13567,12 @@ describe("index", () => {
 						// this allows use to test sorting where data is determenstically distributed
 						// i.e put(1,123) will put a document at store 1 with id 123, and will never leave that store
 						// store 0 and 2 who want to fetch all data will always have to ask node 1
-						await waitForResolved(
-							() =>
-								expect(
-									stores[i].docs.log.syncronizer.syncInFlight
-										.get(stores[storeIndex].node.identity.publicKey.hashcode())
-										?.has(resp.entry.hash),
-								).to.be.true,
+						await waitForResolved(() =>
+							expect([
+								...(stores[i].docs.log as any)._repair.senders(),
+							]).to.include(
+								stores[storeIndex].node.identity.publicKey.hashcode(),
+							),
 						);
 					}
 					return resp;

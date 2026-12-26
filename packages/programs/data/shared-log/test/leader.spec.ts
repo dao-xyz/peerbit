@@ -567,13 +567,11 @@ describe(`isLeader`, function () {
 				expect((await db2.log.getReplicators()).size).equal(2);
 			});
 
-			await waitForResolved(
-				() =>
-					expect(
-						db2.log.syncronizer.syncInFlight.has(
-							db1.node.identity.publicKey.hashcode(),
-						),
-					).to.be.true,
+			const senders = () => [...(db2.log as any)._repair.senders()];
+			await waitForResolved(() =>
+				expect(senders()).to.deep.equal([
+					db1.node.identity.publicKey.hashcode(),
+				]),
 			);
 
 			// expect either db1 to replicate more than 50% or db2 to replicate more than 50%
@@ -586,13 +584,7 @@ describe(`isLeader`, function () {
 			]);
 
 			abortController.abort("Start sending now");
-			await waitForResolved(() => {
-				expect(
-					db2.log.syncronizer.syncInFlight.has(
-						db1.node.identity.publicKey.hashcode(),
-					),
-				).to.be.false;
-			});
+			await waitForResolved(() => expect(senders()).to.be.empty);
 
 			// no more inflight
 			expect(

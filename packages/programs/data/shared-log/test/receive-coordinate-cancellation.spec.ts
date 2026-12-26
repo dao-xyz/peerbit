@@ -12,13 +12,11 @@ import {
 	RawExchangeHeadsMessage,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 const setup = {
 	domain: createReplicationDomainHash("u32"),
 	type: "u32" as const,
-	syncronizer: SimpleSyncronizer,
 	name: "cancelled-receive-coordinates",
 };
 const openArgs = {

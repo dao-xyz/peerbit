@@ -18,18 +18,21 @@ import {
 	type ChangeJournalReader,
 } from "./change-journal.js";
 import {
-	PlannableQuery,
+	type PlannableQuery,
 	type PlanningSession,
 	QueryPlanner,
 	createIndexKey,
 } from "./query-planner.js";
 import {
 	type BindableValue,
+	type ChildRows,
 	MissingFieldError,
 	PARENT_TABLE_ID,
 	PRIMARY_KEY_ALIAS,
 	ROOT_ORDINAL_ALIAS,
+	type RowReader,
 	type Table,
+	asSortArray,
 	bindKeyQuery,
 	buildJoin,
 	coerceLocalQueries,
@@ -47,11 +50,11 @@ import {
 	escapeColumnName,
 	generateSelectQuery,
 	getInlineTableFieldName,
+	getRowReader,
 	getSQLTable,
 	getTablePrefixedField,
 	insert,
 	primaryKeyEncoding,
-	resolveInstanceFromValue,
 	resolveTable,
 	selectAllFieldsFromTable,
 	selectChildren,
@@ -98,8 +101,6 @@ const getDatabaseCoordinator = (database: Database): DatabaseCoordinator => {
 	}
 	return coordinator;
 };
-
-const PUT_BATCH_CHUNK_SIZE = 64;
 
 /**
  * Keys an iterator reads from its key list per statement, and the most changed
@@ -530,18 +531,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 	 * left, and unregisters when it is done, closed, expired or stopped.
 	 */
 	private readonly changeJournal = new ChangeJournal();
-	private keyScanGeneration?: symbol;
-	private keyScanMutations = 0;
-
-	private async withKeyMutation<R>(operation: () => Promise<R>): Promise<R> {
-		this.keyScanGeneration = undefined;
-		this.keyScanMutations++;
-		try {
-			return await operation();
-		} finally {
-			this.keyScanMutations--;
-		}
-	}
 
 	id: string;
 	constructor(
@@ -648,7 +637,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 	}
 
 	private setClosing() {
-		this.keyScanGeneration = undefined;
 		this.state = "closing";
 		this.closed = true;
 	}
@@ -659,7 +647,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 	}
 
 	private setOpen() {
-		this.keyScanGeneration = undefined;
 		this.state = "open";
 		this.closed = false;
 	}
@@ -686,7 +673,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 	}
 
 	init(properties: IndexEngineInitProperties<T, any>) {
-		this.keyScanGeneration = undefined;
 		if (properties.indexBy) {
 			this.primaryKeyArr = Array.isArray(properties.indexBy)
 				? properties.indexBy
@@ -976,17 +962,21 @@ export class SQLiteIndex<T extends Record<string, any>>
 		}
 	}
 
-	private async resolveDependencies(
-		parentId: any,
-		table: Table,
-	): Promise<any[]> {
-		const stmt = await this.getOrPrepareStatement(
-			resolveChildrenStatement(table),
-			selectChildren(table),
-		);
-		const results = await stmt.all([parentId]);
-		await stmt.reset?.();
-		return results;
+	/** Fetches and reads child rows, and then the ones that these do not hold. */
+	private async readChildRows(missing: ChildRows[]): Promise<void> {
+		while (missing.length > 0) {
+			await Promise.all(
+				missing.splice(0).map(async ({ parentId, table, read }) => {
+					const stmt = await this.getOrPrepareStatement(
+						resolveChildrenStatement(table),
+						selectChildren(table),
+					);
+					const rows = await stmt.all([parentId]);
+					await stmt.reset?.();
+					read(rows);
+				}),
+			);
+		}
 	}
 
 	private async getOrPrepareStatement(key: string, sql: string) {
@@ -1026,19 +1016,52 @@ export class SQLiteIndex<T extends Record<string, any>>
 			) {
 				continue;
 			}
-			return {
-				value: (await resolveInstanceFromValue(
-					rows,
-					this.tables,
-					table,
-					this.resolveDependencies.bind(this),
-					true,
-					options?.shape,
-				)) as unknown as T,
-				id,
-			};
+			const missing: ChildRows[] = [];
+			const value: T = getRowReader(
+				table,
+				this.tables,
+				options?.shape,
+			)(rows, missing);
+			await this.readChildRows(missing);
+			return { value, id };
 		}
 		return undefined;
+	}
+
+	async getMany(
+		ids: types.IdKey[],
+		options?: { shape: Shape },
+	): Promise<Array<IndexedResult<T> | undefined>> {
+		if (ids.length < 2) {
+			return Promise.all(ids.map((id) => this.get(id, options)));
+		}
+		const none = ids.map(() => undefined);
+		return this.withDatabaseIfOpen(none, async () => {
+			const identity = new KeyIdentity(this._rootTables);
+			const keys = ids.map((id) => normalizeKey(id.key));
+			const found = new Map<string, T>();
+			const missing: ChildRows[] = [];
+			for (const [t, table] of this._rootTables.entries()) {
+				const { sql } = convertKeysToRowsQuery(table, options?.shape);
+				const statement = await this.getOrPrepareStatement(sql, sql);
+				const read = getRowReader(table, this.tables, options?.shape);
+				const stored = keys
+					.map((key) => identity.encode(t, key))
+					.filter((key) => key !== undefined);
+				for (const row of await statement.all([encodeKeyList(stored)])) {
+					const key = convertFromSQLType(
+						row[PRIMARY_KEY_ALIAS],
+						table.primaryField!.from!.type,
+					);
+					found.set(keyString(normalizeKey(key)), read(row, missing));
+				}
+			}
+			await this.readChildRows(missing);
+			return ids.map((id, i) => {
+				const value = found.get(keyString(keys[i]));
+				return value && { value, id };
+			});
+		});
 	}
 
 	async put(
@@ -1046,12 +1069,10 @@ export class SQLiteIndex<T extends Record<string, any>>
 		_id?: any,
 		options?: { replace?: boolean },
 	): Promise<void> {
-		return this.withKeyMutation(() =>
-			this.withDatabaseIfOpen(undefined, async () => {
-				await this.withPutSavepoint(() => this.putUnlocked(value, options));
-				this.mutationVersion++;
-			}),
-		);
+		return this.withDatabaseIfOpen(undefined, async () => {
+			await this.withPutSavepoint(() => this.putUnlocked(value, options));
+			this.mutationVersion++;
+		});
 	}
 
 	private async putUnlocked(
@@ -1161,9 +1182,9 @@ export class SQLiteIndex<T extends Record<string, any>>
 	 * Stages the key of a root row this admission wrote, as soon as its
 	 * statement succeeded: if a nested row then fails and the rollback fails
 	 * too, the row may still commit. The key is published when the caller's
-	 * transaction commits (see withPutSavepoint and the ordered session's
-	 * flush), and discarded if its savepoint rolls back. Callers check
-	 * `recording` first, inline: it is read once per value.
+	 * transaction commits (see withPutSavepoint), and discarded if its savepoint
+	 * rolls back. Callers check `recording` first, inline: it is read once per
+	 * value.
 	 */
 	private recordRootKey(table: Table, key: unknown): void {
 		this.changeJournal.record(this.journalTableOf(table), key);
@@ -1210,281 +1231,17 @@ export class SQLiteIndex<T extends Record<string, any>>
 	}
 
 	async putBatch(values: T[]): Promise<void> {
-		return this.withKeyMutation(() =>
-			this.withDatabaseIfOpen(undefined, async () => {
-				for (
-					let offset = 0;
-					offset < values.length;
-					offset += PUT_BATCH_CHUNK_SIZE
-				) {
-					await this.withPutSavepoint(async () => {
-						for (const value of values.slice(
-							offset,
-							offset + PUT_BATCH_CHUNK_SIZE,
-						)) {
-							await this.putUnlocked(value);
-						}
-					});
-					this.mutationVersion++;
-				}
-			}),
-		);
-	}
-
-	async withOrderedWriteSession<R>(
-		operation: (session: types.OrderedIndexWriteSession<T>) => Promise<R> | R,
-	): Promise<R> {
-		return this.withKeyMutation(() => this.orderedWriteSession(operation));
-	}
-
-	private async orderedWriteSession<R>(
-		operation: (session: types.OrderedIndexWriteSession<T>) => Promise<R> | R,
-	): Promise<R> {
-		this.assertOpen();
-		let active = true;
-		let releaseAdmission: (() => void) | undefined;
-		let chunkSavepoint: string | undefined;
-		let successfulWrites = 0;
-
-		const assertActive = () => {
-			if (!active) {
-				throw new Error("Ordered index write session is no longer active");
-			}
-		};
-
-		const acquireAdmission = async () => {
-			if (releaseAdmission) {
+		return this.withDatabaseIfOpen(undefined, async () => {
+			if (values.length === 0) {
 				return;
 			}
-			this.assertOpen();
-			const release = await this.acquireDatabaseBarrier();
-			if (this.state !== "open") {
-				release();
-				throw new types.NotStartedError();
-			}
-			releaseAdmission = release;
-		};
-
-		const flush = async () => {
-			const release = releaseAdmission;
-			if (!release) {
-				return;
-			}
-			const savepoint = chunkSavepoint;
-			const writes = successfulWrites;
-			try {
-				if (savepoint) {
-					await this.properties.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
-					if (writes > 0) {
-						this.mutationVersion++;
-					}
+			await this.withPutSavepoint(async () => {
+				for (const value of values) {
+					await this.putUnlocked(value);
 				}
-			} finally {
-				// Publish before another admission can read. If the release failed,
-				// the chunk's writes may still commit later: publish them anyway.
-				this.changeJournal.commit();
-				chunkSavepoint = undefined;
-				successfulWrites = 0;
-				releaseAdmission = undefined;
-				release();
-			}
-		};
-
-		const session: types.OrderedIndexWriteSession<T> = {
-			get: async (id, options) => {
-				assertActive();
-				await acquireAdmission();
-				try {
-					return await this.getUnlocked(id, options);
-				} finally {
-					// Match an ordinary scalar get's admission window when there is
-					// no successful prefix whose transaction must remain open.
-					if (!chunkSavepoint) {
-						await flush();
-					}
-				}
-			},
-			put: async (value, _id, options) => {
-				assertActive();
-				await acquireAdmission();
-				if (!chunkSavepoint) {
-					const nextChunkSavepoint = `peerbit_ordered_chunk_${this.databaseCoordinator.nextSavepointId++}`;
-					await this.properties.db.exec(`SAVEPOINT ${nextChunkSavepoint}`);
-					chunkSavepoint = nextChunkSavepoint;
-				}
-
-				const rowSavepoint = `peerbit_ordered_row_${this.databaseCoordinator.nextSavepointId++}`;
-				const journalSavepoint = this.changeJournal.savepoint();
-				let rowOpen = false;
-				try {
-					await this.properties.db.exec(`SAVEPOINT ${rowSavepoint}`);
-					rowOpen = true;
-					await this.putUnlocked(value, options);
-					await this.properties.db.exec(`RELEASE SAVEPOINT ${rowSavepoint}`);
-					rowOpen = false;
-					successfulWrites++;
-					if (successfulWrites >= PUT_BATCH_CHUNK_SIZE) {
-						await flush();
-					}
-				} catch (error) {
-					let cleanupError: unknown;
-					if (rowOpen) {
-						try {
-							await this.properties.db.exec(
-								`ROLLBACK TO SAVEPOINT ${rowSavepoint}`,
-							);
-							await this.properties.db.exec(
-								`RELEASE SAVEPOINT ${rowSavepoint}`,
-							);
-							this.changeJournal.rollback(journalSavepoint);
-						} catch (rollbackError) {
-							cleanupError = rollbackError;
-						}
-					}
-					try {
-						await flush();
-					} catch (flushError) {
-						cleanupError = cleanupError
-							? new AggregateError(
-									[cleanupError, flushError],
-									"SQLite ordered write cleanup failed",
-								)
-							: flushError;
-					}
-					if (cleanupError) {
-						throw new AggregateError(
-							[error, cleanupError],
-							"SQLite ordered write and cleanup both failed",
-						);
-					}
-					throw error;
-				}
-			},
-			flush: async () => {
-				assertActive();
-				await flush();
-			},
-		};
-
-		try {
-			const result = await operation(session);
-			await flush();
-			return result;
-		} catch (error) {
-			try {
-				await flush();
-			} catch (flushError) {
-				throw new AggregateError(
-					[error, flushError],
-					"SQLite ordered callback and prefix commit both failed",
-				);
-			}
-			throw error;
-		} finally {
-			active = false;
-			releaseAdmission?.();
-			releaseAdmission = undefined;
-		}
-	}
-
-	get scanKeyPrimitives(): Index<T>["scanKeyPrimitives"] {
-		// Independent variant tables can contain the same key. Do not advertise a
-		// union inventory until it can deduplicate without retaining all keys.
-		if (this._rootTables.length > 1) return undefined;
-		return (options) => this.createKeyScan(options);
-	}
-
-	private createKeyScan({
-		pageSize,
-		signal,
-	}: types.IndexKeyScanOptions): types.IndexKeyScan {
-		if (!Number.isInteger(pageSize) || pageSize < 1 || pageSize > 4096) {
-			throw new RangeError(
-				"Key scan pageSize must be an integer from 1 to 4096",
-			);
-		}
-		this.assertOpen();
-		if (this._rootTables.length !== 1)
-			throw new Error("Key inventory requires one root table");
-		const table = this._rootTables[0]!;
-		const primary = escapeColumnName(table.primary as string);
-		const generation = (this.keyScanGeneration ??= Symbol());
-		let owner: SQLiteIndex<T> | undefined = this;
-		let anchor: BindableValue | undefined;
-		let terminal: Exclude<types.IndexKeyScanPage["status"], "more"> | undefined;
-		const finish = (status: NonNullable<typeof terminal>) => {
-			if (terminal) return;
-			terminal = status;
-			owner = undefined;
-			anchor = undefined;
-			signal?.removeEventListener("abort", onAbort);
-		};
-		const onAbort = () => finish("aborted");
-		const checkOwner = () => {
-			if (terminal) return;
-			if (signal?.aborted) finish("aborted");
-			else if (owner!.state !== "open") finish("closed");
-			else if (
-				owner!.keyScanGeneration !== generation ||
-				owner!.keyScanMutations
-			)
-				finish("invalidated");
-		};
-		checkOwner();
-		if (!terminal) signal?.addEventListener("abort", onAbort, { once: true });
-		return {
-			next: async () => {
-				checkOwner();
-				if (terminal) return { status: terminal, keys: [] };
-				const current = owner!;
-				try {
-					return await current.withDatabaseBarrier(
-						async (): Promise<types.IndexKeyScanPage> => {
-							checkOwner();
-							if (terminal) return { status: terminal, keys: [] };
-							const sql = `select ${primary} as key from ${table.name}${anchor === undefined ? "" : ` where ${primary} > ?`} order by ${primary} limit ?`;
-							const statement = await current.getOrPrepareStatement(sql, sql);
-							checkOwner();
-							if (terminal) return { status: terminal, keys: [] };
-							let rows: { key: any }[];
-							try {
-								rows = await statement.all(
-									anchor === undefined ? [pageSize] : [anchor, pageSize],
-								);
-							} catch (error) {
-								try {
-									await statement.reset?.();
-								} catch {
-									// Preserve the read error if cleanup also fails.
-								}
-								throw error;
-							}
-							await statement.reset?.();
-							checkOwner();
-							if (terminal) return { status: terminal, keys: [] };
-							const keys = rows.map(
-								({ key }) =>
-									types.toId(
-										convertFromSQLType(key, table.primaryField!.unwrappedType),
-									).primitive,
-							);
-							if (rows.length < pageSize) {
-								finish("complete");
-								return { status: "complete", keys };
-							}
-							const last = rows[rows.length - 1]!.key;
-							// Seek with the stored SQL value, not a decoded u64/byte primitive.
-							anchor = last instanceof Uint8Array ? last.slice() : last;
-							return { status: "more", keys };
-						},
-					);
-				} catch (error) {
-					finish("failed");
-					throw error;
-				}
-			},
-			close: () => finish("closed"),
-		};
+			});
+			this.mutationVersion++;
+		});
 	}
 
 	iterate<S extends Shape | undefined>(
@@ -1524,10 +1281,10 @@ export class SQLiteIndex<T extends Record<string, any>>
 		// rows that an earlier call returned or `markYielded` named (Y), and one
 		// row per primary key value (the first in K order).
 		const shape = options?.shape;
-		const normalizedQuery = new PlannableQuery({
+		const normalizedQuery: PlannableQuery = {
 			query: coerceLocalQueries(request?.query),
-			sort: coerceLocalSorts(request?.sort),
-		});
+			sort: asSortArray(coerceLocalSorts(request?.sort)),
+		};
 		const identity = new KeyIdentity(this._rootTables);
 		const requestId = uuid();
 
@@ -1689,7 +1446,7 @@ export class SQLiteIndex<T extends Record<string, any>>
 		): Promise<Record<string, any>[]> => {
 			const bound = bindKeyQuery(statement.bindable, values);
 			const prepared = await prepare(statement);
-			const rows = await current.scope.perform(async () => prepared.all(bound));
+			const rows = await prepared.all(bound);
 			if (explicitlyClosed) {
 				throw ITERATOR_CLOSED;
 			}
@@ -1702,33 +1459,32 @@ export class SQLiteIndex<T extends Record<string, any>>
 		});
 		const keyOf = (key: StoredKey) => keyString(identity.value(key.t, key.pk));
 
+		const readers: RowReader[] = [];
 		const hydrate = async (
 			rows: { k: string; row: Record<string, any>; key: StoredKey }[],
 		): Promise<Keyed[]> => {
-			const results = await Promise.all(
-				rows.map(async ({ k, row, key }) => {
-					const table = this._rootTables[key.t];
-					return {
-						k,
-						result: {
-							value: await resolveInstanceFromValue<T, S>(
-								row,
-								this.tables,
-								table,
-								this.resolveDependencies.bind(this),
-								true,
-								shape,
+			const missing: ChildRows[] = [];
+			const results = rows.map(({ k, row, key }) => {
+				const table = this._rootTables[key.t];
+				const read = (readers[key.t] ??= getRowReader(
+					table,
+					this.tables,
+					shape,
+				));
+				return {
+					k,
+					result: {
+						value: read(row, missing),
+						id: types.toId(
+							convertFromSQLType(
+								key.pk as string | number | bigint | Uint8Array,
+								table.primaryField!.from!.type,
 							),
-							id: types.toId(
-								convertFromSQLType(
-									key.pk as string | number | bigint | Uint8Array,
-									table.primaryField!.from!.type,
-								),
-							),
-						},
-					};
-				}),
-			);
+						),
+					},
+				};
+			});
+			await this.readChildRows(missing);
 			if (explicitlyClosed) {
 				throw ITERATOR_CLOSED;
 			}
@@ -2368,9 +2124,7 @@ export class SQLiteIndex<T extends Record<string, any>>
 					if (explicitlyClosed) {
 						return [];
 					}
-					const rows: Record<string, any>[] = await scope.perform(async () =>
-						statement.all(bindable),
-					);
+					const rows: Record<string, any>[] = await statement.all(bindable);
 					if (explicitlyClosed) {
 						return [];
 					}
@@ -2602,12 +2356,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 	}
 
 	async del(query: types.DeleteOptions): Promise<types.IdKey[]> {
-		return this.withKeyMutation(() => this.deleteWithPlanning(query));
-	}
-
-	private async deleteWithPlanning(
-		query: types.DeleteOptions,
-	): Promise<types.IdKey[]> {
 		if (this.isClosing()) {
 			return [];
 		}
@@ -2618,28 +2366,24 @@ export class SQLiteIndex<T extends Record<string, any>>
 		// nested acquisition while this operation already owns that admission.
 		const planned: Array<{
 			bindable: any[];
-			planningScope: ReturnType<QueryPlanner["scope"]>;
 			sql: string;
 			table: Table;
 		}> = [];
 		let lastError: Error | undefined = undefined;
 		for (const table of this._rootTables) {
 			try {
-				const planningScope = this.planner.scope(
-					new PlannableQuery({
-						query: coerceLocalQueries(query.query),
-					}),
-				);
+				const planner = this.planner.scope({
+					query: coerceLocalQueries(query.query),
+					sort: [],
+				});
 				const { sql, bindable } = convertDeleteRequestToQuery(
 					query,
 					this.tables,
 					table,
-					{
-						planner: planningScope,
-					},
+					{ planner },
 				);
-				await planningScope.beforePrepare();
-				planned.push({ bindable, planningScope, sql, table });
+				await planner.beforePrepare();
+				planned.push({ bindable, sql, table });
 			} catch (error) {
 				if (error instanceof MissingFieldError) {
 					lastError = error;
@@ -2658,11 +2402,9 @@ export class SQLiteIndex<T extends Record<string, any>>
 
 		return this.withDatabaseIfOpen([], async () => {
 			const ret: types.IdKey[] = [];
-			for (const { bindable, planningScope, sql, table } of planned) {
+			for (const { bindable, sql, table } of planned) {
 				const stmt = await this.properties.db.prepare(sql, sql);
-				const results: any[] = await planningScope.perform(async () =>
-					stmt.all(bindable),
-				);
+				const results: any[] = await stmt.all(bindable);
 				if (this.changeJournal.recording) {
 					// `table` may be from planning before a stop() and start().
 					const journalTable = this.journalTableOf(table);
@@ -2705,7 +2447,6 @@ export class SQLiteIndex<T extends Record<string, any>>
 
 		const planned: Array<{
 			bindable: any[];
-			planningScope: ReturnType<QueryPlanner["scope"]>;
 			sql: string;
 		}> = [];
 		let lastError: Error | undefined = undefined;
@@ -2720,21 +2461,18 @@ export class SQLiteIndex<T extends Record<string, any>>
 					continue;
 				}
 
-				const planningScope = this.planner.scope(
-					new PlannableQuery({
-						query: coerceLocalQueries(query.query),
-					}),
-				);
+				const planner = this.planner.scope({
+					query: coerceLocalQueries(query.query),
+					sort: [],
+				});
 				const { sql, bindable } = convertSumRequestToQuery(
 					query,
 					this.tables,
 					table,
-					{
-						planner: planningScope,
-					},
+					{ planner },
 				);
-				await planningScope.beforePrepare();
-				planned.push({ bindable, planningScope, sql });
+				await planner.beforePrepare();
+				planned.push({ bindable, sql });
 			} catch (error) {
 				if (error instanceof MissingFieldError) {
 					lastError = error;
@@ -2754,11 +2492,9 @@ export class SQLiteIndex<T extends Record<string, any>>
 		return this.withDatabaseIfOpen(0, async () => {
 			let ret: number | bigint | undefined = undefined;
 			let once = false;
-			for (const { bindable, planningScope, sql } of planned) {
+			for (const { bindable, sql } of planned) {
 				const stmt = await this.properties.db.prepare(sql, sql);
-				const result = await planningScope.perform(async () =>
-					stmt.get(bindable),
-				);
+				const result = await stmt.get(bindable);
 				if (result != null) {
 					const value = result.sum as number;
 					if (ret == null) {

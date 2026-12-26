@@ -1,5 +1,6 @@
 import { create as createRustIndexer } from "@peerbit/indexer-rust";
 import { TestSession } from "@peerbit/test-utils";
+import { waitForResolved } from "@peerbit/time";
 import { expect } from "chai";
 import sinon from "sinon";
 import { EventStore } from "./utils/stores/index.js";
@@ -39,6 +40,11 @@ const contextOnlyNativeDocumentSchema = (): Uint8Array => {
 	return Uint8Array.from(out);
 };
 
+const nativeMode = {
+	nativeGraph: true,
+	nativeBackbone: { optional: false },
+};
+
 describe("append", () => {
 	let session: TestSession;
 
@@ -46,6 +52,25 @@ describe("append", () => {
 
 	afterEach(async () => {
 		await session.stop();
+	});
+
+	it("waits for no tracker to open a log, to append to it or to receive", async () => {
+		session = await TestSession.connected(2);
+		for (const peer of session.peers) {
+			sinon
+				.stub((peer.services as any).fanout, "queryProviders")
+				.returns(new Promise(() => {}));
+		}
+		const [writer, reader] = session.peers;
+		const args = { replicate: { factor: 1 } };
+		const source = await writer.open(new EventStore<string, any>(), { args });
+		const target = await reader.open(source.clone(), { args });
+		await source.log.waitForReplicator(reader.identity.publicKey);
+
+		const { entry } = await source.add("hello");
+		await waitForResolved(
+			async () => expect(await target.log.log.has(entry.hash)).to.be.true,
+		);
 	});
 
 	it("canAppend checked once", async () => {
@@ -115,14 +140,15 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: false,
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const batchSpy = sinon.spy(nativeState, "planAppendForGidsBatch");
-		const singleSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const batchSpy = sinon.spy(backbone, "planAppendForGidsBatch");
+		const singleSpy = sinon.spy(backbone, "planAppendForGid");
 		try {
 			await store.addMany(["a", "b", "c"], {
 				delivery: true,
@@ -141,15 +167,16 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: false,
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const batchSpy = sinon.spy(nativeState, "planAppendForGidsBatch");
-		const localSingleSpy = sinon.spy(nativeState, "planLocalAppendForGid");
-		const deliverySingleSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const batchSpy = sinon.spy(backbone, "planAppendForGidsBatch");
+		const localSingleSpy = sinon.spy(backbone, "planLocalAppendForGidCompact");
+		const deliverySingleSpy = sinon.spy(backbone, "planAppendForGid");
 		try {
 			await store.addMany(["a", "b", "c"], {
 				target: "none",
@@ -169,14 +196,15 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: false,
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const batchSpy = sinon.spy(nativeState, "planAppendForGidsBatch");
-		const singleSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const batchSpy = sinon.spy(backbone, "planAppendForGidsBatch");
+		const singleSpy = sinon.spy(backbone, "planAppendForGid");
 		try {
 			const result = await store.addMany(["a", "b", "c"], {
 				replicate: false,
@@ -199,11 +227,12 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		expect((store.log as any)._nativeSharedLogState).to.exist;
+		expect((store.log as any)._nativeBackbone).to.exist;
 		const entryHashNumberSpy = sinon.spy(
 			store.log as any,
 			"getEntryHashNumber",
@@ -235,6 +264,7 @@ describe("append", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 			},
@@ -318,7 +348,7 @@ describe("append", () => {
 				(store.log as any).getEntryHashNumber(result.entry),
 			);
 			expect(fields.coordinates).to.deep.equal(
-				(store.log as any)._nativeSharedLogState.getEntryCoordinates(
+				(store.log as any)._nativeBackbone.getEntryCoordinates(
 					result.entry.hash,
 				),
 			);
@@ -357,13 +387,14 @@ describe("append", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 				trim: { type: "length", to: 1 },
 			},
 		});
 		const coordinateIndex = store.log.entryCoordinatesIndex as any;
-		const nativeState = (store.log as any)._nativeSharedLogState;
+		const backbone = (store.log as any)._nativeBackbone;
 		const putDeleteSpy = sinon.spy(
 			coordinateIndex,
 			"putSharedLogCoordinateFieldsAndDeleteHashesNoReturn",
@@ -377,10 +408,7 @@ describe("append", () => {
 			"putSharedLogCoordinateFieldsAndDeleteIds",
 		);
 		const delIdsSpy = sinon.spy(coordinateIndex, "delIds");
-		const nativeDeleteSpy = sinon.spy(
-			nativeState,
-			"deleteEntryCoordinatesBatch",
-		);
+		const nativeDeleteSpy = sinon.spy(backbone, "deleteEntryCoordinatesBatch");
 		try {
 			const first = await (store.log as any).appendLocallyPrepared(
 				{ op: "ADD", value: "a" },
@@ -407,9 +435,7 @@ describe("append", () => {
 			expect(returningPutDeleteSpy.callCount).equal(0);
 			expect(genericPutDeleteSpy.callCount).equal(0);
 			expect(nativeDeleteSpy.callCount).equal(0);
-			expect(nativeState.getEntryCoordinates(first.entry.hash)).equal(
-				undefined,
-			);
+			expect(backbone.getEntryCoordinates(first.entry.hash)).equal(undefined);
 		} finally {
 			nativeDeleteSpy.restore();
 			delIdsSpy.restore();
@@ -419,7 +445,7 @@ describe("append", () => {
 		}
 	});
 
-	it("reclaims gid peer history after the last local sibling is trimmed", async () => {
+	it("returns the hash of a trimmed entry without reading the entry", async () => {
 		session = await TestSession.disconnected(1, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -446,7 +472,6 @@ describe("append", () => {
 			"consumeNativeTrimmedEntryHashesNoReturnMaybe",
 		);
 		try {
-			internals._gidPeersHistory.set(first.entry.meta.gid, new Set(["peer"]));
 			const trimmed = await internals.appendLocallyPreparedPayloadCommitOnly(
 				new Uint8Array([1, 2, 3]),
 				{
@@ -456,22 +481,19 @@ describe("append", () => {
 				},
 				{ resolveTrimmedEntries: false },
 			);
-			await internals._gidPeerHistoryCleanupState.tail;
 
 			expect(trimmed).to.not.equal(undefined);
 			expect(nativePrepare.callCount).to.equal(1);
 			expect(compactConsume.callCount).to.equal(1);
 			expect(trimmed.removed).to.have.length(0);
 			expect(trimmed.removedHashes).to.deep.equal([first.entry.hash]);
-			expect(trimmed.removedGids).to.deep.equal([first.entry.meta.gid]);
-			expect(internals._gidPeersHistory.has(first.entry.meta.gid)).to.be.false;
 		} finally {
 			compactConsume.restore();
 			nativePrepare.restore();
 		}
 	});
 
-	it("reclaims gid peer history from compact document facts without materializing trims", async () => {
+	it("trims while writing a document without reading the trimmed entry", async () => {
 		session = await TestSession.disconnected(1, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -543,8 +565,6 @@ describe("append", () => {
 			const first = await appendDocumentFacts("first");
 			expect(first, "first document facts append").to.exist;
 			const victimHash = first.appendCommit.hash;
-			const victimGid = first.appendCommit.gid;
-			internals._gidPeersHistory.set(victimGid, new Set(["synthetic-peer"]));
 			prepareFacts.resetHistory();
 			compactConsume.resetHistory();
 			resolvingHashConsume.resetHistory();
@@ -552,18 +572,14 @@ describe("append", () => {
 
 			const second = await appendDocumentFacts("second");
 			expect(second, "second document facts append").to.exist;
-			await internals._gidPeerHistoryCleanupState.tail;
 
 			expect(prepareFacts.callCount, "document facts branch").to.equal(1);
 			const prepared = prepareFacts.firstCall.returnValue as {
 				trimmedEntryHashes?: string[];
-				trimmedEntryGids?: string[];
 			};
 			expect(prepared.trimmedEntryHashes).to.deep.equal([victimHash]);
-			expect(prepared.trimmedEntryGids).to.deep.equal([victimGid]);
 			expect(second.removed, "resolved trim materialization").to.have.length(0);
 			expect(second.removedHashes).to.deep.equal([victimHash]);
-			expect(second.removedGids).to.deep.equal([victimGid]);
 			expect(compactConsume.callCount, "compact trim consumption").to.equal(1);
 			expect(
 				resolvingHashConsume.callCount,
@@ -573,12 +589,6 @@ describe("append", () => {
 				materializeNativeTrims.callCount,
 				"entry trim materialization",
 			).to.equal(0);
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-			expect(internals._gidPeersHistory.has(victimGid)).to.be.false;
-			expect(
-				internals._gidPeersHistory.size,
-				"stale gid history rows",
-			).to.equal(0);
 		} finally {
 			materializeNativeTrims.restore();
 			resolvingHashConsume.restore();
@@ -586,304 +596,6 @@ describe("append", () => {
 			prepareFacts.restore();
 			backboneOnlyCoordinates.restore();
 			residentCoordinates.restore();
-		}
-	});
-
-	it("preserves gid peer history while a newer same-gid sibling remains", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-				trim: { type: "length", to: 1 },
-			},
-		});
-		const first = await store.add("first", {
-			replicate: false,
-			target: "none",
-		});
-		const internals = store.log as any;
-		internals._gidPeersHistory.set(first.entry.meta.gid, new Set(["peer"]));
-
-		const second = await store.add("second", {
-			replicate: false,
-			target: "none",
-			meta: { next: [first.entry] },
-		});
-		await internals._gidPeerHistoryCleanupState.tail;
-
-		expect(second.entry.meta.gid).to.equal(first.entry.meta.gid);
-		expect(internals._gidPeersHistory.has(first.entry.meta.gid)).to.be.true;
-	});
-
-	it("bounds saturated gid-history cleanup without leaving stale rows", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: { replicate: false },
-		});
-		const internals = store.log as any;
-		const gids = Array.from({ length: 5000 }, (_, index) => `dead-${index}`);
-		for (const gid of gids) {
-			internals._gidPeersHistory.set(gid, new Set(["peer"]));
-		}
-
-		internals.scheduleDeadGidPeerHistoryReclaim(gids);
-		await internals._gidPeerHistoryCleanupState.tail;
-
-		expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-		expect(internals._gidPeerHistoryCleanupState.highWater).to.equal(4096);
-		expect(internals._gidPeersHistory.size).to.equal(0);
-	});
-
-	it("batches gid-history cleanup across sequential awaited work", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: { replicate: false },
-		});
-		const internals = store.log as any;
-		const batchSizes: number[] = [];
-		const hasHead = sinon
-			.stub(internals, "hasAnyHeadForGidSets")
-			.callsFake(async (...args: unknown[]) => {
-				const gidSets = args[0] as string[][];
-				batchSizes.push(gidSets.length);
-				return gidSets.map(() => false);
-			});
-		try {
-			for (let index = 0; index < 257; index++) {
-				const gid = `dead-${index}`;
-				internals._gidPeersHistory.set(gid, new Set(["peer"]));
-				internals.scheduleDeadGidPeerHistoryReclaim([gid]);
-				await Promise.resolve();
-			}
-			await internals._gidPeerHistoryCleanupState.tail;
-
-			expect(batchSizes).to.deep.equal([256, 1]);
-			expect(internals._gidPeerHistoryCleanupState.highWater).to.equal(256);
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-			expect(internals._gidPeersHistory.size).to.equal(0);
-		} finally {
-			hasHead.restore();
-		}
-	});
-
-	it("isolates gid-history cleanup state across history replacement", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: false,
-				nativeGraph: true,
-				nativeBackbone: { optional: false },
-			},
-		});
-		const internals = store.log as any;
-		let releaseOld!: () => void;
-		const oldBlocked = new Promise<void>((resolve) => {
-			releaseOld = resolve;
-		});
-		let oldStarted!: () => void;
-		const oldStartedPromise = new Promise<void>((resolve) => {
-			oldStarted = resolve;
-		});
-		const gid = "same-gid";
-		const oldHistory = internals._gidPeersHistory;
-		const hasHead = sinon
-			.stub(internals, "hasAnyHeadForGidSets")
-			.callsFake(async () => {
-				oldStarted();
-				await oldBlocked;
-				return [false];
-			});
-		const nativeDelete = sinon.spy(internals._nativeBackbone, "deleteGidPeers");
-		const getAllReplicationSegments = sinon
-			.stub(internals, "getAllReplicationSegments")
-			.resolves([]);
-		const onReplicationChange = sinon
-			.stub(internals, "onReplicationChange")
-			.resolves();
-		let oldTail: Promise<void> | undefined;
-		try {
-			oldHistory.set(gid, new Set(["old-peer"]));
-			internals.scheduleDeadGidPeerHistoryReclaim([gid]);
-			oldTail = internals._gidPeerHistoryCleanupState.tail;
-			await oldStartedPromise;
-
-			await internals.rebalanceAll({ clearCache: true });
-			internals.addPeersToGidPeerHistory(gid, ["new-peer"]);
-			releaseOld();
-			await oldTail;
-
-			expect([...internals._gidPeersHistory.get(gid)]).to.deep.equal([
-				"new-peer",
-			]);
-			expect(nativeDelete.calledWith(gid)).to.be.false;
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-		} finally {
-			releaseOld();
-			await oldTail?.catch(() => undefined);
-			nativeDelete.restore();
-			hasHead.restore();
-			onReplicationChange.restore();
-			getAllReplicationSegments.restore();
-		}
-	});
-
-	it("falls back safely when gid-history liveness lookup fails", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: false,
-				nativeGraph: true,
-				nativeBackbone: { optional: false },
-			},
-		});
-		const internals = store.log as any;
-		const gid = "failed-liveness";
-		internals.addPeersToGidPeerHistory(gid, ["peer"]);
-		const hasHead = sinon
-			.stub(internals, "hasAnyHeadForGidSets")
-			.rejects(new Error("injected liveness failure"));
-		const nativeDelete = sinon.spy(internals._nativeBackbone, "deleteGidPeers");
-		try {
-			internals.scheduleDeadGidPeerHistoryReclaim([gid]);
-			await internals._gidPeerHistoryCleanupState.tail;
-
-			expect(internals._gidPeersHistory.has(gid)).to.be.false;
-			expect(nativeDelete.calledWith(gid)).to.be.true;
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-		} finally {
-			nativeDelete.restore();
-			hasHead.restore();
-		}
-	});
-
-	it("uses the prepared payload native transaction without eager entry materialization", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-			},
-		});
-		const transactionSpy = sinon.spy(
-			store.log as any,
-			"finishPreparedPayloadNativeAppendTransaction",
-		);
-		const processTransactionSpy = sinon.spy(
-			store.log as any,
-			"processNativePreparedTargetNoneAppendTransaction",
-		);
-		const genericProcessSpy = sinon.spy(
-			store.log as any,
-			"processNativePreparedTargetNoneAppend",
-		);
-		const nativePersistSpy = sinon.spy(
-			(store.log as any)._coordinates,
-			"persistPreparedCoordinateNativeTransaction",
-		);
-		const coordinateIndex = store.log.entryCoordinatesIndex as any;
-		const encodedCoordinatePersistSpy = sinon.spy(
-			coordinateIndex,
-			"putSharedLogCoordinateFieldsEncodedAndDeleteHashesNoReturn",
-		);
-		const genericPersistSpy = sinon.spy(
-			(store.log as any)._coordinates,
-			"persistPreparedCoordinate",
-		);
-		const materializeSpy = sinon.spy(
-			store.log as any,
-			"materializePreparedAppendResultEntry",
-		);
-		try {
-			const result = await (
-				store.log as any
-			).appendLocallyPreparedPayloadCommitOnly(new Uint8Array([1, 2, 3]), {
-				replicate: false,
-				target: "none",
-			});
-
-			if (!result) {
-				throw new Error("Expected native transaction result");
-			}
-			expect(transactionSpy.callCount).equal(1);
-			expect(processTransactionSpy.callCount).equal(1);
-			expect(genericProcessSpy.callCount).equal(0);
-			expect(nativePersistSpy.callCount).equal(1);
-			expect(encodedCoordinatePersistSpy.callCount).equal(1);
-			expect(genericPersistSpy.callCount).equal(0);
-			expect(materializeSpy.callCount).equal(0);
-			expect(result.appendCommit.hash).to.be.a("string");
-			expect(materializeSpy.callCount).equal(0);
-			expect(result.entry.hash).equal(result.appendCommit.hash);
-			expect(materializeSpy.callCount).equal(1);
-		} finally {
-			materializeSpy.restore();
-			genericPersistSpy.restore();
-			encodedCoordinatePersistSpy.restore();
-			nativePersistSpy.restore();
-			genericProcessSpy.restore();
-			processTransactionSpy.restore();
-			transactionSpy.restore();
-		}
-	});
-
-	it("dispatches resident native repair coordinates without eager materialization", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-			},
-		});
-		const result = await (store.log as any).appendLocallyPrepared(
-			{ op: "ADD", value: "a" },
-			{
-				replicate: false,
-				target: "none",
-			},
-		);
-		const residentEntries = (store.log as any)
-			._residentEntryCoordinatesByHash as Map<string, any>;
-		const residentEntry = residentEntries.get(result.entry.hash);
-		expect(residentEntry).to.exist;
-		expect(residentEntry.getMetaBytes).equal(undefined);
-
-		const materializeSpy = sinon.spy(
-			(store.log as any)._coordinates,
-			"materializeResidentCoordinateEntry",
-		);
-		const syncStub = sinon
-			.stub(store.log.syncronizer, "onMaybeMissingEntries")
-			.resolves();
-		try {
-			await (store.log as any).sendRepairEntriesWithTransport(
-				"target-peer",
-				new Map([[result.entry.hash, residentEntry]]),
-				"rateless",
-				{ bypassKnownPeers: true },
-			);
-
-			expect(materializeSpy.callCount).equal(0);
-			expect(syncStub.callCount).equal(1);
-			const entries = syncStub.firstCall.args[0].entries as Map<string, any>;
-			expect(entries.get(result.entry.hash)).equal(residentEntry);
-		} finally {
-			syncStub.restore();
-			materializeSpy.restore();
 		}
 	});
 
@@ -922,20 +634,17 @@ describe("append", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const nativePlanSpy = sinon.spy(nativeState, "planAppendForGid");
-		const createRepairEntrySpy = sinon.spy(
-			store.log as any,
-			"createEntryReplicatedForRepair",
-		);
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const nativePlanSpy = sinon.spy(backbone, "planAppendForGid");
 		const subscribersStub = sinon
-			.stub(store.log as any, "_getTopicSubscribers")
-			.resolves([]);
+			.stub(store.log as any, "getReachablePeers")
+			.resolves(new Set());
 		try {
 			await (store.log as any).appendLocallyPrepared(
 				{ op: "ADD", value: "a" },
@@ -944,10 +653,8 @@ describe("append", () => {
 
 			expect(nativePlanSpy.callCount).equal(1);
 			expect(subscribersStub.callCount).equal(1);
-			expect(createRepairEntrySpy.callCount).equal(0);
 		} finally {
 			subscribersStub.restore();
-			createRepairEntrySpy.restore();
 			nativePlanSpy.restore();
 		}
 	});

@@ -19,9 +19,6 @@ import {
 } from "../src/index.js";
 import type { TransportMessage } from "../src/message.js";
 import type { ReplicationDomainConstructor } from "../src/replication-domain.js";
-import type { SynchronizerConstructor } from "../src/sync/index.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 
 export const collectMessages = (log: SharedLog<any, any>) => {
 	const messages: [TransportMessage, PublicSignKey][] = [];
@@ -40,7 +37,7 @@ export const collectMessagesFn = (log: SharedLog<any, any>) => {
 	const onMessageOrg = log.onMessage.bind(log);
 	const fn = async (msg: any, ctx: any) => {
 		messages.push([msg, ctx.from]);
-		onMessageOrg(msg, ctx);
+		return onMessageOrg(msg, ctx);
 	};
 	return { messages, fn };
 };
@@ -143,8 +140,7 @@ export const slowDownMessagesWithSeed = (
 	abortSignal?: AbortSignal,
 ) => {
 	const random = createSeededRandom(seed);
-	const sendFn = log.rpc.send.bind(log.rpc);
-	log.rpc.send = async (msg, options) => {
+	const slowDown = async (msg: TransportMessage) => {
 		const canDelay = abortSignal ? abortSignal.aborted === false : true;
 		if (canDelay) {
 			for (const rule of rules) {
@@ -166,7 +162,16 @@ export const slowDownMessagesWithSeed = (
 				break;
 			}
 		}
+	};
+	const sendFn = log.rpc.send.bind(log.rpc);
+	log.rpc.send = async (msg, options) => {
+		await slowDown(msg);
 		return sendFn(msg, options);
+	};
+	const requestFn = log.rpc.request.bind(log.rpc);
+	log.rpc.request = async (msg, options) => {
+		await slowDown(msg);
+		return requestFn(msg, options);
 	};
 };
 
@@ -285,6 +290,13 @@ export const getReceivedHeads = (
 	return heads;
 };
 
+/** Whether a message carries entries, in either form. */
+export const isExchangeHeadsMessage = (
+	message: TransportMessage,
+): message is ExchangeHeadsMessage<any> | RawExchangeHeadsMessage =>
+	message instanceof ExchangeHeadsMessage ||
+	message instanceof RawExchangeHeadsMessage;
+
 /**
  * Whether a captured message is an exchange-heads message carrying the
  * repair-hint reserved bit. Repair hints are legitimate re-sends (not
@@ -293,15 +305,14 @@ export const getReceivedHeads = (
  *
  * The product tags the bit identically on both backends' message types
  * ({@link ExchangeHeadsMessage} on JS, {@link RawExchangeHeadsMessage} on
- * native — see `pushRepairEntries` in src/index.ts), so this predicate must
+ * native — see `pushEntryHashes` in src/index.ts), so this predicate must
  * recognize both; a JS-only check lets native repair hints leak into the
  * count and flake the no-redundancy assertion.
  */
 export const isRepairHintExchangeHeadsMessage = (
 	message: TransportMessage,
 ): boolean =>
-	(message instanceof ExchangeHeadsMessage ||
-		message instanceof RawExchangeHeadsMessage) &&
+	isExchangeHeadsMessage(message) &&
 	(message.reserved[0]! & EXCHANGE_HEADS_REPAIR_HINT) !== 0;
 
 export const waitForConverged = async (
@@ -475,7 +486,6 @@ export const checkReplicas = async (
 						expect(v).greaterThanOrEqual(minReplicas);
 					} catch (error) {
 						const entry = hashToEntry.get(_k)!;
-						const gid = entry.meta.gid;
 						const coordinates = await dbs[0].log.createCoordinates(
 							entry,
 							minReplicas,
@@ -489,26 +499,9 @@ export const checkReplicas = async (
 								minReplicas +
 								" got " +
 								v +
-								". Gid to peer history? " +
+								". Has? " +
 								JSON.stringify(
-									dbs.map(
-										(x) =>
-											[...(x.log._gidPeersHistory.get(gid) || [])].filter(
-												(id) => id !== x.log.node.identity.publicKey.hashcode(),
-											).length || 0,
-									) +
-										". Has? " +
-										JSON.stringify(
-											await Promise.all(
-												dbs.map((x) => x.log.log.has(entry.hash)),
-											),
-										) +
-										", sync in flight ? " +
-										JSON.stringify(
-											dbs.map((x) =>
-												x.log.syncronizer.syncInFlight.has(entry.hash),
-											),
-										),
+									await Promise.all(dbs.map((x) => x.log.log.has(entry.hash))),
 								),
 						);
 					}
@@ -526,36 +519,18 @@ export const checkReplicas = async (
 export type TestSetupConfig<R extends "u32" | "u64"> = {
 	type: R;
 	domain: ReplicationDomainConstructor<ReplicationDomainHash<R>>;
-	syncronizer: SynchronizerConstructor<R>;
 	name: string;
 };
 
 export const testSetups: TestSetupConfig<any>[] = [
-	{
-		domain: createReplicationDomainHash("u32"),
-		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple",
-	},
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: SimpleSyncronizer,
-		name: "u64-simple",
-	},
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: RatelessIBLTSynchronizer,
-		name: "u64-iblt",
-	},
+	{ domain: createReplicationDomainHash("u32"), type: "u32", name: "u32" },
+	{ domain: createReplicationDomainHash("u64"), type: "u64", name: "u64" },
 ];
 export const checkIfSetupIsUsed = (
 	setup: TestSetupConfig<any>,
 	log: SharedLog<any, any, any>,
 ) => {
 	expect(log.domain.type).to.equal(setup.domain(log).type);
-	expect(log.syncronizer.constructor).to.equal(setup.syncronizer);
 };
 
 export const dbgLogs = async (log: SharedLog<any, any>[]) => {

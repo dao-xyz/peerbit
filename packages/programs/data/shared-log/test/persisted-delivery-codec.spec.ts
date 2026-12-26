@@ -2,7 +2,7 @@ import { deserialize, serialize } from "@dao-xyz/borsh";
 import { expect } from "chai";
 import { SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS } from "../src/exchange-heads.js";
 import { TransportMessage } from "../src/message.js";
-import { RequestPersistedEntriesV1 } from "../src/sync/simple.js";
+import { RequestPersistedEntriesV1 } from "../src/sync/messages.js";
 
 describe("append delivery options — persisted receipt codec", () => {
 	it("pins the capability bit and request variant [0,13]", () => {

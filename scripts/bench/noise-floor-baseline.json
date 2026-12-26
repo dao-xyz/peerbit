@@ -3,10 +3,10 @@
   "deltaDefinition": "|a - b| / min(a, b) * 100 over all unordered run pairs",
   "headline": {
     "hz": {
-      "medianOfMax": 9.36,
-      "tasksAbove10Pct": 28,
-      "tasksAbove5Pct": 35,
-      "tasksMeasured": 59,
+      "medianOfMax": 20.31,
+      "tasksAbove10Pct": 27,
+      "tasksAbove5Pct": 34,
+      "tasksMeasured": 41,
       "worstMax": 142.6,
       "worstTask": {
         "suite": "file-ingest.json",
@@ -14,10 +14,10 @@
       }
     },
     "mean_ms": {
-      "medianOfMax": 9.31,
-      "tasksAbove10Pct": 28,
-      "tasksAbove5Pct": 35,
-      "tasksMeasured": 59,
+      "medianOfMax": 20.31,
+      "tasksAbove10Pct": 27,
+      "tasksAbove5Pct": 34,
+      "tasksMeasured": 41,
       "worstMax": 142.6,
       "worstTask": {
         "suite": "file-ingest.json",
@@ -45,9 +45,9 @@
     ],
     "sha": "b776198cd8dd20bd896a3c7b6b49d819e3142fd9",
     "sourceReportSchema": "peerbit-bench-noise-floor/2",
-    "suitesCollected": 7,
-    "suitesKnown": 7,
-    "tasksPublished": 62
+    "suitesCollected": 4,
+    "suitesKnown": 4,
+    "tasksPublished": 44
   },
   "rounding": "floors are rounded to 2 decimals AWAY from zero, so a published floor is never below the floor that was measured",
   "schema": "peerbit-bench-noise-floor-baseline/1",
@@ -291,102 +291,6 @@
           "hz": "never-measurable",
           "mean_ms": "never-measurable"
         }
-      }
-    },
-    "rateless-iblt-sender-startsync.json": {
-      "onMaybeMissingEntries (rateless IBLT, n=1000)": {
-        "hz": 1.25,
-        "mean_ms": 1.29,
-        "n": 4
-      },
-      "onMaybeMissingEntries (rateless IBLT, n=10000)": {
-        "hz": 1.63,
-        "mean_ms": 1.63,
-        "n": 4
-      },
-      "onMaybeMissingEntries (rateless IBLT, n=50000)": {
-        "hz": 2.48,
-        "mean_ms": 2.56,
-        "n": 4
-      }
-    },
-    "rateless-iblt-startsync-cache.json": {
-      "StartSync local decoder (after invalidation, n=1000)": {
-        "hz": 1.04,
-        "mean_ms": 0.95,
-        "n": 4
-      },
-      "StartSync local decoder (after invalidation, n=10000)": {
-        "hz": 0.72,
-        "mean_ms": 1,
-        "n": 4
-      },
-      "StartSync local decoder (after invalidation, n=50000)": {
-        "hz": 4.19,
-        "mean_ms": 4.11,
-        "n": 4
-      },
-      "StartSync local decoder (cold, n=1000)": {
-        "hz": 2.64,
-        "mean_ms": 3.09,
-        "n": 4
-      },
-      "StartSync local decoder (cold, n=10000)": {
-        "hz": 1.78,
-        "mean_ms": 1.81,
-        "n": 4
-      },
-      "StartSync local decoder (cold, n=50000)": {
-        "hz": 3.4,
-        "mean_ms": 3.29,
-        "n": 4
-      },
-      "StartSync local decoder (warm, n=1000)": {
-        "hz": 0.72,
-        "mean_ms": 1.18,
-        "n": 4
-      },
-      "StartSync local decoder (warm, n=10000)": {
-        "hz": 12.58,
-        "mean_ms": 12.25,
-        "n": 4
-      },
-      "StartSync local decoder (warm, n=50000)": {
-        "hz": 1.22,
-        "mean_ms": 1.23,
-        "n": 4
-      }
-    },
-    "sync-batch-sweep.json": {
-      "repairSweepTargetBufferSize=1024": {
-        "hz": 1.32,
-        "mean_ms": 1.32,
-        "n": 4
-      },
-      "repairSweepTargetBufferSize=16384": {
-        "hz": 2.09,
-        "mean_ms": 2.09,
-        "n": 4
-      },
-      "repairSweepTargetBufferSize=256": {
-        "hz": 3.74,
-        "mean_ms": 3.74,
-        "n": 4
-      },
-      "repairSweepTargetBufferSize=4096": {
-        "hz": 3.37,
-        "mean_ms": 3.37,
-        "n": 4
-      },
-      "repairSweepTargetBufferSize=512": {
-        "hz": 3.34,
-        "mean_ms": 3.34,
-        "n": 4
-      },
-      "repairSweepTargetBufferSize=65536": {
-        "hz": 2.54,
-        "mean_ms": 2.54,
-        "n": 4
       }
     }
   }

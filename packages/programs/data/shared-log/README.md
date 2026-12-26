@@ -101,7 +101,7 @@ This API is advisory telemetry. It is not persisted, sent over the replication
 protocol, forwarded by the canonical SharedLog proxy, or used to make placement,
 repair, and pruning decisions.
 
-`replicate.limits.storage` remains a **soft objective** for the adaptive PID
+`replicate.limits.storage` remains a **soft objective** for the adaptive
 controller, not a hard storage quota. Coverage pressure, discrete entry sizes,
 and delayed pruning can make actual use exceed the configured value. The
 `storage-objective-exceeded` reason reports that condition; it does not enforce
@@ -109,20 +109,20 @@ the objective. `range-coverage-underfilled` reports minimum ring coverage below
 `replicas.min`, while `default-replica-target-unattainable` reports fewer active
 replicators than that target.
 
-## Pending synchronization
+## Bringing peers up to date
 
-The simple synchronizer's `pending` count tracks queued hash/coordinate requests;
-rateless sync uses the same simple queue for missing entries. It is not a
-convergence check or durable receipt. Each retained key has a 60-second absolute
-lifetime from its first admission: repeated advertisements and additional peers
-do not extend it, but a new advertisement after expiration can create new work.
-Expiration clears retry state without reporting successful replication.
+New entries are sent to the peers that should hold them as they are written.
+Everything else goes through one step: offer entries to a peer, send it the ones it
+lacks, and offer them again unless it confirms them. An offer is 8 bytes per entry.
 
-An entry-removal notification cancels its queued requests and hash-identified
-lookups already in progress. Those lookups retain their resource quota until
-they settle. A CUT referring to a parent never stored locally produces no parent
-removal notification, so that parent's request can remain pending. Matching heads
-alone does not prove the request safe to discard.
+When a peer connects or starts to replicate, all entries it should hold are offered
+to it. For a peer that should hold everything, both sides first compare the sums of
+small groups of entries, and only groups that differ are offered. A returning device
+that missed nothing costs about one byte per entry and no entries are sent again.
+
+A peer that lacks an entry takes it from one other peer at a time, also when many
+offer it. An entry that a peer received five times without confirming it is left to
+the next comparison.
 
 ## Opt-in synchronization profiling
 
@@ -136,9 +136,9 @@ plane without putting application identifiers into these summaries.
   `storageUsedBytes`, `storageObjectiveBytes`, `currentFactor`, `totalFactor`,
   `controllerPeerCount`, and `cpuUsage`, plus `proposedFactor`.
   Storage is local block-store usage, not process RSS; the objective is soft.
-  `controllerPeerCount` is the controller's existing replication-index size
-  input, not a new count of distinct peers. Outcomes distinguish `idle-deferred`,
-  `unchanged`, `apply-settled`, `not-permitted`, `stale`, and `error`.
+  `controllerPeerCount` is how many devices replicate, including this one.
+  Outcomes distinguish `idle-deferred`, `unchanged`, `apply-settled`,
+  `not-permitted`, `stale`, and `error`.
   `apply-settled` only means the awaited update returned: a lower authorization
   check can decline it and still settle. It does not prove that the proposed
   factor was applied, and profiling adds no authorization checks to verify that.
@@ -147,23 +147,10 @@ plane without putting application identifiers into these summaries.
   their rebalance interval. A deferral reports the remaining idle time without
   running the controller. This is a gate observation, not a prediction of when
   content or metadata will converge.
-- `sharedLog.placement.pass` reports `phase: "range-change"` or `"repair-sweep"`.
-  For range changes, `entries` counts yielded rebalance candidates; `changes`,
-  `pruneScan`, and the fast-path flags describe the pass. Its duration starts
-  after the initial trim/setup. For repair sweeps, `entries` counts candidate
-  inputs (resident-map size for each native pass, fetched batch lengths otherwise),
-  with `passes` and `nativePasses`. This is not the number of entries actually
-  visited inside a native planner. Both phases report `count` as repair candidates
-  handed to dispatch and `repairBatches` as dispatch calls, plus an `outcome`.
-- `sharedLog.repair.dispatch` reports `mode`, `transport`, `outcome`, and
-  `knownSuppressedEntries`. `entries` is the input size; `count` is the selected
-  candidate size after known-peer suppression, captured before dispatch for one
-  target even if a custom synchronizer mutates its input map. `dispatched`
-  means the local lower-level call settled, not that bytes arrived or a durable
-  receipt was obtained. `stale` includes a false result from the last lifecycle
-  predicate check made by the simple lower path; profiling adds no such checks.
-  It does not detect invalidation the lower path never checked. Suppression,
-  observed cancellation/staleness, and errors have separate outcomes.
+- `sharedLog.placement.pass` reports one pass over the entries that a range change
+  affects: `entries` counts those that were examined and `count` those offered to
+  other peers. `changes` and `pruneScan` describe the pass, `outcome` how it ended.
+  Its duration starts after the initial trim/setup.
 - `sharedLog.receive.existingHeads` and
   `sharedLog.rawReceive.existingHeads` include `count`: distinct hashes already
   present according to the existing batched lookup. `entries` includes every
@@ -190,8 +177,7 @@ and `sharedLog.rawReceive.wireStashResolve.bytes` measures stashed payload bytes
 Neither is transport wire-byte accounting (framing, encryption, retransmission,
 and other protocol traffic are outside those counts). Do not add byte counts
 across these boundaries or infer bandwidth amplification from them alone.
-Range health, known-head hits, placement, and repair dispatch are not receipt
-proofs. Repeated candidate/known-hit counts can help locate repeated local work,
+Range health, known-head hits, and placement are not receipt proofs. Repeated candidate/known-hit counts can help locate repeated local work,
 but cannot establish unique network bytes or end-to-end delivery by themselves.
 
 ### Persisted-delivery traces

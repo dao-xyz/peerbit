@@ -243,7 +243,6 @@ type PreparedCommitOnlyAppendResult<T> = {
 	materializeEntry: () => Entry<T>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendFacts: PreparedAppendFacts;
 	shallowEntry: ShallowEntry;
 	documentTrimmedHeadsProcessed?: boolean;
@@ -262,7 +261,6 @@ type PreparedCommitOnlyAppendBatchResult<T> = {
 	materializeEntries: Array<() => Entry<T>>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendFacts: PreparedAppendFacts[];
 	documentTrimmedHeadsProcessed?: boolean[];
 	nativeCommittedAppendFinalizer?: NativeCommittedAppendFinalizer;
@@ -309,7 +307,6 @@ type NativePreparedNoNextCommit = {
 	hashDigestBytes?: Uint8Array;
 	trimmedEntries?: PreparedNativeLogEntry[];
 	trimmedEntryHashes?: string[];
-	trimmedEntryGids?: string[];
 	nativeBlocksDeleted?: boolean;
 	nativeDeleteCleanupToken?: unknown;
 	nativeCommitOwnershipToken?: unknown;
@@ -2039,7 +2036,6 @@ export class Log<T> {
 								materializeEntry,
 								removed: [],
 								removedHashes: trimmedEntryHashes,
-								removedGids: prepared.trimmedEntryGids,
 								appendFacts,
 								get shallowEntry() {
 									return getShallowEntry();
@@ -2068,7 +2064,6 @@ export class Log<T> {
 						materializeEntry,
 						removed,
 						removedHashes: prepared.trimmedEntryHashes,
-						removedGids: prepared.trimmedEntryGids,
 						appendFacts,
 						get shallowEntry() {
 							return getShallowEntry();
@@ -2462,7 +2457,6 @@ export class Log<T> {
 										materializeEntry,
 										removed: [],
 										removedHashes: trimmedEntryHashes,
-										removedGids: prepared.trimmedEntryGids,
 										appendFacts,
 										shallowEntry,
 										documentTrimmedHeadsProcessed:
@@ -2726,7 +2720,6 @@ export class Log<T> {
 							materializeEntry,
 							removed: [],
 							removedHashes: trimmedEntryHashes,
-							removedGids: nativeAppendChain.trimmedNativeEntryGids,
 							appendFacts,
 							shallowEntry,
 						}));
@@ -2751,7 +2744,6 @@ export class Log<T> {
 					materializeEntry,
 					removed,
 					removedHashes: trimmedEntryHashes,
-					removedGids: nativeAppendChain.trimmedNativeEntryGids,
 					appendFacts,
 					shallowEntry,
 				}));
@@ -3158,7 +3150,6 @@ export class Log<T> {
 				EntryIndex<T>["putNativeCommittedAppendFactsBatch"]
 			>[0] = [];
 			const trimmedEntryHashes: string[] = [];
-			const trimmedEntryGids: string[] = [];
 			let trimmedNativeBlocksDeleted = true;
 			let nativeDeleteCleanupToken: unknown;
 			let nativeCommitOwnershipToken: unknown;
@@ -3277,9 +3268,6 @@ export class Log<T> {
 				nativeIndexMutationLockOwner ??= prepared.nativeIndexMutationLockOwner;
 				if (prepared.trimmedEntryHashes?.length) {
 					trimmedEntryHashes.push(...prepared.trimmedEntryHashes);
-					if (prepared.trimmedEntryGids) {
-						trimmedEntryGids.push(...prepared.trimmedEntryGids);
-					}
 					trimmedNativeBlocksDeleted &&= prepared.nativeBlocksDeleted === true;
 					nativeDeleteCleanupToken ??= prepared.nativeDeleteCleanupToken;
 				}
@@ -3327,10 +3315,6 @@ export class Log<T> {
 					removedHashes:
 						trimmedEntryHashes.length > 0
 							? normalizedUniqueStrings(trimmedEntryHashes)
-							: undefined,
-					removedGids:
-						trimmedEntryGids.length > 0
-							? normalizedUniqueStrings(trimmedEntryGids)
 							: undefined,
 					appendFacts,
 					documentTrimmedHeadsProcessed,
@@ -5482,7 +5466,6 @@ export class Log<T> {
 		const owner = await this.entryIndex.acquireHashMutationLocks(
 			entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
 		);
-		this.entryIndex.allowDisjointInventory(owner);
 		if (valid) return owner;
 		try {
 			if (
@@ -5949,8 +5932,6 @@ export class Log<T> {
 				])
 			: undefined;
 		try {
-			if (hashMutationLockOwner)
-				this.entryIndex.allowDisjointInventory(hashMutationLockOwner);
 			await this._entryIndex.put(entry, {
 				unique: false,
 				isHead: options.isHead,

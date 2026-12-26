@@ -2,7 +2,7 @@
 // pre-v10 replication-info network compatibility modes are retired. ANY
 // explicitly-defined runtime value — including 10, which used to behave like
 // the default — must reject at open() BEFORE any open-time side effect runs
-// (rpc.open, index/native setup, domain resolution, synchronizer creation,
+// (rpc.open, index/native setup, domain resolution, repair creation,
 // subscription setup). The option no longer exists on the TYPE, so every leg
 // here deliberately casts past the type system: removing the field from the
 // types must never silently change runtime semantics for untyped JS callers.
@@ -76,8 +76,8 @@ describe("network compatibility retirement", () => {
 			).to.have.length(0);
 			expect((log as any).domain, "domain resolution must never run").to.be
 				.undefined;
-			expect((log as any).syncronizer, "synchronizer must never be created").to
-				.be.undefined;
+			expect((log as any)._repair, "repair must never be created").to.be
+				.undefined;
 			expect(
 				(log as any)._entryCoordinatesIndex,
 				"entry coordinate index setup must never run",
@@ -101,7 +101,6 @@ describe("network compatibility retirement", () => {
 			args: { replicate: false, compatibility: undefined } as any,
 		});
 		try {
-			expect((log as any).syncronizer).to.exist;
 			expect((log as any).domain).to.exist;
 			expect((log as any).domain.resolution).to.equal("u64");
 		} finally {

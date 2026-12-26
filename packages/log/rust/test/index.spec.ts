@@ -23,6 +23,7 @@ import {
 	verifyEntryV0Ed25519Batch,
 	verifyEntryV0Ed25519StorageBatch,
 } from "../src/index.js";
+import { loadWasm } from "../src/wasm.js";
 
 const APPEND = 0;
 const CUT = 1;
@@ -453,6 +454,27 @@ describe("native log graph index", () => {
 			cutChecked: true,
 			coveredByCut: false,
 		});
+	});
+});
+
+describe("native memory", () => {
+	it("grows in large steps", async () => {
+		// V8 may collect the whole JavaScript heap each time a large memory grows.
+		const { memory } = (await loadWasm()).initSync() as {
+			memory: WebAssembly.Memory;
+		};
+		const store = await createNativeLogBlockStore();
+		const block = new Uint8Array(100_000);
+		let size = memory.buffer.byteLength;
+		let growths = 0;
+		for (let i = 0; i < 640; i++) {
+			await store.put(`block-${i}`, block);
+			if (memory.buffer.byteLength !== size) {
+				size = memory.buffer.byteLength;
+				growths++;
+			}
+		}
+		expect(growths).to.be.within(1, 60);
 	});
 });
 
@@ -1031,7 +1053,6 @@ describe("native EntryV0 encoding", () => {
 
 		expect(third?.trimmedEntries).equal(undefined);
 		expect(third?.trimmedEntryHashes).to.deep.equal([first!.cid]);
-		expect(third?.trimmedEntryGids).to.deep.equal(["gid-a"]);
 		expect(index.has(first!.cid)).equal(false);
 		expect(blockStore.has(first!.cid)).equal(false);
 		expect(index.length).equal(2);
@@ -1049,7 +1070,6 @@ describe("native EntryV0 encoding", () => {
 			blockStore,
 		);
 		expect(fourth?.trimmedEntryHashes).to.deep.equal([second!.cid]);
-		expect(fourth?.trimmedEntryGids).to.deep.equal(["gid-b"]);
 	});
 
 	it("commits storage-only prepared plain entries and trim facts natively", async () => {

@@ -1751,12 +1751,6 @@ describe("native planner bridge", () => {
 		const result = await index.get(toId("a"));
 		expect(result?.value.__context.head).equal("head-a");
 		expect(result?.value.title).equal("stored bytes");
-		const byHeadId = (
-			index as typeof index & {
-				getIdByContextHead: (head: string) => ReturnType<typeof toId> | undefined;
-			}
-		).getIdByContextHead("head-a");
-		expect(byHeadId?.primitive).equal("a");
 
 		const indexed = await index
 			.iterate({
@@ -1770,7 +1764,7 @@ describe("native planner bridge", () => {
 		await indices.drop();
 	});
 
-	it("batch resolves contextual documents by head through the native index hook", async () => {
+	it("finds contextual documents by their heads", async () => {
 		const indices = create();
 		await indices.start();
 		const index = await indices.init({ schema: BridgeDocumentWithContext });
@@ -1786,12 +1780,6 @@ describe("native planner bridge", () => {
 					};
 				}>,
 			) => Promise<void>;
-			getByContextHeadBatch: (
-				heads: string[],
-			) => Array<
-				| { id: ReturnType<typeof toId>; value: BridgeDocumentWithContext }
-				| undefined
-			>;
 		};
 		const first = new BridgeDocument("a", "peerbit", "first");
 		const second = new BridgeDocument("b", "peerbit", "second");
@@ -1822,16 +1810,16 @@ describe("native planner bridge", () => {
 			},
 		]);
 
-		const resolved = contextualIndex.getByContextHeadBatch([
-			"head-b",
-			"missing",
-			"head-a",
-		]);
-		expect(resolved.map((entry) => entry?.id.primitive)).to.deep.equal([
-			"b",
-			undefined,
-			"a",
-		]);
+		const found = await index
+			.iterate({
+				query: new Or(
+					["head-b", "missing", "head-a"].map(
+						(value) => new StringMatch({ key: ["__context", "head"], value }),
+					),
+				),
+			})
+			.all();
+		expect(found.map(({ id }) => id.primitive)).to.have.members(["a", "b"]);
 
 		await indices.drop();
 	});

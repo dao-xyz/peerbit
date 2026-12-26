@@ -10,7 +10,6 @@ import pDefer from "p-defer";
 import sinon from "sinon";
 import { v4 as uuid } from "uuid";
 import {
-	ExchangeHeadsMessage,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_DECODE,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_SEND,
@@ -26,7 +25,7 @@ import {
 	StoppedReplicating,
 	StoppedReplicationInfoV2Message,
 } from "../src/replication.js";
-import { ConfirmEntriesMessage } from "../src/sync/simple.js";
+import { MISSING } from "../src/sync/repair.js";
 import { EventStore } from "./utils/stores/index.js";
 
 describe("events", () => {
@@ -274,22 +273,10 @@ describe("events", () => {
 		};
 	};
 
-	it("repairs a missing sibling head when a successor Full repeats unchanged ranges", async () => {
+	it("compares entries when the first Full of a session has committed", async () => {
 		const { db, log } = await openDisconnectedLog(2);
 		const remoteKey = session.peers[1].identity.publicKey;
 		const remoteHash = remoteKey.hashcode();
-		const { entry: base } = await db.add("base", { meta: { next: [] } });
-		const siblings: (typeof base)[] = [];
-		for (const value of ["left", "middle", "right"]) {
-			siblings.push(
-				(
-					await db.add(value, {
-						meta: { next: [base] },
-					})
-				).entry,
-			);
-		}
-
 		const range = makeReplicationRange(log, {
 			id: randomBytes(32),
 			ownerHash: remoteHash,
@@ -300,332 +287,48 @@ describe("events", () => {
 			checkDuplicates: false,
 			rebalance: false,
 		});
-		log.addPeersToGidPeerHistory(siblings[1]!.meta.gid, [remoteHash], true);
-		log.markEntriesKnownByPeer([siblings[1]!.hash], remoteHash);
-		expect(log.isEntryKnownByPeer(siblings[1]!.hash, remoteHash)).to.be.true;
-
-		const firstLane = await openV2ReceiveLane(log, remoteKey, 4_242n);
-		const repaired = new Set<string>();
-		let successorRepairDispatches = 0;
-		const publicChanges: string[] = [];
-		const onReplicationChange = () => publicChanges.push("change");
-		const onReplicatorJoin = () => publicChanges.push("join");
-		const maybeMissing = sinon
-			.stub(log.syncronizer, "onMaybeMissingEntries")
-			.callsFake(async (...args: unknown[]) => {
-				const [{ entries, targets }] = args as [
-					{
-						entries: ReadonlyMap<string, unknown>;
-						targets: string[];
-					},
-				];
-				if (targets.includes(remoteHash)) {
-					successorRepairDispatches += 1;
-					const hashes = [...entries.keys()];
-					for (const hash of hashes) repaired.add(hash);
-					// Model the remote receipt so the tracked frontier cannot retry while
-					// the replay/empty/stale assertions are measuring new scheduling.
-					log.clearRepairFrontierHashes(remoteHash, hashes);
-				}
-			});
-		const delayedRepair = sinon.stub(log, "scheduleJoinAuthoritativeRepair");
-		const findLeaders = sinon
-			.stub(log, "findEntryReplicatedLeaderBatch")
-			.callsFake(async (...args: unknown[]) =>
-				(args[0] as unknown[]).map(
-					() => new Map([[remoteHash, { intersecting: true }]]),
-				),
-			);
-
-		try {
-			// The first session's Full repeats rows already in the index too, as
-			// after a local reopen, so it runs the same repair once. That session
-			// has no predecessor whose process could have left the known mark, so
-			// the repair honours it: it offers the other siblings, not the marked one.
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: firstLane.state.receiverBinding!.slice(),
-					senderEpoch: randomBytes(32),
-					sequence: 1n,
-					segments: [range.toReplicationRange()],
-				}),
-				firstLane.context(1n),
-			);
-			expect(firstLane.peerSession.hasPredecessor).to.be.false;
-			await waitForResolved(
-				() => {
-					expect(repaired.has(siblings[0]!.hash)).to.be.true;
-					expect(repaired.has(siblings[2]!.hash)).to.be.true;
-				},
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(log._successorFullRepairSessions.has(firstLane.peerSession)).to.be
-				.true;
-			expect(delayedRepair.calledOnce).to.be.true;
-			await waitForResolved(
-				() => {
-					expect(log._repairSweepRunning).to.be.false;
-					expect(log._repairSweepPendingModes.size).to.equal(0);
-					expect(
-						log._repairFrontierActiveTargetsByMode
-							.get("join-authoritative")
-							?.has(remoteHash) ?? false,
-					).to.be.false;
-				},
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(repaired.has(siblings[1]!.hash)).to.be.false;
-			repaired.clear();
-			successorRepairDispatches = 0;
-
+		const connected = sinon.stub(log._repair, "connected");
+		const compare = sinon.stub(log._repair, "compare");
+		let transportSession = 4_242n;
+		let timestamp = 0n;
+		const openLane = async () => {
 			log._v2Receive.clearPeer(remoteHash);
 			log._v2Send.clearPeer(remoteHash);
-			const successorLane = await openV2ReceiveLane(log, remoteKey, 4_243n);
-			expect(successorLane.peerSession.hasPredecessor).to.be.true;
+			const lane = await openV2ReceiveLane(log, remoteKey, transportSession++);
+			const senderEpoch = randomBytes(32);
+			let sequence = 0n;
+			return (segments = [range.toReplicationRange()]) =>
+				db.log.onMessage(
+					new FullReplicationInfoV2Message({
+						receiverChallenge: lane.state.receiverBinding!.slice(),
+						senderEpoch,
+						sequence: ++sequence,
+						segments,
+					}),
+					lane.context(++timestamp),
+				);
+		};
 
-			const successorSenderEpoch = randomBytes(32);
-			log.events.addEventListener("replication:change", onReplicationChange);
-			log.events.addEventListener("replicator:join", onReplicatorJoin);
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: successorLane.state.receiverBinding!.slice(),
-					senderEpoch: successorSenderEpoch,
-					sequence: 1n,
-					segments: [range.toReplicationRange()],
-				}),
-				successorLane.context(2n),
-			);
+		// The index can already hold what the first Full says: after a reopen.
+		const receiveFull = await openLane();
+		await receiveFull();
+		expect(connected.args).to.deep.equal([[remoteHash]]);
+		await receiveFull();
+		expect(connected.callCount).to.equal(1);
 
-			await waitForResolved(
-				() => expect(repaired.has(siblings[1]!.hash)).to.be.true,
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(log._successorFullRepairSessions.has(successorLane.peerSession)).to
-				.be.true;
-			expect(delayedRepair.calledTwice).to.be.true;
-			expect(publicChanges).to.deep.equal([]);
-			expect(log.isEntryKnownByPeer(siblings[1]!.hash, remoteHash)).to.be.true;
-			expect(log._gidPeersHistory.get(siblings[1]!.meta.gid)?.has(remoteHash))
-				.to.be.true;
+		const receiveInNextSession = await openLane();
+		await receiveInNextSession();
+		expect(connected.args).to.deep.equal([[remoteHash], [remoteHash]]);
 
-			const repairDispatches = successorRepairDispatches;
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: successorLane.state.receiverBinding!.slice(),
-					senderEpoch: successorSenderEpoch,
-					sequence: 2n,
-					segments: [range.toReplicationRange()],
-				}),
-				successorLane.context(3n),
-			);
-			await delay(25);
-			expect(successorRepairDispatches).to.equal(repairDispatches);
-			expect(delayedRepair.calledTwice).to.be.true;
-
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			const emptyLane = await openV2ReceiveLane(log, remoteKey, 4_244n);
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: emptyLane.state.receiverBinding!.slice(),
-					senderEpoch: randomBytes(32),
-					sequence: 1n,
-					segments: [],
-				}),
-				emptyLane.context(4n),
-			);
-			expect(log._successorFullRepairSessions.has(emptyLane.peerSession)).to.be
-				.false;
-			expect(successorRepairDispatches).to.equal(repairDispatches);
-			expect(delayedRepair.calledTwice).to.be.true;
-
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			const staleLane = await openV2ReceiveLane(log, remoteKey, 4_245n);
-			const staleFull = new FullReplicationInfoV2Message({
-				receiverChallenge: staleLane.state.receiverBinding!.slice(),
-				senderEpoch: randomBytes(32),
-				sequence: 1n,
-				segments: [range.toReplicationRange()],
-			});
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			await openV2ReceiveLane(log, remoteKey, 4_246n);
-			await db.log.onMessage(staleFull, staleLane.context(5n));
-			await delay(75);
-			expect(log._successorFullRepairSessions.has(staleLane.peerSession)).to.be
-				.false;
-			expect(successorRepairDispatches).to.equal(repairDispatches);
-			expect(delayedRepair.calledTwice).to.be.true;
-		} finally {
-			log.events.removeEventListener("replication:change", onReplicationChange);
-			log.events.removeEventListener("replicator:join", onReplicatorJoin);
-			findLeaders.restore();
-			delayedRepair.restore();
-			maybeMissing.restore();
-		}
-	});
-
-	it("keeps the mark bypass of a successor Full's repair when an older frontier for the peer drains before that repair's sweep queues anything", async () => {
-		const { db, log } = await openDisconnectedLog(2);
-		const remoteKey = session.peers[1].identity.publicKey;
-		const remoteHash = remoteKey.hashcode();
-		// The peer's previous process confirmed `delivered`; its new process
-		// holds nothing. `written` was written while the peer was away.
-		const { entry: delivered } = await db.add("delivered", {
-			meta: { next: [] },
-		});
-		const { entry: written } = await db.add("written", {
-			meta: { next: [] },
-		});
-		const range = makeReplicationRange(log, {
-			id: randomBytes(32),
-			ownerHash: remoteHash,
-			offset: 0.1,
-			timestamp: 1n,
-		});
-		await log.addReplicationRange([range], remoteKey, {
-			checkDuplicates: false,
-			rebalance: false,
-		});
-		log.markEntriesKnownByPeer([delivered.hash], remoteHash);
-
-		const offered: string[][] = [];
-		const maybeMissing = sinon
-			.stub(log.syncronizer, "onMaybeMissingEntries")
-			.callsFake(async (...args: unknown[]) => {
-				const [{ entries, targets }] = args as [
-					{
-						entries: ReadonlyMap<string, unknown>;
-						targets: string[];
-					},
-				];
-				if (targets.includes(remoteHash)) offered.push([...entries.keys()]);
-			});
-		const pushed: string[][] = [];
-		const push = sinon
-			.stub(log, "pushRepairEntries")
-			.callsFake(async (...args: unknown[]) => {
-				const [target, entries] = args as [
-					string,
-					ReadonlyMap<string, unknown>,
-				];
-				if (target === remoteHash) pushed.push([...entries.keys()]);
-			});
-		const delayedRepair = sinon.stub(log, "scheduleJoinAuthoritativeRepair");
-		const findLeaders = sinon
-			.stub(log, "findEntryReplicatedLeaderBatch")
-			.callsFake(async (...args: unknown[]) =>
-				(args[0] as unknown[]).map(
-					() => new Map([[remoteHash, { intersecting: true }]]),
-				),
-			);
-		// Holds the next sweep pass for the peer once it has taken its peers.
-		let holdPass = false;
-		let passHeld = false;
-		const releasePass = pDefer<void>();
-		const candidates = log.getFullReplicaRepairCandidates.bind(log);
-		const heldCandidates = sinon
-			.stub(log, "getFullReplicaRepairCandidates")
-			.callsFake(async (...args: unknown[]) => {
-				const [peers] = args as [Set<string> | undefined];
-				if (holdPass && peers?.has(remoteHash)) {
-					holdPass = false;
-					passHeld = true;
-					await releasePass.promise;
-				}
-				return candidates(...args);
-			});
-		const frontier = () =>
-			log._repairFrontierByMode.get("join-authoritative")?.get(remoteHash);
-		const bypassing = () =>
-			log._repairFrontierBypassKnownPeersByMode
-				.get("join-authoritative")
-				?.has(remoteHash) === true;
-		const sent = (hash: string) =>
-			[...offered, ...pushed].some((hashes) => hashes.includes(hash));
-
-		try {
-			const firstLane = await openV2ReceiveLane(log, remoteKey, 4_242n);
-			expect(firstLane.peerSession.hasPredecessor).to.be.false;
-			log._v2Receive.clearPeer(remoteHash);
-			log._v2Send.clearPeer(remoteHash);
-			const lane = await openV2ReceiveLane(log, remoteKey, 4_243n);
-			expect(lane.peerSession.hasPredecessor).to.be.true;
-
-			// A sweep that ran while the peer was away left an authoritative
-			// frontier that holds `written` and honours the mark on `delivered`.
-			log.scheduleRepairSweep({
-				mode: "join-authoritative",
-				peers: new Set([remoteHash]),
-			});
-			await waitForResolved(
-				() => {
-					expect(sent(written.hash)).to.be.true;
-					expect(frontier()?.has(written.hash)).to.be.true;
-					expect(frontier()?.has(delivered.hash)).to.be.false;
-				},
-				{ timeout: 1_000, delayInterval: 10 },
-			);
-			expect(bypassing()).to.be.false;
-			expect(sent(delivered.hash)).to.be.false;
-
-			// The successor Full repeats the rows, so it schedules the repair. Its
-			// sweep pass is held once it has taken the peer.
-			holdPass = true;
-			await db.log.onMessage(
-				new FullReplicationInfoV2Message({
-					receiverChallenge: lane.state.receiverBinding!.slice(),
-					senderEpoch: randomBytes(32),
-					sequence: 1n,
-					segments: [range.toReplicationRange()],
-				}),
-				lane.context(2n),
-			);
-			await waitForResolved(() => expect(passHeld).to.be.true, {
-				timeout: 1_000,
-				delayInterval: 10,
-			});
-			expect(log._successorFullRepairSessions.has(lane.peerSession)).to.be.true;
-			expect(delayedRepair.calledOnce).to.be.true;
-
-			// Meanwhile the peer confirms `written`: the older frontier drains, and
-			// its runner wakes to find it empty.
-			await db.log.onMessage(
-				new ConfirmEntriesMessage({ hashes: [written.hash] }),
-				lane.context(3n),
-			);
-			await waitForResolved(
-				() => {
-					expect(log.isEntryKnownByPeer(written.hash, remoteHash)).to.be.true;
-					expect(frontier()).to.equal(undefined);
-					expect(
-						log._repairFrontierActiveTargetsByMode
-							.get("join-authoritative")
-							?.has(remoteHash) ?? false,
-					).to.be.false;
-				},
-				{ timeout: 5_000, delayInterval: 10 },
-			);
-			expect(sent(delivered.hash)).to.be.false;
-
-			// The repair's pass still queues `delivered` with the bypass, so the
-			// mark its previous process left does not suppress it.
-			releasePass.resolve();
-			await waitForResolved(() => expect(sent(delivered.hash)).to.be.true, {
-				timeout: 2_000,
-				delayInterval: 10,
-			});
-			expect(frontier()?.has(delivered.hash)).to.be.true;
-			expect(bypassing()).to.be.true;
-		} finally {
-			releasePass.resolve();
-			heldCandidates.restore();
-			findLeaders.restore();
-			delayedRepair.restore();
-			push.restore();
-			maybeMissing.restore();
-		}
+		// A peer that does not replicate has nothing to compare.
+		const receiveEmpty = await openLane();
+		await receiveEmpty([]);
+		// This session is over when its Full arrives.
+		const receiveStale = await openLane();
+		await openLane();
+		await receiveStale();
+		expect(connected.callCount).to.equal(2);
+		expect(compare.called).to.be.false;
 	});
 
 	it("announces the authoritative empty snapshot after a reset put commits then throws", async () => {
@@ -2238,9 +1941,6 @@ describe("events", () => {
 		const getDynamicRange = sinon
 			.stub(log, "getDynamicRange")
 			.resolves(currentRange);
-		const calculateTotalParticipation = sinon
-			.stub(log, "calculateTotalParticipation")
-			.resolves(currentRange.widthNormalized);
 		const step = sinon
 			.stub(log.replicationController, "step")
 			.returns(Math.min(1, currentRange.widthNormalized + 0.25));
@@ -2269,7 +1969,6 @@ describe("events", () => {
 			releaseSecondAuthorization.resolve();
 			getMemoryUsage.restore();
 			getDynamicRange.restore();
-			calculateTotalParticipation.restore();
 			step.restore();
 			ensureCoordinates.restore();
 			send.restore();
@@ -2313,9 +2012,6 @@ describe("events", () => {
 			const getDynamicRange = sinon
 				.stub(log, "getDynamicRange")
 				.resolves(currentRange);
-			const calculateTotalParticipation = sinon
-				.stub(log, "calculateTotalParticipation")
-				.resolves(currentRange.widthNormalized);
 			const step = sinon
 				.stub(log.replicationController, "step")
 				.returns(Math.min(1, currentRange.widthNormalized + 0.25));
@@ -2351,7 +2047,6 @@ describe("events", () => {
 				releaseSecondAuthorization.resolve();
 				getMemoryUsage.restore();
 				getDynamicRange.restore();
-				calculateTotalParticipation.restore();
 				step.restore();
 				ensureCoordinates.restore();
 				send.restore();
@@ -2375,9 +2070,6 @@ describe("events", () => {
 		const getDynamicRange = sinon
 			.stub(log, "getDynamicRange")
 			.resolves(currentRange);
-		const calculateTotalParticipation = sinon
-			.stub(log, "calculateTotalParticipation")
-			.resolves(currentRange.widthNormalized);
 		const step = sinon
 			.stub(log.replicationController, "step")
 			.returns(Math.min(1, currentRange.widthNormalized + 0.25));
@@ -2456,7 +2148,6 @@ describe("events", () => {
 			releaseAdded.resolve();
 			getMemoryUsage.restore();
 			getDynamicRange.restore();
-			calculateTotalParticipation.restore();
 			step.restore();
 			ensureCoordinates.restore();
 			send.restore();
@@ -3278,11 +2969,11 @@ describe("events", () => {
 		const subscribersStarted = pDefer<void>();
 		const releaseSubscribers = pDefer<void>();
 		const subscribers = sinon
-			.stub(log, "_getTopicSubscribers")
+			.stub(log, "getReachablePeers")
 			.callsFake(async () => {
 				subscribersStarted.resolve();
 				await releaseSubscribers.promise;
-				return [];
+				return new Set();
 			});
 		const planner = sinon.stub().returns(new Map());
 		const originalBackbone = log._nativeBackbone;
@@ -3316,16 +3007,16 @@ describe("events", () => {
 		const numbers = log.indexableDomain.numbers;
 		const subscribersStarted = pDefer<void>();
 		const releaseSubscribers = pDefer<void>();
-		const originalGetSubscribers = log._getTopicSubscribers.bind(log);
+		const originalGetSubscribers = log.getReachablePeers.bind(log);
 		const subscribers = sinon
-			.stub(log, "_getTopicSubscribers")
-			.callsFake(async (...args: any[]) => {
+			.stub(log, "getReachablePeers")
+			.callsFake(async () => {
 				if (subscribers.callCount === 1) {
 					subscribersStarted.resolve();
 					await releaseSubscribers.promise;
-					return [];
+					return new Set();
 				}
-				return originalGetSubscribers(...args);
+				return originalGetSubscribers();
 			});
 		const planner = sinon.stub().returns(new Map());
 		const originalBackbone = log._nativeBackbone;
@@ -3366,13 +3057,13 @@ describe("events", () => {
 
 	it("uses resident native owners for append full-replica candidates", async () => {
 		const { db, log } = await openDisconnectedLog(1);
-		const nativePlanner = log._nativeBackbone ?? log._nativeSharedLogState;
+		const nativePlanner = log._nativeBackbone ?? log._nativeRangePlanner;
 		expect(nativePlanner).to.exist;
 		const nativeCandidates = sinon
 			.stub(nativePlanner, "fullReplicaCandidatesFor")
 			.returns([]);
 		const indexCandidates = sinon
-			.stub(log, "getFullReplicaRepairCandidates")
+			.stub(log, "getRangeSummaries")
 			.rejects(new Error("replication index scan should not run"));
 
 		try {
@@ -3382,6 +3073,7 @@ describe("events", () => {
 				nativeCandidates.calledOnceWithExactly(
 					2,
 					session.peers[0].identity.publicKey.hashcode(),
+					true,
 				),
 			).to.be.true;
 			expect(indexCandidates.notCalled).to.be.true;
@@ -3415,7 +3107,7 @@ describe("events", () => {
 			).to.equal(1);
 		}
 
-		const originalNative = log._nativeBackbone ?? log._nativeSharedLogState;
+		const originalNative = log._nativeBackbone ?? log._nativeRangePlanner;
 		expect(originalNative).to.exist;
 		await db.close();
 		const reopened = await session.peers[0].open(db, {
@@ -3423,7 +3115,7 @@ describe("events", () => {
 		});
 		const reopenedLog = reopened.log as any;
 		const nativePlanner =
-			reopenedLog._nativeBackbone ?? reopenedLog._nativeSharedLogState;
+			reopenedLog._nativeBackbone ?? reopenedLog._nativeRangePlanner;
 		expect(nativePlanner).to.exist.and.not.equal(originalNative);
 		const selfHash = session.peers[0].identity.publicKey.hashcode();
 		const hydratedCandidates = nativePlanner.fullReplicaCandidatesFor(
@@ -3441,12 +3133,13 @@ describe("events", () => {
 			"fullReplicaCandidatesFor",
 		);
 		const indexCandidates = sinon
-			.stub(reopenedLog, "getFullReplicaRepairCandidates")
+			.stub(reopenedLog, "getRangeSummaries")
 			.rejects(new Error("replication index scan should not run after reopen"));
 		try {
 			const { entry } = await reopened.add("native-append-hydrated-candidates");
 			expect(entry).to.exist;
-			expect(nativeCandidates.calledOnceWithExactly(2, selfHash)).to.be.true;
+			expect(nativeCandidates.calledOnceWithExactly(2, selfHash, true)).to.be
+				.true;
 			expect(indexCandidates.notCalled).to.be.true;
 		} finally {
 			nativeCandidates.restore();
@@ -3454,28 +3147,27 @@ describe("events", () => {
 		}
 	});
 
-	it("fences native append planning across its second await and reopen", async () => {
+	it("fences native append planning across its await and reopen", async () => {
 		const { db, log } = await openDisconnectedLog(1);
 		const { entry } = await db.add("native-append-planner-generation");
-		const candidatesStarted = pDefer<void>();
-		const releaseCandidates = pDefer<void>();
+		const contextStarted = pDefer<void>();
+		const releaseContext = pDefer<void>();
 		const originalBackbone = log._nativeBackbone;
 		const staleNativePlanner = {
 			planAppendForGid: sinon.stub(),
 		};
 		const canPlan = sinon.stub(log, "canPlanNativeHashGid").returns(true);
-		const context = sinon.stub(log, "createLeaderSelectionContext").resolves({
-			roleAge: 0,
-			selfHash: session.peers[0].identity.publicKey.hashcode(),
-			selfReplicating: false,
-			peerFilter: undefined,
-		});
-		const candidates = sinon
-			.stub(log, "getFullReplicaRepairCandidates")
+		const context = sinon
+			.stub(log, "createLeaderSelectionContext")
 			.callsFake(async () => {
-				candidatesStarted.resolve();
-				await releaseCandidates.promise;
-				return new Set<string>();
+				contextStarted.resolve();
+				await releaseContext.promise;
+				return {
+					roleAge: 0,
+					selfHash: session.peers[0].identity.publicKey.hashcode(),
+					selfReplicating: false,
+					peerFilter: undefined,
+				};
 			});
 		log._nativeBackbone = staleNativePlanner;
 		let restored = false;
@@ -3486,7 +3178,6 @@ describe("events", () => {
 			restored = true;
 			canPlan.restore();
 			context.restore();
-			candidates.restore();
 			if (log._nativeBackbone === staleNativePlanner) {
 				log._nativeBackbone = originalBackbone;
 			}
@@ -3494,7 +3185,7 @@ describe("events", () => {
 
 		try {
 			const planning = log.planNativeAppendEntry(entry, 1, false);
-			await candidatesStarted.promise;
+			await contextStarted.promise;
 			restoreAdmissionStubs();
 
 			log.poisonReplicationOwnership(new Error("forced ownership poison"));
@@ -3503,13 +3194,13 @@ describe("events", () => {
 				args: { replicate: false, timeUntilRoleMaturity: 0 },
 			});
 
-			releaseCandidates.resolve();
+			releaseContext.resolve();
 			await expect(planning).to.be.rejectedWith(
 				"Replication ownership lifecycle is no longer active",
 			);
 			expect(staleNativePlanner.planAppendForGid.called).to.be.false;
 		} finally {
-			releaseCandidates.resolve();
+			releaseContext.resolve();
 			restoreAdmissionStubs();
 			log._replicationRangeMutationFailure = undefined;
 		}
@@ -3618,10 +3309,8 @@ describe("events", () => {
 		const iterateStarted = pDefer<void>();
 		const releaseIterate = pDefer<void>();
 		const originalBackbone = log._nativeBackbone;
-		const originalNativeState = log._nativeSharedLogState;
 		log._nativeBackbone = undefined;
-		log._nativeSharedLogState = undefined;
-		let nativeStateRestored = false;
+		let backboneRestored = false;
 		const coordinateIndex = log.entryCoordinatesIndex;
 		const iterate = sinon.stub(coordinateIndex, "iterate").returns({
 			all: async () => {
@@ -3636,8 +3325,7 @@ describe("events", () => {
 			await iterateStarted.promise;
 			iterate.restore();
 			log._nativeBackbone = originalBackbone;
-			log._nativeSharedLogState = originalNativeState;
-			nativeStateRestored = true;
+			backboneRestored = true;
 
 			log.poisonReplicationOwnership(new Error("forced ownership poison"));
 			await db.close();
@@ -3667,74 +3355,7 @@ describe("events", () => {
 			if ((iterate as any).wrappedMethod) {
 				iterate.restore();
 			}
-			if (!nativeStateRestored) {
-				log._nativeBackbone = originalBackbone;
-				log._nativeSharedLogState = originalNativeState;
-			}
-			log._replicationRangeMutationFailure = undefined;
-		}
-	});
-
-	it("fences a blocked repair runner from poison and reopened frontier state", async () => {
-		const { db, log } = await openDisconnectedLog(1);
-		const firstSendStarted = pDefer<void>();
-		const secondSendStarted = pDefer<void>();
-		const releaseFirstSend = pDefer<void>();
-		const sentBatches: string[][] = [];
-		const send = sinon
-			.stub(log, "sendMaybeMissingEntriesNow")
-			.callsFake(async (...args: unknown[]) => {
-				const entries = args[1] as Map<string, unknown>;
-				sentBatches.push([...entries.keys()]);
-				if (sentBatches.length === 1) {
-					firstSendStarted.resolve();
-					await releaseFirstSend.promise;
-				} else {
-					secondSendStarted.resolve();
-				}
-			});
-
-		try {
-			log.queueRepairFrontierEntries(
-				"churn",
-				"target",
-				new Map([["old", { hash: "old" }]]),
-			);
-			log.ensureRepairFrontierRunner("churn", "target", [0, 5]);
-			await firstSendStarted.promise;
-
-			const oldRepairLifecycle =
-				log._instanceLifecycle?.ownershipLifecycleController;
-			log.poisonReplicationOwnership(new Error("forced ownership poison"));
-			expect(oldRepairLifecycle.signal.aborted).to.be.true;
-			expect(log._repairRetryTimers.size).to.equal(0);
-
-			await db.close();
-			await session.peers[0].open(db, {
-				args: { replicate: false, timeUntilRoleMaturity: 0 },
-			});
-			log.queueRepairFrontierEntries(
-				"churn",
-				"target",
-				new Map([["new", { hash: "new" }]]),
-			);
-
-			releaseFirstSend.resolve();
-			await delay(30);
-			expect(sentBatches).to.deep.equal([["old"]]);
-			expect(log._repairRetryTimers.size).to.equal(0);
-			expect([
-				...(log._repairFrontierByMode.get("churn")?.get("target")?.keys() ??
-					[]),
-			]).to.deep.equal(["new"]);
-
-			log.ensureRepairFrontierRunner("churn", "target", [0, 1_000]);
-			await secondSendStarted.promise;
-			expect(sentBatches).to.deep.equal([["old"], ["new"]]);
-		} finally {
-			releaseFirstSend.resolve();
-			log.poisonReplicationOwnership(new Error("test cleanup"));
-			send.restore();
+			if (!backboneRestored) log._nativeBackbone = originalBackbone;
 			log._replicationRangeMutationFailure = undefined;
 		}
 	});
@@ -3814,65 +3435,35 @@ describe("events", () => {
 		}
 	});
 
-	it("aborts an in-flight TS repair fallback send when ownership is poisoned", async () => {
+	it("stops a repair when ownership is poisoned", async () => {
 		const { db, log } = await openDisconnectedLog(1);
 		const { entry } = await db.add(uuid(), { meta: { next: [] } });
-		const sendStarted = pDefer<void>();
-		const releaseSend = pDefer<void>();
-		const abortError = new Error("repair fallback send aborted");
-		let capturedSignal: AbortSignal | undefined;
-		const originalSend = log.rpc.send.bind(log.rpc);
-		const send = sinon.stub(log.rpc, "send").callsFake((async (
-			message: unknown,
-			options?: { signal?: AbortSignal },
+		const repair = log._repair;
+		repair.deps.isReady = () => true;
+		repair.deps.ask = async () => Uint8Array.of(MISSING);
+		const signals: AbortSignal[] = [];
+		repair.deps.send = async (
+			_peer: string,
+			_hashes: string[],
+			signal: AbortSignal,
 		) => {
-			if (!(message instanceof ExchangeHeadsMessage)) {
-				return originalSend(message, options);
-			}
-			capturedSignal = options?.signal;
-			sendStarted.resolve();
-			if (!capturedSignal) {
-				await releaseSend.promise;
-				return;
-			}
-			await new Promise<void>((_resolve, reject) => {
-				const rejectForAbort = () => reject(abortError);
-				if (capturedSignal?.aborted) {
-					rejectForAbort();
-				} else {
-					capturedSignal?.addEventListener("abort", rejectForAbort, {
-						once: true,
-					});
-				}
-			});
-		}) as any);
-		const ownershipLifecycleController =
-			log._instanceLifecycle?.ownershipLifecycleController;
+			signals.push(signal);
+		};
 
-		try {
-			const sending = log.sendRepairEntriesWithTransport(
-				"target",
-				new Map([[entry.hash, { hash: entry.hash }]]),
-				"simple",
-				{
-					bypassKnownPeers: true,
-					bypassRecentKnownPeers: true,
-					isStillCurrent: () =>
-						log.isRepairLifecycleActive(ownershipLifecycleController),
-					signal: ownershipLifecycleController.signal,
-				},
-			);
-			await sendStarted.promise;
-			expect(capturedSignal).to.equal(ownershipLifecycleController.signal);
+		repair.offer("target", [{ hash: entry.hash, key: 1n }]);
+		await waitForResolved(() => expect(signals).to.have.length(1));
+		expect(signals[0]!.aborted).to.be.false;
+		log.poisonReplicationOwnership(new Error("forced ownership poison"));
+		expect(signals[0]!.aborted).to.be.true;
+		repair.offer("target", [{ hash: entry.hash, key: 1n }]);
+		expect(repair.peers.size).to.equal(0);
 
-			log.poisonReplicationOwnership(new Error("forced ownership poison"));
-			await expect(sending).to.be.rejectedWith(abortError.message);
-			expect(send.callCount).to.equal(1);
-		} finally {
-			releaseSend.resolve();
-			send.restore();
-			log._replicationRangeMutationFailure = undefined;
-		}
+		await db.close();
+		await session.peers[0].open(db, {
+			args: { replicate: false, timeUntilRoleMaturity: 0 },
+		});
+		expect(log._repair).to.not.equal(repair);
+		log._replicationRangeMutationFailure = undefined;
 	});
 
 	it("fences a blocked replication-change callback from reopened state", async () => {
@@ -3911,25 +3502,17 @@ describe("events", () => {
 				args: { replicate: false, timeUntilRoleMaturity: 0 },
 			});
 			const freshCheckedPrune = log._checkedPrune;
-			const freshRecentRepairDispatch = log._recentRepairDispatch;
+			const freshRepair = log._repair;
 			const freshRepairTimers = log._repairRetryTimers;
-			const freshGidHistory = log._gidPeersHistory;
-			const freshFrontier = log._repairFrontierByMode;
 
 			releaseTrim.resolve();
 			expect(await changing).to.equal(false);
 			await delay(275);
 			expect(log._checkedPrune).to.equal(freshCheckedPrune);
-			expect(log._recentRepairDispatch).to.equal(freshRecentRepairDispatch);
+			expect(log._repair).to.equal(freshRepair);
+			expect(freshRepair.peers.size).to.equal(0);
 			expect(log._repairRetryTimers).to.equal(freshRepairTimers);
-			expect(log._gidPeersHistory).to.equal(freshGidHistory);
-			expect(log._repairFrontierByMode).to.equal(freshFrontier);
-			expect(freshRecentRepairDispatch.size).to.equal(0);
 			expect(freshRepairTimers.size).to.equal(0);
-			expect(freshGidHistory.size).to.equal(0);
-			for (const targets of freshFrontier.values()) {
-				expect(targets.size).to.equal(0);
-			}
 		} finally {
 			releaseTrim.resolve();
 			trim.restore();
@@ -4747,7 +4330,7 @@ describe("events", () => {
 			}
 			return originalDel(query, options);
 		}) as any);
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 		const leaves: string[] = [];
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
@@ -4806,14 +4389,11 @@ describe("events", () => {
 				expect(log._replicatorJoinEmitted.has(remoteHash)).to.be.true;
 			});
 
-			const gid = "reconnected-generation";
 			log._peerSyncCapabilities.set(remoteHash, 7);
-			log._gidPeersHistory.set(gid, new Set([remoteHash]));
 
 			expect(log._peerSyncCapabilities.get(remoteHash)).to.equal(7);
 			expect(log._liveness._replicatorLastActivityAt.has(remoteHash)).to.be
 				.true;
-			expect(log._gidPeersHistory.get(gid)?.has(remoteHash)).to.be.true;
 			expect(log._peerSessions.isReplicationInfoBlocked(remoteHash)).to.be
 				.false;
 			expect(disconnected.calledOnceWith(remoteHash)).to.be.true;
@@ -4830,7 +4410,6 @@ describe("events", () => {
 			expect(log._peerSyncCapabilities.has(remoteHash)).to.be.false;
 			expect(log._liveness._replicatorLastActivityAt.has(remoteHash)).to.be
 				.false;
-			expect(log._gidPeersHistory.has(gid)).to.be.false;
 			expect(disconnected.callCount).to.equal(2);
 			expect(disconnected.alwaysCalledWith(remoteHash)).to.be.true;
 			expect(leaves).to.deep.equal([remoteHash]);
@@ -4892,7 +4471,7 @@ describe("events", () => {
 			log,
 			"scheduleReplicationInfoV2Recovery",
 		);
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 		const leaves: string[] = [];
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
@@ -4973,24 +4552,23 @@ describe("events", () => {
 
 		const cleanupStarted = pDefer<void>();
 		const releaseCleanup = pDefer<void>();
-		const originalDisconnect = log.syncronizer.onPeerDisconnected.bind(
-			log.syncronizer,
-		);
-		const disconnected = sinon
-			.stub(log.syncronizer, "onPeerDisconnected")
+		const originalDrain = log.drainPeerReceiveHandlers.bind(log);
+		const drain = sinon
+			.stub(log, "drainPeerReceiveHandlers")
 			.callsFake(async (...args: unknown[]) => {
-				const peerHash = args[0] as string;
-				cleanupStarted.resolve();
-				await releaseCleanup.promise;
-				return originalDisconnect(peerHash);
+				// The reconnect drains receives too, but only the removal blocks them.
+				if (log._peerSessions._receiveCleanupGateByPeer.has(remoteHash)) {
+					cleanupStarted.resolve();
+					await releaseCleanup.promise;
+				}
+				return originalDrain(args[0]);
 			});
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 		const leaves: string[] = [];
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
 		});
-		const gid = "stale-before-reconnect";
 		log._peerSyncCapabilities.set(remoteHash, 7);
-		log._gidPeersHistory.set(gid, new Set([remoteHash]));
 
 		try {
 			const unsubscribe = log._onUnsubscription({
@@ -5006,8 +4584,6 @@ describe("events", () => {
 				});
 			releaseBlocker.resolve();
 			await cleanupStarted.promise;
-			expect(log._peerSessions._receiveCleanupGateByPeer.has(remoteHash)).to.be
-				.true;
 			await db1.log.onMessage(new SyncCapabilitiesMessage(), {
 				from: remoteKey,
 			} as any);
@@ -5027,12 +4603,12 @@ describe("events", () => {
 			expect(db1.log.uniqueReplicators.has(remoteHash)).to.be.true;
 			expect(log._peerSyncCapabilities.get(remoteHash)).to.equal(1);
 			expect(log._openingSyncCapabilitiesByPeer.has(remoteHash)).to.be.false;
-			expect(log._gidPeersHistory.has(gid)).to.be.false;
 			expect(disconnected.calledOnceWith(remoteHash)).to.be.true;
 			expect(leaves).to.deep.equal([]);
 		} finally {
 			releaseBlocker.resolve();
 			releaseCleanup.resolve();
+			drain.restore();
 			disconnected.restore();
 		}
 	});

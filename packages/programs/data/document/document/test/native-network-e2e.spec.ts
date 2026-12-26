@@ -123,7 +123,10 @@ describe("native network e2e", function () {
 			};
 			expect(wireSync2.topicCount).to.equal(1);
 
-			const documentPutSpy = sinon.spy(documentsOf(target).index, "put");
+			const documentPutSpy = sinon.spy(
+				documentsOf(target).index,
+				"putManyWithContext",
+			);
 			const decoderSpy = sinon.spy(
 				documentsOf(target).index.valueEncoding,
 				"decoder",
@@ -140,8 +143,9 @@ describe("native network e2e", function () {
 			await documentsOf(source).put(
 				new Document({ id: "native-e2e-live-1to2", name: "live-1to2" }),
 			);
-			await documentsOf(target).put(
-				new Document({ id: "native-e2e-live-2to1", name: "live-2to1" }),
+			await documentsOf(target).putMany(
+				[new Document({ id: "native-e2e-live-2to1", name: "live-2to1" })],
+				{ unique: true },
 			);
 			await waitForResolved(
 				async () => {

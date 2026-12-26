@@ -11,6 +11,7 @@ import {
 import { toId } from "@peerbit/indexer-interface";
 import { create as createSQLiteIndices } from "@peerbit/indexer-sqlite3";
 import {
+	type Entry,
 	EntryType,
 	LamportClock,
 	ShallowEntry,
@@ -47,6 +48,11 @@ import {
 	ReplicationInfoV2AppliedMessage,
 	RequestReplicationInfoV2AppliedMessage,
 } from "../src/replication.js";
+import type { ExpectedConfirmation } from "../src/sync/expected-confirmations.js";
+import {
+	ConfirmEntriesMessage,
+	RequestPersistedEntriesV1,
+} from "../src/sync/messages.js";
 import { PersistedReceiptBatcher } from "../src/sync/persisted-receipt-batcher.js";
 import {
 	GROUPED_ROOT_FRAME,
@@ -58,11 +64,6 @@ import {
 	PERSISTED_TRANSFER_FRAME,
 	PersistedTransferReceives,
 } from "../src/sync/persisted-transfer-receives.js";
-import {
-	ConfirmEntriesMessage,
-	RequestEntryInventoryV1,
-	RequestPersistedEntriesV1,
-} from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/index.js";
 
 describe("append delivery options — persisted receipts", function () {
@@ -245,6 +246,33 @@ describe("append delivery options — persisted receipts", function () {
 			storage.restore();
 			wait.restore();
 		}
+	});
+
+	it("waits for the chunks of a large transfer and keeps nothing of them", async () => {
+		const { writer, receiver } = await openPair(true);
+		await waitForPersistedCapability(writer, receiver);
+		const log = writer.log as any;
+		const entries: Entry<any>[] = [];
+		for (let i = 0; i < 600; i++) {
+			const { entry } = await writer.add(String(i), {
+				target: "none",
+				meta: { next: [] },
+			});
+			entries.push(entry);
+		}
+		const waits = sinon.spy(log, "waitForPersistedTransferAdmission");
+		await writer.log.deliverPersistedEntries(entries, {
+			target: "replicators",
+			delivery: { reliability: "persisted", minAcks: 1 },
+		});
+		// A slow machine can need more time for a chunk than one wait lasts.
+		expect(waits.callCount).to.be.greaterThanOrEqual(3);
+		expect(await Promise.all(waits.returnValues)).to.include(true);
+		const received = await receiver.log.log.hasMany(
+			entries.map(({ hash }) => hash),
+		);
+		expect(received.size).to.equal(entries.length);
+		expect(log._expectedConfirmations.size).to.equal(0);
 	});
 
 	it("exposes capability stages and wakes when the current session becomes capable", async () => {
@@ -3713,19 +3741,19 @@ describe("append delivery options — persisted receipts", function () {
 		const nativePlan = sinon
 			.stub(log, "planNativeAppendFacts")
 			.resolves(undefined);
-		const plan = sinon.stub(log, "planEntryLeaders");
-		plan.resolves({
-			coordinates: [1],
-			leaders: initialLeaders,
-			isLeader: true,
-		});
+		const planAppendEntries = log.planAppendEntries.bind(log);
+		const plan = sinon
+			.stub(log, "planAppendEntries")
+			.callsFake(async (...args: any[]) =>
+				(await planAppendEntries(...args)).map((plan: object) => ({
+					...plan,
+					leaders: initialLeaders,
+				})),
+			);
 		const extras = sinon
 			.stub(log, "collectDeferredAppendBackfillExtras")
 			.callsFake(async () => ({
-				assignmentExtraLeaders: new Map([
-					[fullReplicaExtra, { intersecting: true }],
-				]),
-				deliveryExtraTargets: new Set([crossGidExtra]),
+				extraTargets: new Set([fullReplicaExtra, crossGidExtra]),
 				extrasOwnershipRevision:
 					log._instanceLifecycle._receiveOwnershipRevision,
 			}));
@@ -3738,9 +3766,7 @@ describe("append delivery options — persisted receipts", function () {
 				);
 			});
 		const optimisticDelivery = sinon.spy(log, "_appendDeliverToReplicators");
-		const repairEntry = sinon.spy(log, "createEntryReplicatedForRepair");
 		const backfill = sinon.stub(log, "queueAppendBackfill");
-		backfill.onFirstCall().throws(new Error("one backfill target failed"));
 		const lifecycle = log.captureReplicationOwnershipLifecycle();
 
 		try {
@@ -3776,20 +3802,8 @@ describe("append delivery options — persisted receipts", function () {
 			expect(
 				backfill.getCalls().some((call) => call.args[0] === "stale-leader-b"),
 			).to.equal(false);
-			const repairLeaders = repairEntry.lastCall.args[0].leaders as Map<
-				string,
-				unknown
-			>;
-			expect([...repairLeaders.keys()]).to.have.members([
-				selfHash,
-				...freshlyPlannedLeaders,
-				fullReplicaExtra,
-			]);
-			expect(repairLeaders.has(crossGidExtra)).to.equal(false);
-			expect(repairLeaders.has("stale-leader-b")).to.equal(false);
 		} finally {
 			backfill.restore();
-			repairEntry.restore();
 			optimisticDelivery.restore();
 			settle.restore();
 			extras.restore();
@@ -3808,7 +3822,7 @@ describe("append delivery options — persisted receipts", function () {
 		const selfHash = writer.node.identity.publicKey.hashcode();
 		const lifecycle = log.captureReplicationOwnershipLifecycle();
 		const fullReplicas = sinon
-			.stub(log, "getNativeFullReplicaDeliveryCandidates")
+			.stub(log, "getFullReplicaCandidates")
 			.resolves(new Set([selfHash, "full-replica"]));
 		const references = sinon
 			.stub(log, "_mergeLeadersFromGidReferences")
@@ -3827,16 +3841,15 @@ describe("append delivery options — persisted receipts", function () {
 			lifecycle,
 		);
 
-		expect([...extras.assignmentExtraLeaders.keys()]).to.deep.equal([
+		extras.extraTargets.delete(selfHash);
+		expect([...extras.extraTargets]).to.deep.equal([
 			"full-replica",
-		]);
-		expect([...extras.deliveryExtraTargets]).to.deep.equal([
 			"cross-gid-leader",
 		]);
 		expect(extras.extrasOwnershipRevision).to.equal(
 			log._instanceLifecycle._receiveOwnershipRevision,
 		);
-		expect(fullReplicas.calledOnceWith(2, selfHash)).to.equal(true);
+		expect(fullReplicas.calledOnceWithExactly(2)).to.equal(true);
 		expect(references.called).to.equal(true);
 		expect(references.lastCall.args[4]).to.deep.equal({
 			freshLeaderPlan: true,
@@ -3897,13 +3910,8 @@ describe("append delivery options — persisted receipts", function () {
 		const staleLifecycle = log.captureReplicationOwnershipLifecycle();
 
 		log.startRepairLifecycle();
-		log.queueAppendBackfill(
-			"stale-target",
-			{ hash: "stale-entry" },
-			staleLifecycle,
-		);
-
-		expect(log._appendBackfillPendingByTarget.size).to.equal(0);
+		log.queueAppendBackfill("stale-target", entry, staleLifecycle);
+		expect(log._repair.peers.size).to.equal(0);
 
 		const currentLifecycle = log.captureReplicationOwnershipLifecycle();
 		const staleOwnershipRevision =
@@ -3915,25 +3923,18 @@ describe("append delivery options — persisted receipts", function () {
 		log.queuePersistedAppendBackfill(
 			{
 				entry,
-				coordinates: [1],
-				assignmentExtraLeaders: new Map([
-					["stale-full-replica", { intersecting: true }],
-				]),
-				deliveryExtraTargets: new Set(["stale-cross-gid"]),
+				extraTargets: new Set(["stale-extra"]),
 				extrasOwnershipRevision: staleOwnershipRevision,
 			},
 			new Map([
 				[writer.node.identity.publicKey.hashcode(), { intersecting: true }],
 				["fresh-base-leader", { intersecting: true }],
 			]),
-			1,
 			currentLifecycle,
 			currentOwnershipRevision,
 		);
 
 		expect(backfill.calledOnceWith("fresh-base-leader")).to.equal(true);
-		expect(backfill.neverCalledWith("stale-full-replica")).to.equal(true);
-		expect(backfill.neverCalledWith("stale-cross-gid")).to.equal(true);
 	});
 
 	it("receipts a durable native receiver from its authoritative resident coordinates", async () => {
@@ -4382,113 +4383,6 @@ describe("append delivery options — persisted receipts", function () {
 		});
 	}
 
-	it("hands an inventory slot to a concurrent receipt without a retry or repair", async () => {
-		const { writer, receiver } = await openPair(true);
-		await waitForPersistedCapability(writer, receiver);
-		const log = writer.log as any;
-		const remote = receiver.log as any;
-		log._entryInventoryRecovery.close();
-		sinon.stub(log, "dispatchMaybeMissingEntries");
-		const add = (value: string) =>
-			writer.add(value, { target: "none", meta: { next: [] } });
-		const { entry: a } = await add("held-receipt");
-		const { entry: b } = await add("contended-receipt");
-		await receiver.log.join([a, b]);
-		await waitForResolved(() =>
-			expect(remote.log.entryIndex.captureMutationGeneration()).to.not.equal(
-				undefined,
-			),
-		);
-
-		// Hold an unrelated inventory read and A's receipt. Neither can
-		// supply evidence for B, which needs its own durability barrier.
-		const absent = (await calculateRawCid(randomBytes(32))).cid;
-		const first = pDefer<void>();
-		const inventory = pDefer<void>();
-		const gates = new Map([
-			[a.hash, first],
-			[absent, inventory],
-		]);
-		const blocks = remote.remoteBlocks.localStore;
-		const read = blocks.hasMany.bind(blocks);
-		sinon.stub(blocks, "hasMany").callsFake(async (value) => {
-			const hashes = value as string[];
-			const gate = hashes.length === 1 && gates.get(hashes[0]!);
-			if (gate) {
-				const result = await read(hashes);
-				gates.delete(hashes[0]!);
-				await gate.promise;
-				return result;
-			}
-			return read(hashes);
-		});
-		const storage = remote.resolvePersistedReceiptStorage();
-		sinon.stub(remote, "resolvePersistedReceiptStorage").returns(storage);
-		const barrier = sinon.spy(storage.block, "barrier");
-		const push = sinon.spy(log, "pushEntryHashes");
-		const handle = remote.handleRequestPersistedEntriesV1.bind(remote);
-		const arrivals: number[] = [];
-		sinon
-			.stub(remote, "handleRequestPersistedEntriesV1")
-			.callsFake((...args: any[]) => {
-				const result = handle(...args);
-				if (args[0].hashes.includes(b.hash)) {
-					arrivals.push(remote._persistedReceiptRequestsInFlightTotal);
-					inventory.resolve();
-				}
-				return result;
-			});
-
-		const expectedReceiverSession = remote.ownTransportSession();
-		const ask = (
-			request: RequestEntryInventoryV1 | RequestPersistedEntriesV1,
-		) =>
-			writer.log.rpc.request(request, {
-				mode: new SilentDelivery({
-					to: [receiver.node.identity.publicKey],
-					redundancy: 1,
-				}),
-				amount: 1,
-				timeout: 10_000,
-			});
-		const held = ask(
-			new RequestPersistedEntriesV1({
-				expectedReceiverSession,
-				hashes: [a.hash],
-			}),
-		);
-		const page = ask(
-			new RequestEntryInventoryV1({
-				expectedReceiverSession,
-				hashes: [absent],
-			}),
-		);
-		const drain = Promise.allSettled([held, page]);
-		try {
-			await waitForResolved(() => expect(gates.size).to.equal(0));
-			expect(remote._persistedReceiptRequestsInFlightTotal).to.equal(2);
-			// Probe the pre-joined entry through the real sender settlement loop.
-			await log.settlePersistedDelivery(planningRecords(log, [b]), 2, {
-				reliability: "persisted",
-				minAcks: 1,
-			});
-			expect(arrivals).to.deep.equal([2]);
-			expect(barrier.calledOnce).to.equal(true);
-			expect(push.notCalled).to.equal(true);
-			expect(
-				((await page)[0]!.response as ConfirmEntriesMessage).hashes,
-			).to.deep.equal([]);
-		} finally {
-			inventory.resolve();
-			first.resolve();
-			await drain;
-		}
-		expect(
-			((await held)[0]!.response as ConfirmEntriesMessage).hashes,
-		).to.deep.equal([a.hash]);
-		expect(remote._persistedReceiptRequestsInFlightTotal).to.equal(0);
-	});
-
 	it("reissues an idempotent receipt after the first durable response is lost", async () => {
 		const { writer, receiver } = await openPair(true);
 		await waitForPersistedCapability(writer, receiver);
@@ -4668,8 +4562,11 @@ describe("append delivery options — persisted receipts", function () {
 			expect(initialHashes).to.deep.equal(firstChunk);
 			expect(repairHashes).to.deep.equal([result.entries[256]!.hash]);
 			expect(
-				waitForAdmission.getCalls().map((call) => call.args[1]),
+				waitForAdmission
+					.getCalls()
+					.map((call) => [...(call.args[1] as ExpectedConfirmation).missing]),
 			).to.deep.equal([firstChunk, [result.entries[256]!.hash]]);
+			expect(log._expectedConfirmations.size).to.equal(0);
 			expect(
 				request.getCalls().map((call) => call.args[0].hashes),
 			).to.deep.equal([firstChunk, [result.entries[256]!.hash]]);
@@ -7911,7 +7808,7 @@ describe("append delivery options — persisted receipts", function () {
 		}
 	});
 
-	it("hashes self once and validates aligned final leaders for a persisted batch", async () => {
+	it("validates aligned final leaders for a persisted batch", async () => {
 		session = await TestSession.disconnected(1);
 		const writer = await session.peers[0].open(new EventStore<string, any>());
 		const result = await writer.addMany(
@@ -7973,10 +7870,8 @@ describe("append delivery options — persisted receipts", function () {
 					},
 				];
 			});
-		const selfHashcode = sinon.spy(writer.node.identity.publicKey, "hashcode");
 
 		try {
-			selfHashcode.resetHistory();
 			await log.deliverPersistedEntries(entries, {
 				target: "replicators",
 				delivery: {
@@ -7986,7 +7881,6 @@ describe("append delivery options — persisted receipts", function () {
 				},
 			});
 			expect(planLeaders.callCount).equal(2);
-			expect(selfHashcode.callCount).equal(1);
 			expect(events[0]).equal("plan");
 			expect(events.at(-1)).equal("plan");
 			expect(events.slice(1, -1)).to.have.members([
@@ -7994,7 +7888,6 @@ describe("append delivery options — persisted receipts", function () {
 				"receipt:second-durable-peer",
 			]);
 		} finally {
-			selfHashcode.restore();
 			request.restore();
 			send.restore();
 			waitForAdmission.restore();

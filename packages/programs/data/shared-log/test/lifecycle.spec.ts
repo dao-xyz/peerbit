@@ -6,35 +6,13 @@ import { delay, waitForResolved } from "@peerbit/time";
 import { expect } from "chai";
 import pDefer from "p-defer";
 import sinon from "sinon";
-import { ExchangeHeadsMessage } from "../src/exchange-heads.js";
-import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
 import {
 	AllReplicatingSegmentsMessage,
-	ReplicationPingMessage,
 	RequestReplicationInfoMessage,
 	ResponseRoleMessage,
 } from "../src/replication.js";
-import type { RepairSession } from "../src/sync/index.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
-import { ResponseMaybeSync, SimpleSyncronizer } from "../src/sync/simple.js";
+import { MISSING, OfferEntries } from "../src/sync/repair.js";
 import { EventStore } from "./utils/stores/index.js";
-
-const boundedDispatchStage = async <T>(work: Promise<T>, label: string) => {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-		return await Promise.race([
-			work,
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() => reject(new Error(`${label} exceeded 3000ms`)),
-					3_000,
-				);
-			}),
-		]);
-	} finally {
-		clearTimeout(timer);
-	}
-};
 
 describe("lifecycle", () => {
 	let session: TestSession;
@@ -58,101 +36,6 @@ describe("lifecycle", () => {
 			expect(stopEntryCoordinatesIndex.called).to.be.true;
 			expect(stopReplicationIndex.called).to.be.true;
 			expect(closeLog.called).to.be.true;
-		});
-
-		it("starts a reopened warmup independently of a blocked old send", async () => {
-			session = await TestSession.connected(1);
-			const db = await session.peers[0].open(new EventStore());
-			const sharedLog = db.log as any;
-			let releaseOldSimple: (() => void) | undefined;
-			let markOldSimpleStarted!: () => void;
-			const oldSimpleStarted = new Promise<void>((resolve) => {
-				markOldSimpleStarted = resolve;
-			});
-			let activeSimpleSends = 0;
-			let maxActiveSimpleSends = 0;
-			const simpleEntryBatches: string[][] = [];
-			const send = sinon
-				.stub(sharedLog, "sendRepairEntriesWithTransport")
-				.callsFake(async (...args: unknown[]) => {
-					if (args[2] !== "simple") {
-						return;
-					}
-					activeSimpleSends += 1;
-					maxActiveSimpleSends = Math.max(
-						maxActiveSimpleSends,
-						activeSimpleSends,
-					);
-					simpleEntryBatches.push([
-						...(args[1] as Map<string, unknown>).keys(),
-					]);
-					try {
-						if (simpleEntryBatches.length === 1) {
-							markOldSimpleStarted();
-							await new Promise<void>((resolve) => {
-								releaseOldSimple = resolve;
-							});
-						}
-					} finally {
-						activeSimpleSends -= 1;
-					}
-				});
-
-			try {
-				sharedLog.dispatchMaybeMissingEntries(
-					"target",
-					new Map([["old", { hash: "old" }]]),
-					{
-						bypassRecentDedupe: true,
-						mode: "join-warmup",
-						retryScheduleMs: [0, 1],
-					},
-				);
-				await oldSimpleStarted;
-				const runningState =
-					sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target");
-				const oldGeneration = runningState.session;
-
-				sharedLog.poisonReplicationOwnership(
-					new Error("forced ownership poison"),
-				);
-				await db.close();
-				expect(
-					sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target"),
-				).to.equal(runningState);
-				await session.peers[0].open(db);
-				expect(sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target"))
-					.to.be.undefined;
-
-				sharedLog.dispatchMaybeMissingEntries(
-					"target",
-					new Map([["new", { hash: "new" }]]),
-					{
-						bypassRecentDedupe: true,
-						mode: "join-warmup",
-						retryScheduleMs: [0, 1],
-					},
-				);
-				await waitForResolved(() =>
-					expect(simpleEntryBatches).to.deep.equal([["old"], ["new"]]),
-				);
-				const reopenedState =
-					sharedLog.joinWarmup._joinWarmupSendStateByTarget.get("target");
-				expect(reopenedState.session).to.not.equal(oldGeneration);
-				expect(
-					sharedLog.joinWarmup._warmupSessionsByTarget.get("target"),
-				).to.equal(reopenedState.session);
-				expect(maxActiveSimpleSends).to.equal(2);
-
-				expect(releaseOldSimple).to.be.a("function");
-				releaseOldSimple!();
-				await delay(20);
-				expect(simpleEntryBatches).to.deep.equal([["old"], ["new"]]);
-			} finally {
-				releaseOldSimple?.();
-				await delay(300);
-				send.restore();
-			}
 		});
 
 		for (const target of [
@@ -294,56 +177,22 @@ describe("lifecycle", () => {
 	}
 
 	for (const operation of ["close", "drop"] as const) {
-		it(`${operation} prevents warmup work while subscription callbacks drain`, async () => {
+		it(`${operation} stops repairing before subscription callbacks drain`, async () => {
 			session = await TestSession.connected(1);
 			const db = await session.peers[0].open(new EventStore());
 			const sharedLog = db.log as any;
-			const target = "late-subscription-target";
-			const drainSubscriptionCallbacks = sinon
+			const repair = sharedLog._repair;
+			const drain = sinon
 				.stub(sharedLog, "drainSubscriptionChangeCallbacks")
 				.callsFake(async () => {
-					const generation = sharedLog.joinWarmup.ensureWarmupSession(target);
-					sharedLog.joinWarmup.scheduleJoinWarmupRetries(
-						target,
-						generation,
-						[60_000],
-						new Map([["late-entry", { hash: "late-entry" }]]),
-						false,
-					);
-					expect(
-						sharedLog.joinWarmup._warmupSessionsByTarget.get(target),
-					).to.equal(generation);
-					expect(
-						sharedLog.joinWarmup._joinWarmupRetryTimersByTarget.has(target),
-					).to.be.false;
-					expect(
-						sharedLog.joinWarmup._joinWarmupScheduledRetriesByTarget.has(
-							target,
-						),
-					).to.be.false;
+					repair.compare("late-subscription-target");
+					expect(repair.peers.size).to.equal(0);
 				});
-			const drainReceiveHandlers = sinon
-				.stub(sharedLog, "drainReceiveHandlers")
-				.callsFake(async () => {
-					expect(sharedLog.joinWarmup._warmupSessionsByTarget.has(target)).to.be
-						.false;
-					expect(
-						sharedLog.joinWarmup._joinWarmupRetryTimersByTarget.has(target),
-					).to.be.false;
-					expect(
-						sharedLog.joinWarmup._joinWarmupScheduledRetriesByTarget.has(
-							target,
-						),
-					).to.be.false;
-				});
-
 			try {
 				await db[operation]();
-				expect(drainSubscriptionCallbacks.calledOnce).to.be.true;
-				expect(drainReceiveHandlers.calledOnce).to.be.true;
+				expect(drain.calledOnce).to.be.true;
 			} finally {
-				drainSubscriptionCallbacks.restore();
-				drainReceiveHandlers.restore();
+				drain.restore();
 			}
 		});
 	}
@@ -476,307 +325,57 @@ describe("lifecycle", () => {
 		});
 	}
 
-	for (const rateless of [false, true]) {
-		for (const operation of ["close", "drop"] as const) {
-			it(`${operation} cancels ${rateless ? "rateless and nested simple" : "simple"} dispatch before draining a response receive`, async () => {
-				session = await TestSession.disconnected(1);
-				const db = await session.peers[0].open(new EventStore(), {
-					args: {
-						replicate: false,
-						setup: {
-							type: "u32",
-							domain: createReplicationDomainHash("u32"),
-							syncronizer: rateless
-								? RatelessIBLTSynchronizer
-								: SimpleSyncronizer,
-							name: "cancel-response-before-drain",
-						},
-					},
-				});
-				const sharedLog = db.log as any;
-				const synchronizer = sharedLog.syncronizer;
-				const simple = rateless ? synchronizer.simple : synchronizer;
-				const requester = (await Ed25519Keypair.create()).publicKey;
-				const requesterHash = requester.hashcode();
-				const { entry } = await db.add("response-cancellation", {
-					target: "none",
-				});
-				const entered = pDefer<void>();
-				const sendGate = pDefer<void>();
-				const physicalDrain = pDefer<void>();
-				let signal: AbortSignal | undefined;
-				let rejectedWith: unknown;
-				let receive: Promise<void> | undefined;
-				let terminating: Promise<boolean> | undefined;
-				let repeated: Promise<boolean> | undefined;
-				let settled = false;
-				const originalSend = sharedLog.rpc.send.bind(sharedLog.rpc);
-				const send = sinon
-					.stub(sharedLog.rpc, "send")
-					.callsFake((message: unknown, options: any) => {
-						if (!(message instanceof ExchangeHeadsMessage)) {
-							return originalSend(message, options);
-						}
-						expect(message.heads[0]!.entry.hash).to.equal(entry.hash);
-						signal = options.signal;
-						expect(signal).to.be.instanceOf(AbortSignal);
-						const abort = () => sendGate.reject(signal!.reason);
-						signal!.addEventListener("abort", abort, { once: true });
-						if (signal!.aborted) abort();
-						entered.resolve();
-						return sendGate.promise
-							.catch((error) => {
-								rejectedWith = error;
-								throw error;
-							})
-							.finally(async () => {
-								signal!.removeEventListener("abort", abort);
-								// Cancellation is not physical completion: a cooperative
-								// sender may still be settling its local cleanup.
-								await physicalDrain.promise;
-							});
-					});
-				const finalClose = sinon.spy(synchronizer, "close");
-				const reservation = simple.expectMaybeSyncResponse({
-					hashes: [entry.hash],
-					targets: [requesterHash],
-				});
-				expect(reservation).to.exist;
-				const ratelessDispatch = rateless
-					? synchronizer.captureRatelessDispatchLifecycle([requesterHash])
-					: undefined;
-				const errors: unknown[] = [];
-				try {
-					receive = sharedLog.onMessage(
-						new ResponseMaybeSync({ hashes: [entry.hash] }),
-						{ from: requester },
-					);
-					await boundedDispatchStage(
-						entered.promise,
-						"response shipment admission",
-					);
-					expect(sharedLog._activeReceiveHandlersByPeer.size).to.equal(1);
-					terminating = db[operation]().then((value) => {
-						settled = true;
-						return value;
-					});
-					await waitForResolved(() => expect(signal!.aborted).to.be.true, {
-						timeout: 1_000,
-					});
-					expect(rejectedWith).to.equal(signal!.reason);
-					expect(simple.syncDispatchLifecycleController.signal.aborted).to.be
-						.true;
-					if (ratelessDispatch) {
-						expect(ratelessDispatch.controller.signal.aborted).to.be.true;
-						expect(
-							ratelessDispatch.targets.get(requesterHash).controller.signal
-								.aborted,
-						).to.be.true;
-					}
-					expect(settled).to.be.false;
-					expect(finalClose.called).to.be.false;
-					expect(sharedLog.log.closed).to.be.false;
-					expect(sharedLog._activeReceiveHandlersByPeer.size).to.equal(1);
-					expect(simple.activeMaybeSyncResponseCount).to.equal(1);
-					const sendsBeforeLateWork = send.callCount;
-					synchronizer.beginClose();
-					await synchronizer.onMaybeMissingEntries({
-						entries: new Map([[entry.hash, { hash: entry.hash }]]),
-						targets: [requesterHash],
-					});
-					await simple.queueSync(["late-entry"], requester, {
-						skipCheck: true,
-					});
-					expect(send.callCount).to.equal(sendsBeforeLateWork);
-					expect(
-						simple.expectMaybeSyncResponse({
-							hashes: [entry.hash],
-							targets: [requesterHash],
-						}),
-					).to.be.undefined;
-					const lateRepair: RepairSession = synchronizer.startRepairSession({
-						entries: new Map([[entry.hash, { hash: entry.hash }]]),
-						targets: [requesterHash],
-					});
-					expect(
-						(await boundedDispatchStage(lateRepair.done, "rejected repair"))[0]
-							.completed,
-					).to.be.false;
-					expect(simple.repairSessions.size).to.equal(0);
-					repeated = db[operation]();
-					physicalDrain.resolve();
-					await boundedDispatchStage(
-						Promise.all([receive, terminating, repeated]),
-						"cancelled receive and terminal drain",
-					);
-					expect(finalClose.calledOnce).to.be.true;
-					expect(simple.activeMaybeSyncResponseCount).to.equal(0);
-					expect(sharedLog._activeReceiveHandlersByPeer.size).to.equal(0);
-					if (operation === "close") {
-						await session.peers[0].open(db);
-						const reopened = sharedLog.syncronizer;
-						expect(reopened).to.not.equal(synchronizer);
-						const reopenedSimple = reopened.simple ?? reopened;
-						expect(
-							reopenedSimple.syncDispatchLifecycleController.signal.aborted,
-						).to.be.false;
-						expect(reopenedSimple.closed).to.be.false;
-					}
-				} catch (error) {
-					errors.push(error);
-				} finally {
-					sendGate.resolve();
-					physicalDrain.resolve();
-					reservation?.release();
-					if (ratelessDispatch)
-						synchronizer.finishRatelessDispatchLifecycle(ratelessDispatch);
-					for (const pending of [receive, terminating, repeated]) {
-						if (pending)
-							try {
-								await boundedDispatchStage<void | boolean>(
-									pending,
-									"diagnostic gate cleanup",
-								);
-							} catch (error) {
-								errors.push(error);
-							}
-					}
-					send.restore();
-					finalClose.restore();
-				}
-				if (errors.length === 1) throw errors[0];
-				if (errors.length > 1)
-					throw new AggregateError(errors, "dispatch cancellation regression");
-			});
-		}
-		it(`${rateless ? "rateless" : "simple"} terminal admission retains no late target epochs`, async () => {
+	for (const operation of ["close", "drop"] as const) {
+		it(`${operation} cancels entries that are on their way to a peer`, async () => {
 			session = await TestSession.disconnected(1);
 			const db = await session.peers[0].open(new EventStore(), {
-				args: {
-					replicate: false,
-					setup: {
-						type: "u32",
-						domain: createReplicationDomainHash("u32"),
-						syncronizer: rateless
-							? RatelessIBLTSynchronizer
-							: SimpleSyncronizer,
-						name: "terminal-dispatch-epochs",
-					},
-				},
+				args: { replicate: false },
 			});
-			const synchronizer = (db.log as any).syncronizer;
-			const simple = rateless ? synchronizer.simple : synchronizer;
-			const entries = new Map([["late-hash", { hash: "late-hash" }]]);
-			for (const phase of ["admission", "closed"]) {
-				if (phase === "admission") synchronizer.beginClose();
-				else await boundedDispatchStage(db.close(), "final close");
-				const epochs = [...simple.syncDispatchTargetEpochs];
-				const epochCounter = simple.syncDispatchTargetEpochCounter;
-				for (let index = 0; index < 32; index++) {
-					const targets = [`${phase}-late-target-${index}`];
-					const repair: RepairSession = synchronizer.startRepairSession({
-						entries,
-						targets,
-					});
-					expect(
-						(await boundedDispatchStage(repair.done, "late repair"))[0]
-							.completed,
-					).to.be.false;
-					await boundedDispatchStage(
-						Promise.resolve(
-							synchronizer.onMaybeMissingEntries({ entries, targets }),
-						),
-						"late dispatch",
-					);
-					expect(
-						simple.expectMaybeSyncResponse({ hashes: ["late-hash"], targets }),
-					).to.be.undefined;
-				}
-				expect([...simple.syncDispatchTargetEpochs]).to.deep.equal(epochs);
-				expect(simple.syncDispatchTargetEpochCounter).to.equal(epochCounter);
-				expect(simple.syncDispatchRegistry.activeTargets.size).to.equal(0);
-				expect(simple.repairSessions.size).to.equal(0);
-			}
+			const repair = (db.log as any)._repair;
+			const sending = pDefer<AbortSignal>();
+			sinon.stub(repair.deps, "isReady").returns(true);
+			sinon.stub(repair.deps, "ask").resolves(Uint8Array.of(MISSING));
+			sinon
+				.stub(repair.deps, "present")
+				.callsFake(async (hashes) => new Set(hashes as string[]));
+			sinon.stub(repair.deps, "send").callsFake((...args) => {
+				sending.resolve(args[2] as AbortSignal);
+				return new Promise(() => {});
+			});
+			repair.offer("peer", [{ hash: "hash", key: 1n }]);
+			const signal = await sending.promise;
+			expect(signal.aborted).to.be.false;
+			await db[operation]();
+			expect(signal.aborted).to.be.true;
 		});
 	}
-
-	it("retains a failed early dispatch cancellation for an exact close retry", async () => {
-		session = await TestSession.disconnected(1);
-		const db = await session.peers[0].open(new EventStore());
-		const synchronizer = (db.log as any).syncronizer;
-		const failure = new Error("custom dispatch cancellation failed");
-		const cancel = sinon.stub(synchronizer, "beginClose").throws(failure);
-		const finalClose = sinon.spy(synchronizer, "close");
-		try {
-			await expect(db.close()).to.be.rejectedWith(failure.message);
-			expect(finalClose.called).to.be.false;
-			expect(db.log.log.closed).to.be.false;
-		} finally {
-			cancel.restore();
-		}
-		await db.close();
-		expect(finalClose.calledOnce).to.be.true;
-		finalClose.restore();
-	});
-
-	it("still closes a custom synchronizer without an early cancellation hook", async () => {
-		session = await TestSession.disconnected(1);
-		const db = await session.peers[0].open(new EventStore());
-		const synchronizer = (db.log as any).syncronizer;
-		// Existing custom implementations only expose the original final close.
-		const close = sinon.stub(synchronizer, "close").resolves();
-		const beginClose = synchronizer.beginClose;
-		synchronizer.beginClose = undefined;
-		try {
-			await db.close();
-			expect(close.calledOnce).to.be.true;
-		} finally {
-			synchronizer.beginClose = beginClose;
-			close.restore();
-			await synchronizer.close();
-		}
-	});
 
 	it("clears active receive leases across a drained close and default reopen", async () => {
 		// Relocated B12 pin: the unique `_activeReceiveHandlersByPeer` reopen
 		// assertion previously lived only inside a compatibility-9 test. The
-		// behavior is mode-independent — a receive handler parked inside the
-		// synchronizer holds its lease, close() drains it, and a reopened
-		// instance starts with zero active leases.
+		// behavior is mode-independent — a parked receive handler holds its lease,
+		// close() drains it, and a reopened instance starts with zero active leases.
 		session = await TestSession.connected(1);
 		const db = await session.peers[0].open(new EventStore());
 		const sharedLog = db.log as any;
-		const parkedMessage = new ReplicationPingMessage();
-		let markSynchronizerEntered!: () => void;
-		const synchronizerEntered = new Promise<void>((resolve) => {
-			markSynchronizerEntered = resolve;
+		const entered = pDefer<void>();
+		const gate = pDefer<void>();
+		sinon.stub(sharedLog._repair, "answer").callsFake(async () => {
+			entered.resolve();
+			await gate.promise;
 		});
-		let releaseSynchronizer!: () => void;
-		const synchronizerGate = new Promise<void>((resolve) => {
-			releaseSynchronizer = resolve;
-		});
-		const originalSynchronizerOnMessage = sharedLog.syncronizer.onMessage.bind(
-			sharedLog.syncronizer,
-		);
-		const synchronizer = sinon
-			.stub(sharedLog.syncronizer, "onMessage")
-			.callsFake(async (message: unknown, context: unknown) => {
-				if (message === parkedMessage) {
-					markSynchronizerEntered();
-					await synchronizerGate;
-					return true;
-				}
-				return originalSynchronizerOnMessage(message as any, context as any);
-			});
 		const requester = (await Ed25519Keypair.create()).publicKey;
 		let receive: Promise<unknown> | undefined;
 		let closing: Promise<unknown> | undefined;
 
 		try {
-			receive = sharedLog.onMessage(parkedMessage, {
-				from: requester,
-			} as any);
-			await synchronizerEntered;
+			receive = sharedLog.onMessage(
+				new OfferEntries({ keys: BigUint64Array.of(1n) }),
+				{
+					from: requester,
+				} as any,
+			);
+			await entered.promise;
 			expect(sharedLog._activeReceiveHandlersByPeer.size).to.equal(1);
 
 			let closeSettled = false;
@@ -789,16 +388,15 @@ describe("lifecycle", () => {
 			await delay(20);
 			expect(closeSettled).to.be.false;
 
-			releaseSynchronizer();
+			gate.resolve();
 			await Promise.all([receive, closing]);
 
 			await session.peers[0].open(db);
 			expect(sharedLog._activeReceiveHandlersByPeer.size).to.equal(0);
 		} finally {
-			releaseSynchronizer();
+			gate.resolve();
 			await receive?.catch(() => {});
 			await closing?.catch(() => {});
-			synchronizer.restore();
 		}
 	});
 
@@ -1067,147 +665,19 @@ describe("lifecycle", () => {
 			}
 		});
 
-		it("clears in flight info when leaving", async () => {
-			const store = new EventStore<string, any>();
+		it("forgets what it exchanged with a peer that leaves", async () => {
+			session = await TestSession.connected(2);
+			const db1 = await session.peers[0].open(new EventStore<string, any>());
+			const db2 = await session.peers[1].open(db1.clone());
+			await db1.log.waitForReplicator(session.peers[1].identity.publicKey);
 
-			session = await TestSession.connected(3);
-
-			const db1 = await session.peers[0].open(store.clone(), {
-				args: {
-					replicate: {
-						factor: 1,
-					},
-					replicas: {
-						min: 3,
-					},
-					setup: {
-						syncronizer: SimpleSyncronizer,
-						domain: createReplicationDomainHash("u32"),
-						type: "u32",
-						name: "u32-simple",
-					},
-				},
-			});
-			const db2 = await session.peers[1].open(store.clone(), {
-				args: {
-					replicate: {
-						factor: 1,
-					},
-					replicas: {
-						min: 3,
-					},
-					setup: {
-						syncronizer: SimpleSyncronizer,
-						domain: createReplicationDomainHash("u32"),
-						type: "u32",
-						name: "u32-simple",
-					},
-				},
-			});
-
-			await waitForResolved(async () => {
-				const subscribers =
-					await session.peers[0].services.pubsub.getSubscribers(
-						db1.log.rpc.topic,
-					);
-				expect((subscribers || []).map((x) => x.hashcode())).to.include(
-					session.peers[1].identity.publicKey.hashcode(),
-				);
-			});
-			await db1.log.waitForReplicator(session.peers[1].identity.publicKey, {
-				timeout: 15e3,
-				roleAge: 0,
-			});
-
-			const { entry } = await db1.add("hello!");
-
-			const db3 = await session.peers[2].open(store, {
-				args: {
-					replicate: {
-						factor: 1,
-					},
-					replicas: {
-						min: 3,
-					},
-					setup: {
-						syncronizer: SimpleSyncronizer,
-						domain: createReplicationDomainHash("u32"),
-						type: "u32",
-						name: "u32-simple",
-					},
-				},
-			});
-
-			await waitForResolved(async () => {
-				expect((await db3.log.getReplicators()).size).equal(3);
-			});
-
-			const sync = db3.log.syncronizer as SimpleSyncronizer<any>;
-			const db1Hash = db1.node.identity.publicKey.hashcode();
-			const db2Hash = db2.node.identity.publicKey.hashcode();
-			sync.syncInFlight.set(
-				db1Hash,
-				new Map([
-					[
-						entry.hash,
-						{
-							timestamp: Date.now(),
-						},
-					],
-				]),
-			);
-			sync.syncInFlightQueue.set(entry.hash, [db2.node.identity.publicKey]);
-			sync.syncInFlightQueueInverted.set(db2Hash, new Set([entry.hash]));
-
-			expect(sync.syncInFlight.has(db1Hash)).to.equal(true);
-			expect(sync.syncInFlightQueue.has(entry.hash)).to.equal(true);
-			expect(sync.syncInFlightQueueInverted.has(db2Hash)).to.equal(true);
-			await db1.close();
+			const forget = sinon.spy((db1.log as any)._repair, "forget");
 			await db2.close();
-			// Closing a remote log propagates through unsubscribe + replication updates.
-			// Under full-suite load this can take longer than the default wait timeout.
-			await waitForResolved(
-				async () => expect((await db3.log.getReplicators()).size).to.equal(1),
-				{ timeout: 30e3, delayInterval: 100 },
-			);
-			// Close/unsubscribe ordering can vary under full-suite load. Ensure we
-			// validate the cleanup behavior deterministically for the departed peers.
-			sync.onPeerDisconnected(db1Hash);
-			sync.onPeerDisconnected(db2Hash);
-
-			// Under suite-wide load there can be unrelated in-flight sync state from
-			// concurrent background exchanges. Assert that the departed peers are cleared.
 			await waitForResolved(
 				() =>
 					expect(
-						(db3.log.syncronizer as SimpleSyncronizer<any>).syncInFlight.has(
-							db1Hash,
-						),
-					).to.be.false,
-			);
-			await waitForResolved(
-				() =>
-					expect(
-						(db3.log.syncronizer as SimpleSyncronizer<any>).syncInFlight.has(
-							db2Hash,
-						),
-					).to.be.false,
-			);
-			await waitForResolved(
-				() =>
-					expect(
-						(db3.log.syncronizer as SimpleSyncronizer<any>)[
-							"syncInFlightQueue"
-						].has(entry.hash),
-					).to.be.false,
-			);
-			await waitForResolved(
-				() =>
-					expect(
-						(sync as SimpleSyncronizer<any>)["syncInFlightQueueInverted"].has(
-							db2Hash,
-						),
-					).to.be.false,
+						forget.calledWith(session.peers[1].identity.publicKey.hashcode()),
+					).to.be.true,
 			);
 		});
 	});

@@ -36,6 +36,7 @@ import {
 	NotStartedError as IndexNotStartedError,
 	Or,
 	Sort,
+	SortDirection,
 	StringMatch,
 	toId,
 } from "@peerbit/indexer-interface";
@@ -62,8 +63,10 @@ import {
 } from "@peerbit/log";
 import { logger as loggerFn } from "@peerbit/logger";
 import type {
+	NativeBackboneAppendDeliveryPlan,
 	NativeBackboneAppendResult,
 	NativeBackboneCoordinateFields,
+	NativeBackboneCoordinatePlan,
 	NativeBackboneRawReceiveGroupAssignmentPlan,
 	NativeBackboneRawReceiveGroupIndexPlan,
 	NativeBackboneRawReceiveGroupLeaderPlan,
@@ -94,10 +97,7 @@ import {
 } from "@peerbit/pubsub-interface";
 import { RPC, type RPCResponse, type RequestContext } from "@peerbit/rpc";
 import type {
-	AppendDeliveryPlan,
-	NativeAppendCoordinatePlan,
 	NativeReplicationRange,
-	SharedLogNativeState,
 	SharedLogRangePlanner,
 } from "@peerbit/shared-log-rust";
 import {
@@ -165,13 +165,13 @@ import {
 	RequestIPruneV2,
 	ResponseIPrune,
 	ResponseIPruneV2,
-	SYNC_CAPABILITY_ENTRY_INVENTORY,
 	SYNC_CAPABILITY_GROUPED_PERSISTED_ROOTS,
 	SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS,
 	SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS,
 	SYNC_CAPABILITY_PLAIN_ROOT_PAIRS,
 	SYNC_CAPABILITY_PLAIN_SINGLETONS,
 	SYNC_CAPABILITY_RAW_EXCHANGE_HEADS,
+	SYNC_CAPABILITY_REPAIR,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_DECODE,
@@ -180,7 +180,6 @@ import {
 	StashBackedRawExchangeHeadsMessage,
 	SyncCapabilitiesMessage,
 	collectRawExchangeHeadSendPlan,
-	createExactExchangeHeadsMessages,
 	combinePlainRootPairs,
 	createExchangeHeadsMessages,
 	createRawExchangeHeadsMessages,
@@ -210,13 +209,12 @@ import {
 	type NumberFromType,
 	type Numbers,
 	createNumbers,
+	digestToHashNumber,
 } from "./integers.js";
-import { JoinWarmupCoordinator, type WarmupSession } from "./join-warmup.js";
 import { LeaderPlanCache } from "./leader-plan-cache.js";
 import { TransportMessage } from "./message.js";
 import { NativeBackboneWriteThroughBlockStore } from "./native-write-through-block-store.js";
 import { type PeerSession, PeerSessionRegistry } from "./peer-session.js";
-import { PIDReplicationController } from "./pid.js";
 import {
 	type EntryReplicated,
 	EntryReplicatedU32,
@@ -228,7 +226,6 @@ import {
 	ReplicationRangeIndexableU32,
 	ReplicationRangeIndexableU64,
 	ReplicationRangeMessage,
-	appromixateCoverage,
 	calculateCoverage,
 	countCoveringRangesSameOwner,
 	createAssignedRangesQuery,
@@ -241,7 +238,6 @@ import {
 	isReplicationRangeMessage,
 	mergeRanges,
 	minimumWidthToCover,
-	shouldAssigneToRangeBoundary as shouldAssignToRangeBoundary,
 	toRebalance,
 } from "./ranges.js";
 import {
@@ -250,6 +246,7 @@ import {
 	withReceiveSignatureVerificationFacts as withSignatureVerificationFacts,
 } from "./receive-signature-verification.js";
 import { ReplicationAnnouncementCoordinator } from "./replication-announcement.js";
+import { ReplicationController } from "./replication-controller.js";
 import {
 	type ReplicationDomainHash,
 	createReplicationDomainHash,
@@ -316,12 +313,10 @@ import {
 	type AppendChain,
 	prepareAppendPredecessors,
 } from "./sync/append-predecessors.js";
-import { SyncReceiveAbortError } from "./sync/dispatch-lifecycle.js";
 import {
-	type EntryInventoryPass,
-	EntryInventoryRecovery,
-} from "./sync/entry-inventory-recovery.js";
-import { createSyncronizer } from "./sync/factory.js";
+	type ExpectedConfirmation,
+	ExpectedConfirmations,
+} from "./sync/expected-confirmations.js";
 import {
 	HISTORY_FRAME,
 	HistoryReceives,
@@ -329,12 +324,13 @@ import {
 } from "./sync/history-receive.js";
 import type {
 	SharedLogNativeWireSync,
-	SyncEntryCoordinates,
 	SyncOptions,
 	SyncProfileFn,
-	SynchronizerConstructor,
-	Syncronizer,
 } from "./sync/index.js";
+import {
+	ConfirmEntriesMessage,
+	RequestPersistedEntriesV1,
+} from "./sync/messages.js";
 import {
 	PERSISTED_DELIVERY_PROFILE_ENTRY_LIMIT,
 	createPersistedDeliveryProfile,
@@ -350,7 +346,6 @@ import {
 	type RootTransferLane,
 	checkPreparedRoots,
 } from "./sync/persisted-root-transfers.js";
-import { PersistedTransferHints } from "./sync/persisted-transfer-hints.js";
 import {
 	PERSISTED_TRANSFER_FRAME,
 	PersistedTransferReceives,
@@ -361,14 +356,13 @@ import {
 	syncProfileStart,
 } from "./sync/profile.js";
 import {
-	ConfirmEntriesMessage,
-	ENTRY_INVENTORY_PAGE_SIZE,
-	RECENT_KNOWN_EXCHANGE_HEAD_SUPPRESSION_MS,
-	RequestEntryInventoryV1,
-	RequestPersistedEntriesV1,
-	SYNC_MESSAGE_PRIORITY,
-	SimpleSyncronizer,
-} from "./sync/simple.js";
+	CompareBuckets,
+	type HeldEntry,
+	NO_ANSWER,
+	OfferEntries,
+	Repair,
+	RepairAnswer,
+} from "./sync/repair.js";
 import { groupByGid, tryGroupByGidSync } from "./utils.js";
 
 type SharedLogServicesWithFanout = {
@@ -799,7 +793,6 @@ export type CoordinatePersistBatchItem<R extends "u32" | "u64"> = {
 	replicas: number;
 	prev?: EntryReplicated<R>;
 	assignedToRangeBoundary?: boolean;
-	commitNative?: boolean;
 	commitNativeBackbone?: boolean;
 	hashNumber?: NumberFromType<R>;
 	prepared?: PreparedCoordinatePersistence<R>;
@@ -831,9 +824,6 @@ export type NativeBackboneCoordinateRollback<R extends "u32" | "u64"> = {
 	 */
 	settled?: boolean;
 };
-
-export type RepairDispatchEntry<R extends "u32" | "u64"> =
-	ResidentCoordinateEntry<R>;
 
 type PreparedLocalAppendCommit<R extends "u32" | "u64"> = {
 	hash: string;
@@ -873,11 +863,9 @@ type PersistedDeliveryPlanningRecord<T, R extends "u32" | "u64"> = Readonly<{
 	createFullPlanningSource?: () => Entry<T>;
 }>;
 
-type PersistedAppendBackfillSource<T, R extends "u32" | "u64"> = {
+type PersistedAppendBackfillSource<T> = {
 	entry: Entry<T>;
-	coordinates: NumberFromType<R>[];
-	assignmentExtraLeaders: LeaderMap;
-	deliveryExtraTargets: Set<string>;
+	extraTargets: Set<string>;
 	extrasOwnershipRevision?: number;
 };
 
@@ -1116,28 +1104,17 @@ type PreparedPayloadCommitOnlyResult<T, R extends "u32" | "u64"> = {
 	entry: Entry<T>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendCommit: PreparedLocalAppendCommit<R>;
 };
 
-type NativeAppendEntryPlan<R extends "u32" | "u64"> = {
+type AppendEntryPlan<R extends "u32" | "u64"> = {
 	coordinates: NumberFromType<R>[];
 	leaders?: LeaderMap;
 	isLeader: boolean;
 	assignedToRangeBoundary?: boolean;
 	hashNumber: NumberFromType<R>;
 	preparedCoordinate: PreparedCoordinatePersistence<R>;
-	delivery?: AppendDeliveryPlan;
-	committedNativeCoordinateState?: boolean;
-	committedNativeBackboneCoordinateState?: boolean;
-	committedNativeCoordinateDeletes?: boolean;
-};
-
-type NativeFullReplicaCandidateSource = {
-	fullReplicaCandidatesFor?: (
-		minReplicas: number,
-		selfHash: string,
-	) => string[];
+	delivery?: NativeBackboneAppendDeliveryPlan;
 };
 
 type EntryLeaderBatchItem<R extends "u32" | "u64"> = {
@@ -1241,7 +1218,7 @@ export type DynamicReplicationOptions<R extends "u32" | "u64"> = {
 	limits?: {
 		interval?: number;
 		/**
-		 * Soft byte objective for the adaptive PID controller. This is not a hard
+		 * Soft byte objective for the adaptive controller. This is not a hard
 		 * quota: coverage pressure, discrete entries, and delayed pruning can make
 		 * actual local storage exceed this value.
 		 */
@@ -1483,8 +1460,7 @@ export type SharedLogOptions<
 	keep?: (
 		entry: ShallowOrFullEntry<T> | EntryReplicated<R>,
 	) => Promise<boolean> | boolean;
-	sync?: SyncOptions<R>;
-	syncronizer?: SynchronizerConstructor<R>;
+	sync?: SyncOptions;
 	timeUntilRoleMaturity?: number;
 	waitForReplicatorTimeout?: number;
 	waitForReplicatorRequestIntervalMs?: number;
@@ -1507,7 +1483,7 @@ export type SharedLogOptions<
 export type SharedLogNativeDefaults = {
 	nativeBackbone?: SharedLogOptions<any, any, any>["nativeBackbone"];
 	nativeGraph?: LogProperties<any>["nativeGraph"];
-	sync?: Pick<SyncOptions<any>, "rawExchangeHeads" | "nativeWireSync">;
+	sync?: Pick<SyncOptions, "rawExchangeHeads" | "nativeWireSync">;
 	/**
 	 * Per-channel defaults applied only when the caller opts into SharedLog
 	 * fanout. Explicit per-open channel options take precedence.
@@ -1546,7 +1522,7 @@ const applySharedLogNativeDefaults = <
 	O extends {
 		nativeBackbone?: SharedLogOptions<any, any, any>["nativeBackbone"];
 		nativeGraph?: LogProperties<any>["nativeGraph"];
-		sync?: SyncOptions<any>;
+		sync?: SyncOptions;
 		fanout?: SharedLogFanoutOptions;
 	},
 >(
@@ -1609,7 +1585,7 @@ const CHECKED_PRUNE_RETRY_MAX_DELAY_MS = 30_000;
 const CHECKED_PRUNE_AUDIT_INTERVAL_MS = 30_000;
 const CHECKED_PRUNE_AUDIT_BATCH_SIZE = 128;
 
-// DONT SET THIS ANY LOWER, because it will make the pid controller unstable as the system responses are not fast enough to updates from the pid controller
+// Entries need time to move before the next step can tell what they take.
 const RECALCULATE_PARTICIPATION_DEBOUNCE_INTERVAL = 1000;
 // Index backends flatten logical queries before execution and have practical
 // expression limits well below a large local range set. Keep exact range
@@ -1620,12 +1596,9 @@ const REPLICATION_RANGE_ID_QUERY_BATCH_SIZE = 100;
 // without changing the wire schema or constraining ordinary replication plans.
 const MAX_REPLICATION_RANGES_PER_ANNOUNCEMENT = 4096;
 const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE = 0.01;
-const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_CPU_LIMIT = 0.005;
-const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_MEMORY_LIMIT = 0.001;
 const RECALCULATE_PARTICIPATION_RELATIVE_DENOMINATOR_FLOOR = 1e-3;
-const TOPIC_SUBSCRIBERS_CACHE_TTL_MS = 250;
-const LOCAL_REACHABLE_PEERS_CACHE_TTL_MS = 250;
-const LOCAL_REACHABLE_PEERS_MAX = 64;
+const REACHABLE_PEERS_CACHE_TTL_MS = 250;
+const REACHABLE_PEERS_MAX = 64;
 const LEADER_SELECTION_CONTEXT_CACHE_TTL_MS = 50;
 // Leader-plan results are invalidated structurally (replication:change,
 // replicator:mature, subscriber changes). The TTL bounds wall-clock maturity
@@ -1649,8 +1622,6 @@ const ADAPTIVE_REBALANCE_MIN_IDLE_AFTER_LOCAL_APPEND_MS = 10_000;
 // raw exchange message size the receive path is tuned for.
 const LIVE_RAW_GOSSIP_MAX_ENTRIES = 256;
 const LIVE_RAW_GOSSIP_MAX_BYTES = 128 * 1024;
-const GID_PEER_HISTORY_CLEANUP_BATCH_SIZE = 256;
-const GID_PEER_HISTORY_CLEANUP_PENDING_CAPACITY = 4096;
 
 type LiveRawGossipBatch = {
 	to: string[];
@@ -1660,207 +1631,21 @@ type LiveRawGossipBatch = {
 };
 
 const DEFAULT_DISTRIBUTION_DEBOUNCE_TIME = 500;
-const RECENT_REPAIR_DISPATCH_TTL_MS = 5_000;
-const REPAIR_SWEEP_ENTRY_BATCH_SIZE = 1_000;
-const REPAIR_SWEEP_TARGET_BUFFER_SIZE = 1024;
+const PRUNE_SCAN_ENTRY_BATCH_SIZE = 1_000;
+const getHashNumber = <R extends "u32" | "u64">(resolution: R, hash: string) =>
+	digestToHashNumber(resolution, cidifyString(hash).multihash.digest);
+const getEntryKey = (hash: string) => getHashNumber("u64", hash);
 const NATIVE_ED25519_VERIFY_BATCH_MIN_ENTRIES = 16;
 const hasPreverifiedSignature = (entry: Entry<any>) =>
 	(entry as { __peerbitSignatureVerified?: unknown })
 		.__peerbitSignatureVerified === true;
 
-// Churn/join repair can race with pruning and transient missed sync requests under
-// heavy event-loop load. Keep retries alive with a longer tail so reassigned
-// entries are retried after short bursts and slower recovery windows.
-const CHURN_REPAIR_RETRY_SCHEDULE_MS = [
-	0, 1_000, 3_000, 7_000, 15_000, 30_000, 45_000,
-];
-// Preserve the bounded retry window for transient local misses, but serialize
-// delayed warmup sends per target so fixed snapshots cannot overlap and amplify
-// large transfers. Every queued pass re-checks current peer knowledge on entry.
-const JOIN_WARMUP_RETRY_SCHEDULE_MS = [
-	0, 1_000, 3_000, 7_000, 15_000, 30_000, 60_000,
-];
-const JOIN_AUTHORITATIVE_RETRY_SCHEDULE_MS = [
-	0, 1_000, 3_000, 7_000, 15_000, 30_000, 60_000,
-];
-const APPEND_BACKFILL_RETRY_SCHEDULE_MS = [0, 1_000, 3_000, 7_000];
-const RECENT_KNOWN_REPAIR_SUPPRESSION_MS = 30_000;
-// `_entryKnownPeerObservedAt` is read ONLY through isEntryRecentlyKnownByPeer,
-// which treats an over-age row and an absent row identically (both false). So
-// rows older than the longest horizon any caller asks about are dead weight,
-// and dropping them is behaviour-identical rather than merely safe. Derived
-// from the horizons themselves -- never hardcode it -- so a future caller with
-// a longer window cannot silently outlive the retention that serves it.
-const ENTRY_KNOWN_PEER_OBSERVED_AT_RETENTION_MS = Math.max(
-	RECENT_KNOWN_REPAIR_SUPPRESSION_MS,
-	RECENT_KNOWN_EXCHANGE_HEAD_SUPPRESSION_MS,
-);
-const JOIN_AUTHORITATIVE_REPAIR_DELAY_MS = 2_000;
-const JOIN_AUTHORITATIVE_REPAIR_SWEEP_DELAYS_MS = [
-	JOIN_AUTHORITATIVE_REPAIR_DELAY_MS,
-	7_000,
-	15_000,
-	30_000,
-];
-const APPEND_BACKFILL_DELAY_MS = 500;
+const MARK_UNCOVERED_BATCH_SIZE = 1_024;
+/** How long an appended entry may take to be confirmed before it is offered. */
+const APPEND_CONFIRMATION_MS = 500;
+const REPAIR_ANSWER_TIMEOUT_MS = 10_000;
 const ASSUME_SYNCED_REPAIR_SUPPRESSION_MS = 5_000;
 const REPAIR_CONFIRMATION_HASH_BATCH_SIZE = 1_024;
-// Total confirmed hashes kept per log for reconnect entry inventories.
-const ENTRY_INVENTORY_CONFIRMED_LIMIT = 65_536;
-const JOIN_INVENTORY_MIN_ENTRIES = 8;
-const JOIN_INVENTORY_PAGES = 3;
-// Cap the extra final pass by keys visited, not just by eligible entries.
-const JOIN_INVENTORY_RECHECK_SCAN_LIMIT =
-	8 * ENTRY_INVENTORY_PAGE_SIZE * JOIN_INVENTORY_PAGES;
-const JOIN_INVENTORY_MAX_ACTIVE = 2;
-const JOIN_INVENTORY_TIMEOUT_MS = 500;
-
-// Hashes a peer reported present during a reconnect entry inventory. They are
-// trusted while every field but `hashes` is unchanged, so a pass restarted by a
-// local write does not ask about them again; a removal on the peer itself is
-// not rechecked until the pass completes or the scope changes. Not a delivery
-// receipt.
-type EntryInventoryConfirmations = {
-	session: PeerSession;
-	transportSession: bigint;
-	receiveEpoch: unknown;
-	revision: number;
-	lower: object;
-	hashes: Set<string>;
-};
-
-type RepairDispatchMode =
-	| "join-warmup"
-	| "join-authoritative"
-	| "append-backfill"
-	| "churn";
-type RepairTransportMode = "rateless" | "simple";
-type RepairMetricBucket = {
-	dispatches: number;
-	entries: number;
-	ratelessFirstPasses: number;
-	simpleFallbackPasses: number;
-};
-type RepairMetrics = Record<RepairDispatchMode, RepairMetricBucket>;
-
-type RepairSweepOptimisticPeerState = {
-	count: number;
-	session: WarmupSession;
-};
-
-const REPAIR_DISPATCH_MODES: RepairDispatchMode[] = [
-	"join-warmup",
-	"join-authoritative",
-	"append-backfill",
-	"churn",
-];
-
-const createRepairMetricBucket = (): RepairMetricBucket => ({
-	dispatches: 0,
-	entries: 0,
-	ratelessFirstPasses: 0,
-	simpleFallbackPasses: 0,
-});
-
-const createRepairMetrics = (): RepairMetrics => ({
-	"join-warmup": createRepairMetricBucket(),
-	"join-authoritative": createRepairMetricBucket(),
-	"append-backfill": createRepairMetricBucket(),
-	churn: createRepairMetricBucket(),
-});
-
-const createRepairPendingPeersByMode = () =>
-	new Map<RepairDispatchMode, Set<string>>(
-		REPAIR_DISPATCH_MODES.map((mode) => [mode, new Set<string>()]),
-	);
-
-const cloneRepairPendingPeersByMode = (
-	pending: Map<RepairDispatchMode, Set<string>>,
-) =>
-	new Map<RepairDispatchMode, Set<string>>(
-		REPAIR_DISPATCH_MODES.map((mode) => [
-			mode,
-			new Set(pending.get(mode) ?? []),
-		]),
-	);
-
-const createRepairFrontierByMode = () =>
-	new Map<
-		RepairDispatchMode,
-		Map<string, Map<string, RepairDispatchEntry<any>>>
-	>(REPAIR_DISPATCH_MODES.map((mode) => [mode, new Map()]));
-
-const createRepairActiveTargetsByMode = () =>
-	new Map<RepairDispatchMode, Map<string, object>>(
-		REPAIR_DISPATCH_MODES.map((mode) => [mode, new Map()]),
-	);
-
-const createRepairFrontierBypassKnownPeersByMode = () =>
-	new Map<RepairDispatchMode, Set<string>>(
-		REPAIR_DISPATCH_MODES.map((mode) => [mode, new Set()]),
-	);
-
-const getRepairRetrySchedule = (mode: RepairDispatchMode) => {
-	switch (mode) {
-		case "join-warmup":
-			return JOIN_WARMUP_RETRY_SCHEDULE_MS;
-		case "join-authoritative":
-			return JOIN_AUTHORITATIVE_RETRY_SCHEDULE_MS;
-		case "append-backfill":
-			return APPEND_BACKFILL_RETRY_SCHEDULE_MS;
-		case "churn":
-			return CHURN_REPAIR_RETRY_SCHEDULE_MS;
-	}
-};
-
-const resolveRepairRetrySchedule = (
-	mode: RepairDispatchMode,
-	override?: number[],
-	trackedFrontier = false,
-) => {
-	const fallback = getRepairRetrySchedule(mode);
-	if (!override || override.length === 0) {
-		return fallback;
-	}
-	if (
-		trackedFrontier &&
-		override.length === 1 &&
-		override[0] === 0 &&
-		fallback.length > 1
-	) {
-		// A tracked frontier with only an immediate retry would otherwise stay on
-		// attempt 0 forever, which means rateless-only retries and no sparse-tail
-		// simple fallback. Keep the immediate seed, then continue with the normal
-		// tracked repair schedule.
-		return [0, ...fallback.slice(1)];
-	}
-	return override;
-};
-
-const getRepairTransportForAttempt = (
-	mode: RepairDispatchMode,
-	attemptIndex: number,
-): RepairTransportMode => {
-	if (mode === "churn") {
-		return "simple";
-	}
-	return attemptIndex === 0 ? "rateless" : "simple";
-};
-
-const toPositiveInteger = (
-	value: number | undefined,
-	fallback: number,
-	label: string,
-) => {
-	if (value == null) {
-		return fallback;
-	}
-	if (!Number.isFinite(value) || value <= 0) {
-		throw new Error(`${label} must be a positive number`);
-	}
-	return Math.max(1, Math.floor(value));
-};
-
 const DEFAULT_SHARED_LOG_FANOUT_CHANNEL_OPTIONS: Omit<
 	FanoutTreeChannelOptions,
 	"role"
@@ -2061,12 +1846,6 @@ type PendingPersistedReceipt = {
 	current: () => boolean;
 };
 
-type ReceiptSlots = {
-	active: number;
-	inventory: number;
-	handoff?: () => boolean;
-};
-
 type PersistedReceiptGroup = {
 	requests: PendingPersistedReceipt[];
 	size: number;
@@ -2098,9 +1877,7 @@ const MAX_PERSISTED_RECEIPT_ATTEMPT_MS = 2_000;
 const MAX_PERSISTED_RECEIPT_QUEUE_MS = MAX_PERSISTED_RECEIPT_ATTEMPT_MS;
 const MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL = 8;
 const MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER = 2;
-const RECEIPT_SLOT_WAIT_MS = 250;
 const MAX_PERSISTED_RECEIPT_READINESS_WAITERS = 1_024;
-const MAX_PERSISTED_TRANSFER_WAITERS = 1_024;
 const MAX_PERSISTED_RECEIPT_READINESS_DIAGNOSTIC_SUMMARY_CHARS = 768;
 const PERSISTED_RECEIPT_INGRESS_PEER_REQUEST_CAPACITY = 16;
 const PERSISTED_RECEIPT_INGRESS_PEER_HASH_CAPACITY = 8_192;
@@ -2318,7 +2095,6 @@ type TrustedLowerLogNativePreparedCommit = {
 	hashDigestBytes?: Uint8Array;
 	trimmedEntries?: unknown[];
 	trimmedEntryHashes?: string[];
-	trimmedEntryGids?: string[];
 	nativeBlocksDeleted?: boolean;
 	nativeDeleteCleanupToken?: unknown;
 	nativeCommitOwnershipToken?: unknown;
@@ -2331,7 +2107,6 @@ type TrustedLowerLogPreparedAppendResult<T> = {
 	entry: Entry<T>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	change: Change<T>;
 	appendFacts: PreparedAppendFacts;
 };
@@ -2342,7 +2117,6 @@ type TrustedLowerLogCommitOnlyAppendResult<T> = {
 	shallowEntry: ShallowEntry;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendFacts: PreparedAppendFacts;
 	documentTrimmedHeadsProcessed?: boolean;
 	documentPreviousContext?: PreparedLocalAppendCommit<"u32">["documentPreviousContext"];
@@ -2354,7 +2128,6 @@ type TrustedLowerLogCommitOnlyAppendBatchResult<T> = {
 	materializeEntries: Array<() => Entry<T>>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendFacts: PreparedAppendFacts[];
 	documentTrimmedHeadsProcessed?: boolean[];
 	nativeCommittedAppendFinalizer?: TrustedLowerLogNativeCommitFinalizer;
@@ -2561,7 +2334,6 @@ export class SharedLog<
 	private _replicationRangeIndex!: Index<ReplicationRangeIndexable<R>>;
 	private _entryCoordinatesIndex!: Index<EntryReplicated<R>>;
 	private _nativeRangePlanner?: SharedLogRangePlanner;
-	private _nativeSharedLogState?: SharedLogNativeState;
 	private _nativeBackbone?: NativePeerbitBackbone;
 	private _nativeDurableCommitFailure?: NativeDurableCommitError;
 	private _nativeDurableRecoveryReadyForReopen = false;
@@ -2598,16 +2370,6 @@ export class SharedLog<
 	// compatibility state accessors below re-state the precise R types at their
 	// boundaries, so host-side inference is unchanged.
 	private _coordinates!: CoordinatePersistenceCoordinator<any>;
-	private _entryInventoryRecovery?: EntryInventoryRecovery<PeerSession>;
-	private _joinInventoryProbes?: Map<string, AbortController>;
-	private _joinInventoryPriority?: WeakMap<PeerSession, Set<string>>;
-	// Per peer, the hashes it confirmed in the current inventory scope. Created
-	// in open(), since deserialized instances skip field initializers, or by
-	// entryInventoryConfirmationsFor on an instance that never ran open().
-	private _entryInventoryConfirmed?: Map<string, EntryInventoryConfirmations>;
-	private _entryInventoryConfirmedTotal?: number;
-	// Test override for ENTRY_INVENTORY_CONFIRMED_LIMIT.
-	private entryInventoryConfirmedLimit?: number;
 	private _completeLowerCoordinateRemoval?: (
 		hashes: readonly string[],
 		owner?: EntryIndexHashMutationLockOwner,
@@ -2655,78 +2417,12 @@ export class SharedLog<
 			value;
 	}
 
-	private coordinateToHash!: Cache<string>;
 	private recentlyRebalanced!: Cache<string>;
 
 	uniqueReplicators!: Set<string>;
 	private _replicatorJoinEmitted!: Set<string>;
 
 	/* private _totalParticipation!: number; */
-
-	// gid -> set of publicKeyHashes known to hold that gid's entries.
-	//
-	// This is a suppression memo, not a source of truth. A present row lets the
-	// rebalance and repair paths skip re-sending an entry to a peer that already
-	// has it. Every read is `?.has(peer)` guarded, and a MISSING row always
-	// means "assume nothing is known", which produces strictly MORE work --
-	// redundant unchecked delivery in the rebalance loop, redundant queueing in
-	// the repair planner -- and never a wrong prune, a wrong quorum, or data
-	// loss. Losing a row costs bandwidth; keeping a stale row costs a little
-	// memory. That asymmetry is what the rest of this note turns on.
-	//
-	// GROWTH SHAPE. Rows are released by `deleteGidPeerHistory` on the two prune
-	// paths, by `removePeerFromGidPeerHistory` once a gid's last peer drops (the
-	// routine disconnect outcome), by `rebalanceAll({ clearCache: true })`, and
-	// wholesale on close/reset. Trim now carries compact distinct removed-gid
-	// facts beside its hash-only result. After the lower mutation commits, a
-	// coalesced cleanup checks authoritative local-head liveness and drops a row
-	// only when no sibling remains. A gid names a graph, not an entry: an
-	// entry with `meta.next` inherits `min(next.meta.gid)` (see
-	// packages/log/src/entry-v0.ts), so document updates fold into the gid of
-	// the first put and the row count tracks distinct chain roots -- distinct
-	// document ids -- rather than entry count. Insert-only workloads mint a
-	// fresh gid per append and so do grow one row per entry. Merge-shadowed gids
-	// are a separate, smaller source that still needs a fast-path-compatible
-	// post-commit metadata seam. Registering the lower log's `onGidRemoved` hook
-	// here would disable native prepared, commit-only, and batch append paths, so
-	// this bounded slice deliberately addresses trim only.
-	//
-	// WHY TRIM DOES NOT SIMPLY CALL `deleteGidPeerHistory` AS WELL. Both prune
-	// callers delete a whole row from a single entry's gid, and under the
-	// default hash domain that is correct by construction: the coordinate is a
-	// pure function of the gid (replication-domain-hash.ts sha256s
-	// `entry.meta.gid`), so identical gid => identical coordinates => identical
-	// leader set => every local sibling of that gid is prune-eligible in the
-	// same batch. The gid really is finished locally. Trim offers no such
-	// guarantee. It walks oldest-first against a length/bytelength/age bound and
-	// stops the instant the bound is met (packages/log/src/trim.ts); its only
-	// use of gid is memoizing the caller's `canTrim` verdict, never grouping
-	// deletes. So trim routinely removes the OLDEST entry of a gid while newer
-	// siblings -- same gid, same coordinates, still local, still replicated --
-	// remain. Copying the prune call onto trim would therefore delete a LIVE row
-	// on the common path, paying for the freed memory in repeated re-delivery of
-	// entries that are still here. That trade is not worth it.
-	//
-	// Cleanup work is coalesced, checked in bounded batches, and capped at 4096
-	// pending gids. Saturation forgets the overflowing suppression row
-	// immediately. That bounded fallback can cause redundant delivery for a live
-	// sibling, but missing history is deliberately correctness-safe as described
-	// above; it cannot affect ownership, quorum, or retained data.
-	//
-	// Existing, deliberate imprecision: under the time domain the coordinate is
-	// `meta.clock.timestamp.wallTime` (replication-domain-time.ts) and is
-	// gid-independent, so siblings of one gid can carry different leader sets
-	// and prune's whole-row delete is already over-eager there. The cost is the
-	// same bounded extra traffic, never a wrong prune.
-	_gidPeersHistory!: Map<string, Set<string>>;
-	private _gidPeerHistoryCleanupState!: {
-		history: Map<string, Set<string>>;
-		tail: Promise<void>;
-		pending: Set<string>;
-		draining: boolean;
-		highWater: number;
-		wake?: () => void;
-	};
 
 	private _onSubscriptionFn!: (arg: any) => any;
 	private _onUnsubscriptionFn!: (arg: any) => any;
@@ -2869,10 +2565,6 @@ export class SharedLog<
 	// The epoch tokens are PeerSession objects (src/peer-session.ts); the map
 	// itself lives on the registry. Stage-2 of the fence refactor.
 	private _peerSessions!: PeerSessionRegistry;
-	// Each peer session gets at most one unchanged-Full repair. Weak
-	// ownership keeps retired transport generations collectible without an
-	// identity-keyed cleanup path.
-	private _successorFullRepairSessions!: WeakSet<PeerSession>;
 	// A superseded removal may be the queue item that actually observed an active
 	// replicator. Carry that leave obligation to the transition that ultimately
 	// wins, while a winning reconnect clears it without emitting a stale leave.
@@ -2978,40 +2670,11 @@ export class SharedLog<
 		for (const hash of this._checkedPrune?.retries.keys() ?? []) {
 			this._checkedPrune.clearRetry(hash);
 		}
-		this.joinWarmup.cancelAllJoinWarmupTargets();
+		this._repair?.close();
 		for (const timer of this._repairRetryTimers) {
 			clearTimeout(timer);
 		}
 		this._repairRetryTimers.clear();
-		for (const timer of this._joinAuthoritativeRepairTimersByDelay.values()) {
-			clearTimeout(timer);
-		}
-		this._joinAuthoritativeRepairTimersByDelay.clear();
-		this._joinAuthoritativeRepairPeersByDelay.clear();
-		this._repairSweepPendingModes.clear();
-		for (const peers of this._repairSweepPendingPeersByMode.values()) {
-			peers.clear();
-		}
-		for (const peers of this._repairSweepBypassKnownPeersByMode.values()) {
-			peers.clear();
-		}
-		this.joinWarmup.clearRepairSweepWarmupSessions();
-		this._repairSweepOptimisticGidPeersPending.clear();
-		this._repairSweepOptimisticGidsByPeer.clear();
-		for (const targets of this._repairFrontierByMode.values()) {
-			targets.clear();
-		}
-		for (const targets of this._repairFrontierActiveTargetsByMode.values()) {
-			targets.clear();
-		}
-		for (const targets of this._repairFrontierBypassKnownPeersByMode.values()) {
-			targets.clear();
-		}
-		if (this._appendBackfillTimer) {
-			clearTimeout(this._appendBackfillTimer);
-			this._appendBackfillTimer = undefined;
-		}
-		this._appendBackfillPendingByTarget.clear();
 		for (const pendingRanges of this.pendingMaturity?.values() ?? []) {
 			for (const pending of pendingRanges.values()) {
 				clearTimeout(pending.timeout);
@@ -4028,7 +3691,7 @@ export class SharedLog<
 
 	private async rollbackFailedNativeBackboneTransaction(properties: {
 		committedHashes: string[];
-		trimmedEntries?: Parameters<NativePeerbitBackbone["graph"]["putBatch"]>[0];
+		trimmedHashes?: string[];
 		coordinateEntries?: NativeBackboneCoordinateRollback<R>;
 		documents?: NativeBackboneDocumentRollback[];
 		unmirroredBlockCompensation?: boolean;
@@ -4059,12 +3722,8 @@ export class SharedLog<
 				properties.coordinateEntries,
 			);
 		}
-		if (properties.restoreGraphFromIndex) {
+		if (properties.restoreGraphFromIndex || properties.trimmedHashes?.length) {
 			await this.log.entryIndex.restoreNativeGraphFromIndex();
-		} else {
-			if (properties.trimmedEntries?.length) {
-				backbone.graph.putBatch(properties.trimmedEntries);
-			}
 		}
 		for (const document of properties.documents ?? []) {
 			this.restoreNativeBackboneDocument(document);
@@ -4084,12 +3743,12 @@ export class SharedLog<
 			) {
 				await properties.durableWrapper.rollbackUnmirroredNativeCommits(
 					properties.committedHashes,
-					properties.trimmedEntries?.map((entry) => entry.hash),
+					properties.trimmedHashes,
 				);
 			} else if (properties.durableWrapper?.rollbackFailedNativeCommits) {
 				await properties.durableWrapper.rollbackFailedNativeCommits(
 					properties.committedHashes,
-					properties.trimmedEntries?.map((entry) => entry.hash),
+					properties.trimmedHashes,
 				);
 			} else {
 				await backbone.blocks.rmMany(properties.committedHashes);
@@ -4127,63 +3786,13 @@ export class SharedLog<
 		typeof debounceAggregationChanges<ReplicationRangeIndexable<R>>
 	>;
 	private _repairRetryTimers!: Set<ReturnType<typeof setTimeout>>;
-	private _recentRepairDispatch!: Map<string, Map<string, number>>;
-	private _repairSweepRunning!: boolean;
-	private _repairSweepPendingModes!: Set<RepairDispatchMode>;
-	private _repairSweepPendingPeersByMode!: Map<RepairDispatchMode, Set<string>>;
-	// Pending peers whose sweep must queue its hashes with the known-mark bypass.
-	// The pass that takes a peer carries the bypass to the frontier together
-	// with the hashes, so a frontier for that peer that drains first, which
-	// drops its own bypass, cannot take this one with it.
-	private _repairSweepBypassKnownPeersByMode!: Map<
-		RepairDispatchMode,
-		Set<string>
-	>;
-	private _repairFrontierByMode!: Map<
-		RepairDispatchMode,
-		Map<string, Map<string, RepairDispatchEntry<R>>>
-	>;
-	private _repairFrontierActiveTargetsByMode!: Map<
-		RepairDispatchMode,
-		Map<string, object>
-	>;
-	private _repairFrontierBypassKnownPeersByMode!: Map<
-		RepairDispatchMode,
-		Set<string>
-	>;
-	private joinWarmup!: JoinWarmupCoordinator<RepairDispatchEntry<R>>;
-	private _repairSweepOptimisticGidPeersPending!: Map<
-		string,
-		Map<string, RepairSweepOptimisticPeerState>
-	>;
-	private _repairSweepOptimisticGidsByPeer!: Map<string, Set<string>>;
-	private _entryKnownPeers!: Map<string, Set<string>>;
-	private _entryKnownPeerObservedAt!: Map<string, Map<string, number>>;
-	private _entryKnownPeerObservedAtSweptAt = 0;
-	private _joinAuthoritativeRepairTimersByDelay!: Map<
-		number,
-		ReturnType<typeof setTimeout>
-	>;
-	private _joinAuthoritativeRepairPeersByDelay!: Map<number, Set<string>>;
+	private _repair?: Repair;
+	private _expectedConfirmations!: ExpectedConfirmations;
 	private _assumeSyncedRepairSuppressedUntil!: number;
-	private _appendBackfillTimer?: ReturnType<typeof setTimeout>;
-	private _appendBackfillPendingByTarget!: Map<
-		string,
-		Map<string, EntryReplicated<R>>
-	>;
-	private _repairMetrics!: RepairMetrics;
-	private _topicSubscribersCache!: Map<
-		string,
-		{ expiresAt: number; keys: PublicSignKey[] }
-	>;
-	private _localReachablePeerHashesCache!: Map<
-		string,
-		{
-			expiresAt: number;
-			hashes?: string[];
-			inFlight?: Promise<string[]>;
-		}
-	>;
+	private _reachablePeers?: {
+		expiresAt: number;
+		peers: Promise<ReadonlySet<string>>;
+	};
 	private _leaderSelectionContextCache?: {
 		expiresAt: number;
 		context: LeaderSelectionContext;
@@ -4215,11 +3824,10 @@ export class SharedLog<
 	private _persistedReceiptReadinessWaiters!: Set<object>;
 	private _persistedReceiptStorage?: PersistedReceiptStorage;
 	private _pendingReceiptGroup?: PersistedReceiptGroup;
-	private _persistedReceiptRequestsInFlight!: Map<string, ReceiptSlots>;
+	private _persistedReceiptRequestsInFlight!: Map<string, number>;
 	private _persistedReceiptRequestsInFlightTotal!: number;
 	private _persistedReceiptBatcher?: PersistedReceiptBatcher;
 	private _persistedRootTransfers?: PersistedRootTransfers;
-	private _persistedTransferHints?: PersistedTransferHints;
 	private _persistedTransferReceives?: PersistedTransferReceives;
 	private _appendHistoryCredit?: HistoryWindowCredit;
 	private _historyReceives?: HistoryReceives;
@@ -4231,8 +3839,6 @@ export class SharedLog<
 
 	// regular distribution checks
 	private distributeQueue?: PQueue;
-
-	syncronizer!: Syncronizer<R>;
 
 	replicas!: ReplicationLimits;
 
@@ -4246,48 +3852,12 @@ export class SharedLog<
 	waitForReplicatorRequestMaxAttempts?: number;
 	waitForPruneDelay!: number;
 	distributionDebounceTime!: number;
-	repairSweepTargetBufferSize!: number;
 
-	replicationController!: PIDReplicationController;
+	replicationController!: ReplicationController;
 	history!: { usedMemory: number; factor: number }[];
 	domain!: D;
 	indexableDomain!: IndexableDomain<R>;
 	interval: any;
-
-	private createJoinWarmupCoordinator(): JoinWarmupCoordinator<
-		RepairDispatchEntry<R>
-	> {
-		return new JoinWarmupCoordinator<RepairDispatchEntry<R>>({
-			isLifecycleActive: (controller) =>
-				this.isRepairLifecycleActive(controller),
-			getCurrentLifecycleController: () =>
-				this._instanceLifecycle
-					?.ownershipLifecycleController as AbortController,
-			getRepairRetryTimers: () => this._repairRetryTimers,
-			isClosed: () => this.closed,
-			onTargetCancelled: (target) => {
-				const pendingWarmupPeers =
-					this._repairSweepPendingPeersByMode.get("join-warmup");
-				pendingWarmupPeers?.delete(target);
-				if (pendingWarmupPeers?.size === 0) {
-					this._repairSweepPendingModes.delete("join-warmup");
-				}
-				this.clearRepairSweepOptimisticPeer(target);
-			},
-			bumpSimpleFallbackPasses: () => {
-				this._repairMetrics["join-warmup"].simpleFallbackPasses += 1;
-			},
-			sendEntriesSimple: (target, entries, options) =>
-				this.sendRepairEntriesWithTransport(
-					target,
-					entries,
-					"simple",
-					options,
-					"join-warmup",
-				),
-			logError: (error) => logger.error(error),
-		});
-	}
 
 	private createReplicationAnnouncementCoordinator(): ReplicationAnnouncementCoordinator {
 		return new ReplicationAnnouncementCoordinator({
@@ -4356,7 +3926,7 @@ export class SharedLog<
 			SYNC_CAPABILITY_REPLICATION_INFO_V2_SEND |
 			SYNC_CAPABILITY_REPLICATION_INFO_V2_APPLY |
 			SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM |
-			SYNC_CAPABILITY_ENTRY_INVENTORY |
+			SYNC_CAPABILITY_REPAIR |
 			(this._persistedReceiptStorage
 				? SYNC_CAPABILITY_PERSISTED_ENTRY_RECEIPTS |
 					SYNC_CAPABILITY_PIPELINED_PERSISTED_RECEIPTS |
@@ -4527,7 +4097,7 @@ export class SharedLog<
 					peer,
 					replicationLifecycleController,
 				),
-			getTopicSubscribers: (topic) => this._getTopicSubscribers(topic),
+			getReachablePeers: () => this.getReachablePeers(),
 			confirmReplicatorSubscriberPresence: (peerHash) =>
 				this._liveness.confirmReplicatorSubscriberPresence(peerHash),
 			getNode: () => this.node,
@@ -4578,37 +4148,13 @@ export class SharedLog<
 		// replication-info blocked set (fence B5) alongside the session maps —
 		// the legacy inline `new Set()` that sat above moved there.
 		this._peerSessions = this.createPeerSessionRegistry();
-		this._successorFullRepairSessions = new WeakSet();
 		this._pendingReplicatorLeaveByPeer = new Set();
 		this._activeReceiveHandlersByPeer = new Map();
 		this._receiveHandlerDrainByPeer = new Map();
 		this._openingSyncCapabilitiesByPeer = new Map();
-		this._gidPeersHistory = new Map();
-		this.resetGidPeerHistoryCleanupState();
 		this._repairRetryTimers = new Set();
-		this._recentRepairDispatch = new Map();
-		this._repairSweepRunning = false;
-		this._repairSweepPendingModes = new Set();
-		this._repairSweepPendingPeersByMode = createRepairPendingPeersByMode();
-		this._repairSweepBypassKnownPeersByMode = createRepairPendingPeersByMode();
-		this._repairFrontierByMode = createRepairFrontierByMode() as Map<
-			RepairDispatchMode,
-			Map<string, Map<string, RepairDispatchEntry<R>>>
-		>;
-		this._repairFrontierActiveTargetsByMode = createRepairActiveTargetsByMode();
-		this._repairFrontierBypassKnownPeersByMode =
-			createRepairFrontierBypassKnownPeersByMode();
-		this.joinWarmup = this.createJoinWarmupCoordinator();
-		this._repairSweepOptimisticGidPeersPending = new Map();
-		this._repairSweepOptimisticGidsByPeer = new Map();
-		this._entryKnownPeers = new Map();
-		this._entryKnownPeerObservedAt = new Map();
-		this._entryKnownPeerObservedAtSweptAt = 0;
-		this._joinAuthoritativeRepairTimersByDelay = new Map();
-		this._joinAuthoritativeRepairPeersByDelay = new Map();
-		this._appendBackfillPendingByTarget = new Map();
-		this._topicSubscribersCache = new Map();
-		this._localReachablePeerHashesCache = new Map();
+		this._expectedConfirmations = new ExpectedConfirmations();
+		this._reachablePeers = undefined;
 		this._peerSyncCapabilities = new Map();
 		this._peerSyncCapabilitySessions = new Map();
 		this._peerSyncCapabilityTimestamps = new Map();
@@ -4623,7 +4169,6 @@ export class SharedLog<
 		this._persistedReceiptRequestsInFlightTotal = 0;
 		this._liveRawGossipBatches = new Map();
 		this._liveRawGossipFlushScheduled = false;
-		this.coordinateToHash = new Cache<string>({ max: 1e6, ttl: 1e4 });
 		this.recentlyRebalanced = new Cache<string>({ max: 1e4, ttl: 1e5 });
 		this.uniqueReplicators = new Set();
 		this._replicatorJoinEmitted = new Set();
@@ -4637,7 +4182,7 @@ export class SharedLog<
 	}
 
 	// Every dep is a late-bound closure into the live host: the native
-	// runtimes, the coordinate index, remoteBlocks, coordinateToHash,
+	// runtimes, the coordinate index, remoteBlocks,
 	// timeUntilRoleMaturity, and the durability/drop flags are all
 	// re-assigned across open/close/drop cycles, so nothing is captured by
 	// value; the ownership-lifecycle helpers stay host methods (sinon spies
@@ -4650,13 +4195,11 @@ export class SharedLog<
 			host: () => this,
 			nativeBackbone: () => this._nativeBackbone,
 			nativeRangePlanner: () => this._nativeRangePlanner,
-			nativeSharedLogState: () => this._nativeSharedLogState,
 			entryCoordinatesIndex: () => this.entryCoordinatesIndex,
 			log: () => this.log,
 			remoteBlocks: () => this.remoteBlocks,
 			domain: () => this.domain,
 			indexableDomain: () => this.indexableDomain,
-			coordinateToHash: () => this.coordinateToHash,
 			timeUntilRoleMaturity: () => this.timeUntilRoleMaturity,
 			getEntryGid: (entry) => this.getEntryGid(entry),
 			getEntryNext: (entry) => this.getEntryNext(entry),
@@ -6043,9 +5586,8 @@ export class SharedLog<
 	}
 
 	/**
-	 * `RawExchangeHeadsSender` seam handed to the synchronizer for bulk sync
-	 * responses: resolves the head/reference plan like the TS raw path and
-	 * ships it fused when possible.
+	 * Sends entries whose bytes are in the native backbone without copying them
+	 * to JS. Returns the number of messages, or undefined if this is not possible.
 	 */
 	private async trySendFusedRawExchangeHeads(
 		hashes: string[],
@@ -6229,6 +5771,7 @@ export class SharedLog<
 		peerHash: string,
 		unchangedFull = false,
 	): void {
+		this._repair?.retry(peerHash);
 		this.events.dispatchEvent(
 			new CustomEvent<PersistedReceiptPeerReadinessEvent>(
 				"persisted-receipt:readiness",
@@ -6665,7 +6208,7 @@ export class SharedLog<
 
 	private async waitForPersistedTransferAdmission(
 		peer: string,
-		hashes: readonly string[],
+		expected: ExpectedConfirmation,
 		captured: { capabilitySession: bigint; peerSession: PeerSession },
 		signal: AbortSignal,
 		isStillCurrent: () => boolean,
@@ -6680,20 +6223,14 @@ export class SharedLog<
 			) {
 				return false;
 			}
-			const missing = hashes.find(
-				(hash) => !this.isEntryKnownByPeer(hash, peer),
-			);
-			if (missing === undefined) return true;
+			if (expected.missing.size === 0) return true;
 			const remaining = expiresAt - Date.now();
 			if (remaining <= 0) return false;
-			// Register synchronously after checking the first missing hash. A
-			// hint only shortens the sleep; recheck every hash and session on
-			// wake and retain the same retry interval for stale or lost hints.
-			const ms = Math.min(PERSISTED_RECEIPT_RETRY_MS, remaining);
-			const hints = (this._persistedTransferHints ??=
-				new PersistedTransferHints(MAX_PERSISTED_TRANSFER_WAITERS));
-			await (hints.wait(missing, peer, signal, ms) ??
-				this.waitPersistedReceiptRetry(signal, ms));
+			// Wake up now and then to recheck the session.
+			await expected.wait(
+				signal,
+				Math.min(PERSISTED_RECEIPT_RETRY_MS, remaining),
+			);
 		}
 		if (signal.aborted) throw signal.reason ?? new AbortError();
 		return false;
@@ -7380,6 +6917,7 @@ export class SharedLog<
 									: undefined;
 							let pipelined = false;
 							if (transferHashes.length > 0) {
+								let expected: ExpectedConfirmation | undefined;
 								try {
 									await this.pushEntryHashes(peer, transferHashes, {
 										pipelineReceipt,
@@ -7416,6 +6954,13 @@ export class SharedLog<
 											: isPeerRoundCurrent,
 										onChunkAttempted: (chunk) => {
 											attemptedHashCount += chunk.length;
+											if (!pipelineReceipt) {
+												expected?.dispose();
+												expected = this._expectedConfirmations.expect(
+													peer,
+													chunk,
+												);
+											}
 											if (!transferAllOnRound) {
 												const state = repairsByPeer.get(peer);
 												for (const hash of chunk) state?.hashes.delete(hash);
@@ -7429,7 +6974,7 @@ export class SharedLog<
 											const startedAt = profile?.now();
 											const pending = this.waitForPersistedTransferAdmission(
 												peer,
-												chunk,
+												expected!,
 												captured,
 												roundSignal,
 												isPeerRoundCurrent,
@@ -7461,6 +7006,8 @@ export class SharedLog<
 								} catch {
 									// A send can fail after remote admission. The attempted prefix
 									// includes that uncertain chunk for authoritative receipt probing.
+								} finally {
+									expected?.dispose();
 								}
 								if (
 									transferAllOnRound &&
@@ -7812,37 +7359,26 @@ export class SharedLog<
 		entry: Entry<T>,
 		replicas: number,
 		baseLeaders: LeaderMap,
-		nativeDeliveryPlan: AppendDeliveryPlan | undefined,
+		nativeDeliveryPlan: NativeBackboneAppendDeliveryPlan | undefined,
 		ownershipLifecycleController: AbortController,
-	): Promise<
-		Omit<PersistedAppendBackfillSource<T, R>, "entry" | "coordinates">
-	> {
+	): Promise<Omit<PersistedAppendBackfillSource<T>, "entry">> {
 		const ownershipRevision =
 			this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
 		const ownershipWasStable =
 			this.isReceiveOwnershipSnapshotStable(ownershipRevision);
-		const assignmentExtraLeaders: LeaderMap = new Map();
-		const deliveryExtraTargets = new Set<string>();
+		const extraTargets = new Set<string>();
 		if (nativeDeliveryPlan) {
 			for (const peer of nativeDeliveryPlan.repairTargets) {
 				// The sampled entry leaders are replaced by settlement's fresh plan.
 				// Retain only native repair additions that were outside that base map.
-				if (!baseLeaders.has(peer)) deliveryExtraTargets.add(peer);
+				if (!baseLeaders.has(peer)) extraTargets.add(peer);
 			}
 		} else {
-			const selfHash = this.node.identity.publicKey.hashcode();
-			const fullReplicaDeliveryCandidates =
-				await this.getNativeFullReplicaDeliveryCandidates(replicas, selfHash);
+			const fullReplicas = await this.getFullReplicaCandidates(replicas);
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			if (replicas >= Math.max(1, fullReplicaDeliveryCandidates.size)) {
-				for (const peer of fullReplicaDeliveryCandidates) {
-					if (!baseLeaders.has(peer)) {
-						assignmentExtraLeaders.set(peer, { intersecting: true });
-					}
-				}
-			}
+			for (const peer of fullReplicas) extraTargets.add(peer);
 		}
 
 		const referenceLeaders: LeaderMap = new Map();
@@ -7863,12 +7399,9 @@ export class SharedLog<
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		for (const peer of referenceLeaders.keys()) {
-			deliveryExtraTargets.add(peer);
-		}
+		for (const peer of referenceLeaders.keys()) extraTargets.add(peer);
 		return {
-			assignmentExtraLeaders,
-			deliveryExtraTargets,
+			extraTargets,
 			extrasOwnershipRevision:
 				ownershipWasStable &&
 				this.isReceiveOwnershipSnapshotStable(ownershipRevision)
@@ -8112,7 +7645,7 @@ export class SharedLog<
 		selfHash: string,
 		isLeader: boolean,
 		deliveryArg: false | true | DeliveryOptions | undefined,
-		nativeDeliveryPlan?: AppendDeliveryPlan,
+		nativeDeliveryPlan?: NativeBackboneAppendDeliveryPlan,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		chain?: AppendHistory,
 	) {
@@ -8138,47 +7671,20 @@ export class SharedLog<
 			!requireRecipients &&
 			(leaders.size === 0 || (leaders.size === 1 && leaders.has(selfHash)))
 		) {
-			const allowSubscriberFallback =
-				this.syncronizer instanceof SimpleSyncronizer;
-			if (!allowSubscriberFallback) {
-				return;
-			}
-			try {
-				const subscribers = await this._getTopicSubscribers(this.topic);
-				throwIfInactive();
-				const hasRemoteSubscriber = subscribers?.some(
-					(subscriber) => subscriber.hashcode() !== selfHash,
-				);
-				if (!hasRemoteSubscriber) {
-					return;
-				}
-			} catch {
-				throwIfInactive();
-				return;
-			}
+			return;
 		}
 
 		if (!nativeDeliveryPlan) {
-			const fullReplicaDeliveryCandidates =
-				await this.getFullReplicaRepairCandidates(undefined, {
-					includeSubscribers: false,
-				});
+			const fullReplicas =
+				await this.getFullReplicaCandidates(minReplicasValue);
 			throwIfInactive();
-			if (minReplicasValue >= Math.max(1, fullReplicaDeliveryCandidates.size)) {
-				for (const peer of fullReplicaDeliveryCandidates) {
-					if (!leaders.has(peer)) {
-						leaders.set(peer, { intersecting: true });
-					}
+			for (const peer of fullReplicas) {
+				if (!leaders.has(peer)) {
+					leaders.set(peer, { intersecting: true });
 				}
 			}
 		}
 
-		const entryReplicatedForRepair = this.createEntryReplicatedForRepair({
-			entry,
-			coordinates,
-			leaders: leaders as Map<string, { intersecting: boolean }>,
-			replicas: minReplicasValue,
-		});
 		for await (const message of createExchangeHeadsMessages(this.log, [
 			entry,
 		])) {
@@ -8215,11 +7721,7 @@ export class SharedLog<
 				if (!delivery) {
 					for (const peer of nativeDeliveryPlan.repairTargets) {
 						throwIfInactive();
-						this.queueAppendBackfill(
-							peer,
-							entryReplicatedForRepair,
-							ownershipLifecycleController,
-						);
+						this.queueAppendBackfill(peer, entry, ownershipLifecycleController);
 					}
 					if (nativeDeliveryPlan.defaultSendSilent) {
 						const rawTargets = this.canUseLiveRawGossip(
@@ -8292,47 +7794,17 @@ export class SharedLog<
 				}
 				for (const peer of nativeDeliveryPlan.repairTargets) {
 					throwIfInactive();
-					this.queueAppendBackfill(
-						peer,
-						entryReplicatedForRepair,
-						ownershipLifecycleController,
-					);
+					this.queueAppendBackfill(peer, entry, ownershipLifecycleController);
 				}
 				continue;
 			}
 
-			const authoritativeRecipients = new Set(leaders.keys());
-			const leadersForDelivery = delivery
-				? new Set(authoritativeRecipients)
-				: undefined;
-
 			// Outbound append delivery only tells us who we intend to send to, not who has
 			// actually stored the entry. Keep this recipient set local so later repair
 			// sweeps can still backfill peers that missed the initial delivery.
-			const set = new Set(leaders.keys());
-			let hasRemotePeers = set.has(selfHash) ? set.size > 1 : set.size > 0;
-			const allowSubscriberFallback =
-				this.syncronizer instanceof SimpleSyncronizer;
-			if (!hasRemotePeers && allowSubscriberFallback) {
-				try {
-					const subscribers = await this._getTopicSubscribers(this.topic);
-					throwIfInactive();
-					if (subscribers && subscribers.length > 0) {
-						for (const subscriber of subscribers) {
-							const hash = subscriber.hashcode();
-							if (hash === selfHash) {
-								continue;
-							}
-							set.add(hash);
-							leadersForDelivery?.add(hash);
-						}
-						hasRemotePeers = set.has(selfHash) ? set.size > 1 : set.size > 0;
-					}
-				} catch {
-					throwIfInactive();
-					// Best-effort only; keep discovered recipients as-is.
-				}
-			}
+			const recipients = new Set(leaders.keys());
+			const hasRemotePeers =
+				recipients.size > (recipients.has(selfHash) ? 1 : 0);
 			if (!hasRemotePeers) {
 				if (requireRecipients) {
 					throw new NoPeersError(this.rpc.topic);
@@ -8341,24 +7813,19 @@ export class SharedLog<
 			}
 
 			if (!delivery) {
-				for (const peer of authoritativeRecipients) {
+				for (const peer of recipients) {
 					throwIfInactive();
 					if (peer === selfHash) {
 						continue;
 					}
 					// Default live append delivery is still optimistic. If one remote misses
 					// the initial heads exchange and the caller did not opt into explicit
-					// delivery acks, we still need a targeted backfill source of truth for the
-					// authoritative recipients or one entry can get stuck at 2/3 replicas
-					// forever. Best-effort fallback subscribers are not repair-worthy.
-					this.queueAppendBackfill(
-						peer,
-						entryReplicatedForRepair,
-						ownershipLifecycleController,
-					);
+					// delivery acks, we still need a targeted backfill source of truth or one
+					// entry can get stuck at 2/3 replicas forever.
+					this.queueAppendBackfill(peer, entry, ownershipLifecycleController);
 				}
 				if (isLeader) {
-					const rawTargets = this.canUseLiveRawGossip(set, selfHash);
+					const rawTargets = this.canUseLiveRawGossip(recipients, selfHash);
 					if (rawTargets) {
 						throwIfInactive();
 						this.queueLiveRawGossip(
@@ -8375,33 +7842,19 @@ export class SharedLog<
 				this.rpc
 					.send(message, {
 						mode: isLeader
-							? new SilentDelivery({ redundancy: 1, to: set })
-							: new AcknowledgeDelivery({ redundancy: 1, to: set }),
+							? new SilentDelivery({ redundancy: 1, to: recipients })
+							: new AcknowledgeDelivery({ redundancy: 1, to: recipients }),
 					})
 					.catch((error) => logger.error(error));
 				continue;
 			}
 
-			const orderedRemoteRecipients: string[] = [];
-			for (const peer of leadersForDelivery!) {
-				if (peer === selfHash) {
-					continue;
-				}
-				orderedRemoteRecipients.push(peer);
-			}
-			for (const peer of set) {
-				if (peer === selfHash) {
-					continue;
-				}
-				if (leadersForDelivery!.has(peer)) {
-					continue;
-				}
-				orderedRemoteRecipients.push(peer);
-			}
+			const orderedRemoteRecipients = [...recipients].filter(
+				(peer) => peer !== selfHash,
+			);
 
 			const ackTo: string[] = [];
 			let silentTo: string[] | undefined;
-			const repairTargets = new Set<string>();
 			// Default delivery semantics: require enough remote ACKs to reach the requested
 			// replication degree (local append counts as 1).
 			const defaultMinAcks = Math.max(0, minReplicasValue - 1);
@@ -8413,9 +7866,6 @@ export class SharedLog<
 			);
 
 			for (const peer of orderedRemoteRecipients) {
-				if (authoritativeRecipients.has(peer)) {
-					repairTargets.add(peer);
-				}
 				if (ackTo.length < ackLimit) {
 					ackTo.push(peer);
 				} else {
@@ -8459,16 +7909,11 @@ export class SharedLog<
 					})
 					.catch((error) => logger.error(error));
 			}
-			for (const peer of repairTargets) {
+			for (const peer of orderedRemoteRecipients) {
 				throwIfInactive();
-				// Direct append delivery is intentionally optimistic. Queue one delayed,
-				// batched maybe-sync pass for the intended recipients so stable 3-peer
-				// append workloads do not depend on perfect first-try delivery ordering.
-				this.queueAppendBackfill(
-					peer,
-					entryReplicatedForRepair,
-					ownershipLifecycleController,
-				);
+				// Direct append delivery is intentionally optimistic. Offer the entry to
+				// the intended recipients unless they confirm it.
+				this.queueAppendBackfill(peer, entry, ownershipLifecycleController);
 			}
 		}
 
@@ -8556,228 +8001,63 @@ export class SharedLog<
 		);
 	}
 
-	private async _getLocalReachablePeerHashes(topic: string): Promise<string[]> {
-		const cache = (this._localReachablePeerHashesCache ??= new Map());
-		const cached = cache.get(topic);
-		if (cached?.hashes && cached.expiresAt > Date.now()) {
-			return cached.hashes.slice();
-		}
-		if (cached?.inFlight) {
-			return (await cached.inFlight).slice();
-		}
-
-		const entry: {
-			expiresAt: number;
-			hashes?: string[];
-			inFlight?: Promise<string[]>;
-		} = { expiresAt: 0 };
-		const inFlight = (async () => {
-			const selfHash = this.node.identity.publicKey.hashcode();
-			const hashes: string[] = [];
-			const seen = new Set<string>();
-			const addHash = (hash: unknown) => {
-				if (
-					typeof hash !== "string" ||
-					hash.length === 0 ||
-					hash === selfHash ||
-					seen.has(hash) ||
-					hashes.length >= LOCAL_REACHABLE_PEERS_MAX
-				) {
-					return;
-				}
-				seen.add(hash);
-				hashes.push(hash);
+	/**
+	 * The peers that this device can reach, as far as it knows by itself: those
+	 * that it is connected to, and those that take part in this log's topic. It
+	 * does not ask the trackers, so that neither an append nor a received entry
+	 * waits for a round trip to one.
+	 */
+	private getReachablePeers(): Promise<ReadonlySet<string>> {
+		let known = this._reachablePeers;
+		if (!known || known.expiresAt <= Date.now()) {
+			known = {
+				expiresAt: Date.now() + REACHABLE_PEERS_CACHE_TTL_MS,
+				peers: this.findReachablePeers(),
 			};
-
-			const pubsub = this.node.services.pubsub as any;
-			const peerMap = pubsub?.peers;
-			if (peerMap?.entries) {
-				for (const [hash, peer] of peerMap.entries()) {
-					addHash(peer?.publicKey?.hashcode?.());
-					addHash(hash);
-					if (hashes.length >= LOCAL_REACHABLE_PEERS_MAX) break;
-				}
-			}
-
-			if (hashes.length < LOCAL_REACHABLE_PEERS_MAX) {
-				const connectionManager = pubsub?.components?.connectionManager;
-				for (const conn of connectionManager?.getConnections?.() ?? []) {
-					const peerId = conn?.remotePeer;
-					if (!peerId) continue;
-					try {
-						addHash(getPublicKeyFromPeerId(peerId).hashcode());
-					} catch {
-						// Best-effort only.
-					}
-					if (hashes.length >= LOCAL_REACHABLE_PEERS_MAX) break;
-				}
-			}
-
-			if (hashes.length < LOCAL_REACHABLE_PEERS_MAX) {
-				try {
-					for (const subscriber of (await pubsub.getSubscribers(topic)) ?? []) {
-						addHash(subscriber?.hashcode?.());
-						if (hashes.length >= LOCAL_REACHABLE_PEERS_MAX) break;
-					}
-				} catch {
-					// Local reachability is best-effort.
-				}
-			}
-
-			return hashes;
-		})();
-		entry.inFlight = inFlight;
-		cache.set(topic, entry);
-
-		try {
-			const hashes = await inFlight;
-			if (cache.get(topic) === entry) {
-				entry.hashes = hashes;
-				entry.expiresAt = Date.now() + LOCAL_REACHABLE_PEERS_CACHE_TTL_MS;
-				entry.inFlight = undefined;
-			}
-			return hashes.slice();
-		} catch (error) {
-			if (cache.get(topic) === entry) cache.delete(topic);
-			throw error;
+			this._reachablePeers = known;
 		}
+		return known.peers;
 	}
 
-	private async _getTopicSubscribers(
-		topic: string,
-	): Promise<PublicSignKey[] | undefined> {
-		const cached = this._topicSubscribersCache.get(topic);
-		if (cached && cached.expiresAt > Date.now()) {
-			return cached.keys.slice();
-		}
-
-		const maxPeers = 64;
-		const cache = (keys: PublicSignKey[]) => {
-			this._topicSubscribersCache.set(topic, {
-				expiresAt: Date.now() + TOPIC_SUBSCRIBERS_CACHE_TTL_MS,
-				keys,
-			});
-			return keys.slice();
-		};
-
+	private async findReachablePeers(): Promise<ReadonlySet<string>> {
 		const selfHash = this.node.identity.publicKey.hashcode();
-		const hashes = new Set<string>();
-		const keysByHash = new Map<string, PublicSignKey>();
-		const addHash = (hash: string | undefined) => {
-			if (!hash || hash === selfHash || keysByHash.has(hash)) {
-				return;
+		const peers = new Set<string>();
+		const add = (hashes: Iterable<string>) => {
+			for (const hash of hashes) {
+				if (peers.size >= REACHABLE_PEERS_MAX) return;
+				if (hash && hash !== selfHash) peers.add(hash);
 			}
-			hashes.add(hash);
 		};
-		const addKey = (key: PublicSignKey | undefined) => {
-			if (!key) {
-				return;
-			}
-			const hash = key.hashcode();
-			if (hash === selfHash) {
-				return;
-			}
-			hashes.delete(hash);
-			keysByHash.set(hash, key);
-		};
-
-		// Fanout is a useful hint, but it can lag direct pubsub connectivity. Keep
-		// collecting other local views instead of treating an empty fanout snapshot as
-		// authoritative absence.
-		if (
-			this._fanoutChannel &&
-			(topic === this.topic || topic === this.rpc.topic)
-		) {
-			for (const hash of this._fanoutChannel.getPeerHashes({
-				includeSelf: false,
-			})) {
-				addHash(hash);
-				if (hashes.size + keysByHash.size >= maxPeers) break;
-			}
-		}
-
-		// Already-connected peer streams are cheap and are the strongest local signal
-		// when fanout/provider membership is stale.
-		const peerMap: Map<string, { publicKey?: PublicSignKey }> | undefined = (
-			this.node.services.pubsub as any
-		)?.peers;
-		if (peerMap?.entries) {
-			for (const [hash, peer] of peerMap.entries()) {
-				addKey(peer?.publicKey);
-				addHash(hash);
-				if (hashes.size + keysByHash.size >= maxPeers) break;
-			}
-		}
-
-		// Libp2p connections cover bootstrap/direct peers even before a higher-level
-		// topic subscriber snapshot has converged.
-		if (hashes.size + keysByHash.size < maxPeers) {
-			const connectionManager = (this.node.services.pubsub as any)?.components
-				?.connectionManager;
-			const connections = connectionManager?.getConnections?.() ?? [];
-			for (const conn of connections) {
-				const peerId = conn?.remotePeer;
-				if (!peerId) continue;
-				try {
-					addKey(getPublicKeyFromPeerId(peerId));
-					if (hashes.size + keysByHash.size >= maxPeers) break;
-				} catch {
-					// Best-effort only.
-				}
-			}
-		}
-
-		// Best-effort provider discovery (bounded). This requires bootstrap trackers.
-		if (hashes.size + keysByHash.size < maxPeers) {
+		const pubsub = this.node.services.pubsub as any;
+		add(pubsub?.peers?.keys() ?? []);
+		// Connected peers, also before their streams are open.
+		for (const connection of pubsub?.components?.connectionManager?.getConnections?.() ??
+			[]) {
 			try {
-				const fanoutService = getSharedLogFanoutService(this.node.services);
-				if (fanoutService?.queryProviders) {
-					const ns = `shared-log|${this.topic}`;
-					const seed = hashToSeed32(topic);
-					const providers: string[] = await fanoutService.queryProviders(ns, {
-						want: maxPeers - keysByHash.size - hashes.size,
-						seed,
-					});
-					for (const hash of providers ?? []) {
-						addHash(hash);
-						if (hashes.size + keysByHash.size >= maxPeers) break;
-					}
-				}
+				add([getPublicKeyFromPeerId(connection.remotePeer).hashcode()]);
 			} catch {
-				// Best-effort only.
+				// Its peer id carries no key.
 			}
 		}
-
-		if (hashes.size === 0 && keysByHash.size === 0) return cache([]);
-
-		const unresolvedHashes = [...hashes].slice(
-			0,
-			Math.max(0, maxPeers - keysByHash.size),
-		);
-		const keys = await Promise.all(
-			unresolvedHashes.map((hash) => this._resolvePublicKeyFromHash(hash)),
-		);
-		for (const key of keys) {
-			addKey(key);
+		if (peers.size < REACHABLE_PEERS_MAX) {
+			try {
+				const subscribers: PublicSignKey[] | undefined =
+					await pubsub.getSubscribers(this.topic);
+				add((subscribers ?? []).map((key) => key.hashcode()));
+			} catch {
+				// Pubsub is not ready.
+			}
 		}
-		return cache([...keysByHash.values()].slice(0, maxPeers));
+		add(this._fanoutChannel?.getPeerHashes({ includeSelf: false }) ?? []);
+		return peers;
 	}
 
-	private invalidateTopicSubscribersCache(...topics: (string | undefined)[]) {
-		for (const topic of topics) {
-			if (!topic) continue;
-			this._topicSubscribersCache.delete(topic);
-			this._localReachablePeerHashesCache?.delete(topic);
-		}
+	private invalidateReachablePeers() {
+		this._reachablePeers = undefined;
 		this.invalidateLeaderSelectionContextCache();
 	}
 
-	private invalidateSharedLogTopicSubscribersCache() {
-		this.invalidateTopicSubscribersCache(this.topic, this.rpc.topic);
-	}
-
 	private invalidateLeaderSelectionContextCache() {
-		this._entryInventoryRecovery?.restartActive();
 		if (this._instanceLifecycle) {
 			this._instanceLifecycle._receiveOwnershipRevision++;
 		}
@@ -9033,7 +8313,7 @@ export class SharedLog<
 		// leases below still own all cleanup until their actual finally settles.
 		for (const bucket of buckets) {
 			bucket.controller.abort(
-				new SyncReceiveAbortError("peer receive generation draining"),
+				new AbortError("peer receive generation draining"),
 			);
 		}
 		try {
@@ -9235,9 +8515,7 @@ export class SharedLog<
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativeCoordinateState =
-			this._nativeBackbone ?? this._nativeSharedLogState;
-		const nativeHashes = nativeCoordinateState?.getEntryCoordinateHashes();
+		const nativeHashes = this._nativeBackbone?.getEntryCoordinateHashes();
 		const indexedHashes = nativeHashes
 			? new Set(nativeHashes)
 			: new Set(
@@ -9411,6 +8689,14 @@ export class SharedLog<
 				return [];
 			}
 
+			const owned =
+				reset || rangeArgs.some((rangeArg) => rangeArg.offset == null)
+					? await this.getMyReplicationSegments()
+					: [];
+			this.throwIfReplicationOwnershipLifecycleInactive(
+				replicationOwnershipLifecycleController,
+			);
+
 			for (const rangeArg of rangeArgs) {
 				let timestamp: bigint | undefined = undefined;
 				if (rangeArg.id != null) {
@@ -9441,25 +8727,36 @@ export class SharedLog<
 				let factorDenormalized = !normalized
 					? factor
 					: this.indexableDomain.numbers.denormalize(factor as number);
-				rangesToReplicate.push(
-					new this.indexableDomain.constructorRange({
-						id: rangeArg.id,
-						// @ts-ignore
-						offset: offset,
-						// @ts-ignore
-						width: (factor === "all"
-							? fullWidth
-							: factor === "right"
-								? // @ts-ignore
-									fullWidth - offset
-								: factorDenormalized) as NumberFromType<R>,
-						publicKeyHash: this.node.identity.publicKey.hashcode(),
-						mode: rangeArg.strict
-							? ReplicationIntent.Strict
-							: ReplicationIntent.NonStrict, // automatic means that this range might be reused later for dynamic replication behaviour
-						timestamp: timestamp ?? BigInt(+new Date()),
-					}),
-				);
+				const range = new this.indexableDomain.constructorRange({
+					id: rangeArg.id,
+					// @ts-ignore
+					offset: offset,
+					// @ts-ignore
+					width: (factor === "all"
+						? fullWidth
+						: factor === "right"
+							? // @ts-ignore
+								fullWidth - offset
+							: factorDenormalized) as NumberFromType<R>,
+					publicKeyHash: this.node.identity.publicKey.hashcode(),
+					mode: rangeArg.strict
+						? ReplicationIntent.Strict
+						: ReplicationIntent.NonStrict, // automatic means that this range might be reused later for dynamic replication behaviour
+					timestamp: timestamp ?? BigInt(+new Date()),
+				});
+				// Asking again for what is already replicated, as every restart does,
+				// keeps that range. A new one makes this log and its peers examine
+				// every entry, and at another offset it also moves data.
+				const kept =
+					rangeArg.id == null
+						? owned.findIndex((existing) =>
+								rangeArg.offset == null
+									? existing.width === range.width &&
+										existing.mode === range.mode
+									: existing.equalRange(range),
+							)
+						: -1;
+				rangesToReplicate.push(kept === -1 ? range : owned.splice(kept, 1)[0]!);
 			}
 
 			if (mergeSegments) {
@@ -9618,24 +8915,21 @@ export class SharedLog<
 	setupDebouncedRebalancing(options?: DynamicReplicationOptions<R>) {
 		this.cpuUsage?.stop?.();
 
-		this.replicationController = new PIDReplicationController(
-			this.node.identity.publicKey.hashcode(),
-			{
-				storage:
-					options?.limits?.storage != null
-						? { max: options?.limits?.storage }
-						: undefined,
-				cpu:
-					options?.limits?.cpu != null
-						? {
-								max:
-									typeof options?.limits?.cpu === "object"
-										? options.limits.cpu.max
-										: options?.limits?.cpu,
-							}
-						: undefined,
-			},
-		);
+		this.replicationController = new ReplicationController({
+			storage:
+				options?.limits?.storage != null
+					? { max: options?.limits?.storage }
+					: undefined,
+			cpu:
+				options?.limits?.cpu != null
+					? {
+							max:
+								typeof options?.limits?.cpu === "object"
+									? options.limits.cpu.max
+									: options?.limits?.cpu,
+						}
+					: undefined,
+		});
 
 		this.cpuUsage =
 			options?.limits?.cpu && typeof options?.limits?.cpu === "object"
@@ -9982,7 +9276,6 @@ export class SharedLog<
 		key: PublicSignKey | string,
 		options?: {
 			cleanupIfSubscriptionSuperseded?: boolean;
-			expectedWarmupSession?: WarmupSession | null;
 			noEvent?: boolean;
 			onRemoved?: (state: { wasReplicator: boolean }) => void;
 			replicationLifecycleController?: AbortController;
@@ -9998,10 +9291,6 @@ export class SharedLog<
 			replicationOwnershipLifecycleController,
 		);
 		const keyHash = typeof key === "string" ? key : key.hashcode();
-		const expectedWarmupSession =
-			options?.expectedWarmupSession !== undefined
-				? options.expectedWarmupSession
-				: (this.joinWarmup._warmupSessionsByTarget.get(keyHash) ?? null);
 		// Stage 3 (seam 1): the three ownership predicates delegate onto the
 		// session registry / instance lifecycle. `undefined` keeps meaning
 		// "removal not scoped to that identity" — the guards stay in the
@@ -10018,15 +9307,6 @@ export class SharedLog<
 			this._instanceLifecycle!.isActiveFor(
 				replicationOwnershipLifecycleController,
 			);
-		const cancelExpectedJoinWarmupTarget = () => {
-			if (
-				expectedWarmupSession !== null &&
-				this.joinWarmup._warmupSessionsByTarget.get(keyHash) ===
-					expectedWarmupSession
-			) {
-				this.joinWarmup.cancelJoinWarmupTarget(keyHash);
-			}
-		};
 		const isMe = this.node.identity.publicKey.hashcode() === keyHash;
 		// The registry acquire captures the gate-map instance: close/reopen
 		// replaces the map, and the release in this call's finally must drain
@@ -10071,21 +9351,11 @@ export class SharedLog<
 				replicationOwnershipLifecycleController,
 			);
 			await blockAndDrainPeerReceives();
-			this.removePeerFromGidPeerHistory(keyHash);
 			this.cleanupPeerDisconnectTracking(
 				keyHash,
 				replicationOwnershipLifecycleController,
 			);
-			this.removeRepairFrontierTarget(keyHash, {
-				expectedWarmupSession,
-			});
-			this._recentRepairDispatch.delete(keyHash);
-			if (!isMe) {
-				await this.syncronizer.onPeerDisconnected(keyHash);
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					replicationOwnershipLifecycleController,
-				);
-			}
+			this._repair?.forget(keyHash);
 		};
 		let removed = false;
 		let removalCallCompleted = false;
@@ -10168,7 +9438,6 @@ export class SharedLog<
 						) {
 							return false;
 						}
-						cancelExpectedJoinWarmupTarget();
 						if (isSpeculativePeerRemoval) {
 							// The final liveness check committed this removal. Convert its
 							// temporary quorum fence into permanent generation revocation
@@ -11272,7 +10541,7 @@ export class SharedLog<
 			// announcing both would send the same range id twice, which receivers
 			// correctly reject as an ambiguous ownership announcement.
 			const added = change.filter((x) => x.type === "added");
-			if (added.length > 0) {
+			if (range.length > 0) {
 				// Provider discovery keep-alive (best-effort). This enables bounded targeted fetches
 				// without relying on any global subscriber list.
 				try {
@@ -11283,7 +10552,8 @@ export class SharedLog<
 				} catch {
 					// Best-effort only.
 				}
-
+			}
+			if (added.length > 0) {
 				let message:
 					| FullReplicationInfoMutation
 					| AddedReplicationInfoMutation
@@ -11313,797 +10583,80 @@ export class SharedLog<
 		}
 	}
 
-	private removePeerFromGidPeerHistory(publicKeyHash: string, gid?: string) {
-		this._nativeSharedLogState?.removeGidPeer(publicKeyHash, gid);
-		this._nativeBackbone?.removeGidPeer(publicKeyHash, gid);
-		if (gid) {
-			const gidMap = this._gidPeersHistory.get(gid);
-			if (gidMap) {
-				gidMap.delete(publicKeyHash);
-
-				if (gidMap.size === 0) {
-					this._gidPeersHistory.delete(gid);
-				}
-			}
-		} else {
-			for (const key of this._gidPeersHistory.keys()) {
-				this.removePeerFromGidPeerHistory(publicKeyHash, key);
-			}
-			this.removePeerFromEntryKnownPeers(publicKeyHash);
-		}
-	}
-
-	private removePeerFromGidPeerHistoryBatch(
-		publicKeyHash: string,
-		gids: Iterable<string>,
-		options?: { skipNativeBackbone?: boolean },
-	) {
-		const gidArray = Array.isArray(gids) ? gids : [...gids];
-		if (gidArray.length === 0) {
-			return;
-		}
-		const nativeSharedLogState = this._nativeSharedLogState as
-			| (typeof this._nativeSharedLogState & {
-					removeGidPeers?: (peer: string, gids: Iterable<string>) => void;
-			  })
-			| undefined;
-		const nativeBackbone = this._nativeBackbone as
-			| (typeof this._nativeBackbone & {
-					removeGidPeers?: (peer: string, gids: Iterable<string>) => void;
-			  })
-			| undefined;
-		if (nativeSharedLogState?.removeGidPeers) {
-			nativeSharedLogState.removeGidPeers(publicKeyHash, gidArray);
-		} else if (this._nativeSharedLogState) {
-			for (const gid of gidArray) {
-				this._nativeSharedLogState.removeGidPeer(publicKeyHash, gid);
-			}
-		}
-		if (options?.skipNativeBackbone !== true) {
-			if (nativeBackbone?.removeGidPeers) {
-				nativeBackbone.removeGidPeers(publicKeyHash, gidArray);
-			} else if (this._nativeBackbone) {
-				for (const gid of gidArray) {
-					this._nativeBackbone.removeGidPeer(publicKeyHash, gid);
-				}
-			}
-		}
-		if (this._gidPeersHistory.size === 0) {
-			return;
-		}
-		for (const gid of gidArray) {
-			const gidMap = this._gidPeersHistory.get(gid);
-			if (!gidMap) {
-				continue;
-			}
-			gidMap.delete(publicKeyHash);
-			if (gidMap.size === 0) {
-				this._gidPeersHistory.delete(gid);
-			}
-		}
-	}
-
-	private deleteGidPeerHistory(gid: string) {
-		this._nativeSharedLogState?.deleteGidPeers(gid);
-		this._nativeBackbone?.deleteGidPeers(gid);
-		this._gidPeersHistory.delete(gid);
-	}
-
-	addPeersToGidPeerHistory(
-		gid: string,
-		publicKeys: Iterable<string>,
-		reset?: boolean,
-	) {
-		const publicKeyArray = [...publicKeys];
-		this._nativeSharedLogState?.addGidPeers(
-			gid,
-			publicKeyArray,
-			reset === true,
-		);
-		this._nativeBackbone?.addGidPeers(gid, publicKeyArray, reset === true);
-		let set = this._gidPeersHistory.get(gid);
-		if (!set) {
-			set = new Set();
-			this._gidPeersHistory.set(gid, set);
-		} else {
-			if (reset) {
-				set.clear();
-			}
-		}
-
-		for (const key of publicKeyArray) {
-			set.add(key);
-		}
-		return set;
-	}
-
-	private markEntriesKnownByPeer(hashes: Iterable<string>, peer: string) {
-		const hashArray = Array.isArray(hashes) ? hashes : [...hashes];
-		this._nativeSharedLogState?.markEntriesKnownByPeer(hashArray, peer);
-		this._nativeBackbone?.markEntriesKnownByPeer(hashArray, peer);
-		const now = Date.now();
-		// Growth is driven by writes, so the sweep rides the write path rather
-		// than a timer or the rebalance pass: cost stays proportional to the
-		// traffic that creates rows. Rate-limited to one pass per retention
-		// window, over a map that after the first pass holds one window of marks.
-		if (
-			now - this._entryKnownPeerObservedAtSweptAt >=
-			ENTRY_KNOWN_PEER_OBSERVED_AT_RETENTION_MS
-		) {
-			this.sweepEntryKnownPeerObservedAt(now);
-		}
-		for (const hash of hashArray) {
-			let peers = this._entryKnownPeers.get(hash);
-			if (!peers) {
-				peers = new Set();
-				this._entryKnownPeers.set(hash, peers);
-			}
-			peers.add(peer);
-
-			let observedAt = this._entryKnownPeerObservedAt.get(hash);
-			if (!observedAt) {
-				observedAt = new Map();
-				this._entryKnownPeerObservedAt.set(hash, observedAt);
-			}
-			observedAt.set(peer, now);
-			this._persistedTransferHints?.notify(hash, peer);
-		}
-	}
-
-	private removeEntriesKnownByPeer(hashes: Iterable<string>, peer: string) {
-		const hashArray = Array.isArray(hashes) ? hashes : [...hashes];
-		this._nativeSharedLogState?.removeEntriesKnownByPeer(hashArray, peer);
-		this._nativeBackbone?.removeEntriesKnownByPeer(hashArray, peer);
-		for (const hash of hashArray) {
-			const peers = this._entryKnownPeers.get(hash);
-			if (peers) {
-				peers.delete(peer);
-				if (peers.size === 0) {
-					this._entryKnownPeers.delete(hash);
-				}
-			}
-			const observedAt = this._entryKnownPeerObservedAt.get(hash);
-			if (observedAt) {
-				observedAt.delete(peer);
-				if (observedAt.size === 0) {
-					this._entryKnownPeerObservedAt.delete(hash);
-				}
-			}
-		}
-	}
-
-	private removePeerFromEntryKnownPeers(peer: string) {
-		this._nativeSharedLogState?.removePeerFromEntryKnownPeers(peer);
-		this._nativeBackbone?.removePeerFromEntryKnownPeers(peer);
-		for (const [hash, peers] of this._entryKnownPeers) {
-			peers.delete(peer);
-			if (peers.size === 0) {
-				this._entryKnownPeers.delete(hash);
-			}
-		}
-		for (const [hash, observedAt] of this._entryKnownPeerObservedAt) {
-			observedAt.delete(peer);
-			if (observedAt.size === 0) {
-				this._entryKnownPeerObservedAt.delete(hash);
-			}
-		}
-	}
-
-	private isEntryKnownByPeer(hash: string, peer: string) {
-		return this._entryKnownPeers.get(hash)?.has(peer) === true;
-	}
-
-	private isEntryRecentlyKnownByPeer(
-		hash: string,
-		peer: string,
-		maxAgeMs: number,
-	) {
-		const observedAt = this._entryKnownPeerObservedAt.get(hash)?.get(peer);
-		return observedAt != null && Date.now() - observedAt <= maxAgeMs;
-	}
-
-	/** Drop recency marks no reader can still act on.
-	 *
-	 * Touches ONLY `_entryKnownPeerObservedAt`. `_entryKnownPeers` carries
-	 * membership, not recency, and its rows stay until the peer dimension
-	 * clears them; the native mirrors have no recency dimension at all
-	 * (mark/remove/removePeer only), so this must not call into them or the
-	 * two sides would disagree.
-	 */
-	private sweepEntryKnownPeerObservedAt(now: number) {
-		for (const [hash, observedAt] of this._entryKnownPeerObservedAt) {
-			for (const [peer, timestamp] of observedAt) {
-				if (now - timestamp > ENTRY_KNOWN_PEER_OBSERVED_AT_RETENTION_MS) {
-					observedAt.delete(peer);
-				}
-			}
-			if (observedAt.size === 0) {
-				this._entryKnownPeerObservedAt.delete(hash);
-			}
-		}
-		this._entryKnownPeerObservedAtSweptAt = now;
-	}
-
-	private markRepairSweepOptimisticPeer(
-		gid: string,
-		peer: string,
-		session: WarmupSession,
-	) {
-		let peers = this._repairSweepOptimisticGidPeersPending.get(gid);
-		if (!peers) {
-			peers = new Map();
-			this._repairSweepOptimisticGidPeersPending.set(gid, peers);
-		}
-		const current = peers.get(peer);
-		peers.set(peer, {
-			count: current?.session === session ? current.count + 1 : 1,
-			session,
-		});
-		let gids = this._repairSweepOptimisticGidsByPeer.get(peer);
-		if (!gids) {
-			gids = new Set();
-			this._repairSweepOptimisticGidsByPeer.set(peer, gids);
-		}
-		gids.add(gid);
-	}
-
-	private hasPendingRepairSweepOptimisticPeer(gid: string, peer: string) {
-		return (
-			(this._repairSweepOptimisticGidPeersPending.get(gid)?.get(peer)?.count ||
-				0) > 0
-		);
-	}
-
-	private clearRepairSweepOptimisticPeer(peer: string) {
-		for (const gid of this._repairSweepOptimisticGidsByPeer.get(peer) ?? []) {
-			const peers = this._repairSweepOptimisticGidPeersPending.get(gid);
-			if (!peers) {
-				continue;
-			}
-			peers.delete(peer);
-			if (peers.size === 0) {
-				this._repairSweepOptimisticGidPeersPending.delete(gid);
-			}
-		}
-		this._repairSweepOptimisticGidsByPeer.delete(peer);
-	}
-
-	private createEntryReplicatedForRepair(properties: {
-		entry: Entry<T>;
-		coordinates: NumberFromType<R>[];
-		leaders: Map<string, { intersecting: boolean }>;
-		replicas: number;
-	}) {
-		const assignedToRangeBoundary = shouldAssignToRangeBoundary(
-			properties.leaders,
-			properties.replicas,
-		);
-		const hashNumber = this.getEntryHashNumber(properties.entry);
-		return new this.indexableDomain.constructorEntry({
-			assignedToRangeBoundary,
-			coordinates: properties.coordinates,
-			meta: properties.entry.meta,
-			metaBytes: (properties.entry as EntryWithMetaBytes).getMetaBytes?.(),
-			hash: properties.entry.hash,
-			hashNumber,
-		});
-	}
-
-	private isAssumeSyncedRepairSuppressed() {
-		return this._assumeSyncedRepairSuppressedUntil > Date.now();
-	}
-
-	private isFrontierTrackedRepairMode(mode: RepairDispatchMode) {
-		return mode !== "join-warmup";
-	}
-
-	private usesBroadRepairCandidatePlanning(mode: RepairDispatchMode) {
-		// Candidate planning may ignore stale gid-peer history, but final sends
-		// still suppress hashes that the target has already confirmed.
-		return mode === "join-authoritative" || mode === "churn";
-	}
-
-	private shouldBypassKnownPeerHints(
-		mode: RepairDispatchMode,
-		bypassKnownPeerHints?: boolean,
-	) {
-		return mode === "churn" || bypassKnownPeerHints === true;
-	}
-
-	private async sleepTracked(
-		delayMs: number,
-		repairLifecycleController: AbortController,
-	) {
-		if (delayMs <= 0) {
-			return this.isRepairLifecycleActive(repairLifecycleController);
-		}
-		if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-			return false;
-		}
-		await new Promise<void>((resolve) => {
-			let settled = false;
-			const settle = () => {
-				if (settled) {
-					return;
-				}
-				settled = true;
-				clearTimeout(timer);
-				this._repairRetryTimers.delete(timer);
-				repairLifecycleController.signal.removeEventListener("abort", settle);
-				resolve();
-			};
-			const timer = setTimeout(settle, delayMs);
-			timer.unref?.();
-			this._repairRetryTimers.add(timer);
-			repairLifecycleController.signal.addEventListener("abort", settle, {
-				once: true,
-			});
-			if (repairLifecycleController.signal.aborted) {
-				settle();
-			}
-		});
-		return this.isRepairLifecycleActive(repairLifecycleController);
-	}
-
-	private queueRepairFrontierEntries(
-		mode: RepairDispatchMode,
-		target: string,
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-		options?: { bypassKnownPeerHints?: boolean },
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	): boolean {
-		if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-			return false;
-		}
-		let targets = this._repairFrontierByMode.get(mode);
-		if (!targets) {
-			targets = new Map();
-			this._repairFrontierByMode.set(mode, targets);
-		}
-		let pending = targets.get(target);
-		if (!pending) {
-			pending = new Map();
-			targets.set(target, pending);
-		}
-		for (const [hash, entry] of entries) {
-			pending.set(hash, entry);
-		}
-		if (options?.bypassKnownPeerHints === true) {
-			this._repairFrontierBypassKnownPeersByMode.get(mode)?.add(target);
-		}
-		return true;
-	}
-
-	private clearRepairFrontierHashes(
-		target: string,
-		hashes: Iterable<string>,
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-		options?: { keepBypassingFrontiers?: boolean },
-	) {
-		if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-			return;
-		}
-		const hashList = [...hashes];
-		if (hashList.length === 0) {
-			return;
-		}
-		for (const mode of REPAIR_DISPATCH_MODES) {
-			if (
-				options?.keepBypassingFrontiers === true &&
-				this._repairFrontierBypassKnownPeersByMode.get(mode)?.has(target)
-			) {
-				continue;
-			}
-			const pending = this._repairFrontierByMode.get(mode)?.get(target);
-			if (!pending) {
-				continue;
-			}
-			for (const hash of hashList) {
-				pending.delete(hash);
-			}
-			if (pending.size === 0) {
-				this._repairFrontierByMode.get(mode)?.delete(target);
-				this._repairFrontierBypassKnownPeersByMode.get(mode)?.delete(target);
-			}
-		}
-	}
-
-	private async getFullReplicaRepairCandidates(
-		extraPeers?: Iterable<string>,
-		options?: { includeSubscribers?: boolean },
-	) {
-		const candidates = new Set<string>([
-			this.node.identity.publicKey.hashcode(),
-		]);
-		try {
-			for (const peer of await this.getReplicators()) {
-				candidates.add(peer);
-			}
-		} catch {
-			for (const peer of this.uniqueReplicators) {
-				candidates.add(peer);
-			}
-		}
-		for (const peer of extraPeers ?? []) {
-			candidates.add(peer);
-		}
-		if (options?.includeSubscribers !== false) {
-			try {
-				for (const subscriber of (await this._getTopicSubscribers(
-					this.topic,
-				)) ?? []) {
-					candidates.add(subscriber.hashcode());
-				}
-			} catch {
-				// Best-effort only; explicit repair peers still keep the path safe.
-			}
-		}
-		return candidates;
-	}
-
-	private async getNativeFullReplicaDeliveryCandidates(
-		minReplicas: number,
-		selfHash: string,
-	): Promise<Set<string>> {
-		const source = (this._nativeBackbone ?? this._nativeSharedLogState) as
-			| NativeFullReplicaCandidateSource
-			| undefined;
-		if (typeof source?.fullReplicaCandidatesFor === "function") {
-			return new Set(source.fullReplicaCandidatesFor(minReplicas, selfHash));
-		}
-		return this.getFullReplicaRepairCandidates(undefined, {
-			includeSubscribers: false,
-		});
-	}
-
-	private removeRepairFrontierTarget(
-		target: string,
-		options?: { expectedWarmupSession?: WarmupSession | null },
-	) {
-		this._entryInventoryRecovery?.forget(target);
-		this.forgetEntryInventoryConfirmations(target);
-		if (
-			options?.expectedWarmupSession === undefined ||
-			(options.expectedWarmupSession !== null &&
-				this.joinWarmup._warmupSessionsByTarget.get(target) ===
-					options.expectedWarmupSession)
-		) {
-			this.joinWarmup.cancelJoinWarmupTarget(target);
-		}
-		for (const mode of REPAIR_DISPATCH_MODES) {
-			this._repairFrontierByMode.get(mode)?.delete(target);
-			this._repairFrontierActiveTargetsByMode.get(mode)?.delete(target);
-			this._repairFrontierBypassKnownPeersByMode.get(mode)?.delete(target);
-		}
-	}
-
-	private isEntryInventoryPeerCurrent(
-		peer: string,
-		session: PeerSession,
-	): boolean {
-		return (
-			!this.closed &&
-			session.phase === "open" &&
-			session.isActive() &&
-			this._peerSessions.isCurrent(peer, session)
-		);
+	/** Whether peers can lead entries outside of their ranges if these are strict. */
+	private get includeStrictFullReplica(): boolean {
+		return this._logProperties?.strictFullReplicaFallback !== false;
 	}
 
 	/**
-	 * The peer's confirmations for this scope. A record from another scope is
-	 * replaced by an empty one.
+	 * The peers that should hold every entry, and whether each replicator has a
+	 * range that covers them all, this peer included.
 	 */
-	private entryInventoryConfirmationsFor(
-		peer: string,
-		scope: Omit<EntryInventoryConfirmations, "hashes">,
-	): EntryInventoryConfirmations {
-		const records = (this._entryInventoryConfirmed ??= new Map<
-			string,
-			EntryInventoryConfirmations
-		>());
-		const existing = records.get(peer);
-		if (
-			existing &&
-			existing.session === scope.session &&
-			existing.transportSession === scope.transportSession &&
-			existing.receiveEpoch === scope.receiveEpoch &&
-			existing.revision === scope.revision &&
-			existing.lower === scope.lower
-		) {
-			return existing;
+	private async getFullReplicas(): Promise<{
+		peers: Set<string>;
+		allCoverAll: boolean;
+	}> {
+		if (this.hasCustomFindLeaders()) {
+			return { peers: new Set(), allCoverAll: false };
 		}
-		if (existing) {
-			this._entryInventoryConfirmedTotal =
-				(this._entryInventoryConfirmedTotal ?? 0) - existing.hashes.size;
-		}
-		const record: EntryInventoryConfirmations = {
-			...scope,
-			hashes: new Set(),
-		};
-		records.set(peer, record);
-		return record;
-	}
-
-	private recordEntryInventoryConfirmations(
-		peer: string,
-		confirmed: EntryInventoryConfirmations,
-		present: ReadonlySet<string>,
-		isCurrent: () => boolean,
-	) {
-		if (!isCurrent() || this._entryInventoryConfirmed?.get(peer) !== confirmed)
-			return;
-		const limit =
-			this.entryInventoryConfirmedLimit ?? ENTRY_INVENTORY_CONFIRMED_LIMIT;
-		let total = this._entryInventoryConfirmedTotal ?? 0;
-		for (const hash of present) {
-			if (total >= limit) break;
-			if (confirmed.hashes.has(hash)) continue;
-			confirmed.hashes.add(hash);
-			total++;
-		}
-		this._entryInventoryConfirmedTotal = total;
-	}
-
-	/** Drops the peer's record, or only `confirmed` when it is given. */
-	private forgetEntryInventoryConfirmations(
-		peer: string,
-		confirmed?: EntryInventoryConfirmations,
-	) {
-		const existing = this._entryInventoryConfirmed?.get(peer);
-		if (!existing || (confirmed !== undefined && existing !== confirmed))
-			return;
-		this._entryInventoryConfirmed!.delete(peer);
-		this._entryInventoryConfirmedTotal =
-			(this._entryInventoryConfirmedTotal ?? 0) - existing.hashes.size;
-	}
-
-	private recoverPeerEntryInventory(
-		peer: string,
-		session: PeerSession,
-		jobSignal: AbortSignal,
-	): EntryInventoryPass {
-		const terminal = (result: "complete" | "retry"): EntryInventoryPass => ({
-			next: async () => result,
-			close: () => {},
-		});
-		const transportSession = this._peerSyncCapabilitySessions.get(peer);
-		if (transportSession === undefined) return terminal("retry");
-		if (
-			((this._peerSyncCapabilities.get(peer) ?? 0) &
-				SYNC_CAPABILITY_ENTRY_INVENTORY) ===
-			0
-		) {
-			// Old peers keep their existing synchronization behavior. An unsupported
-			// pass is never exposed as a caught-up or durable-replication signal.
-			return terminal("complete");
-		}
-		const lifecycle = this.captureReplicationOwnershipLifecycle();
-		const signal = AbortSignal.any([
-			jobSignal,
-			lifecycle.signal,
-			this._closeController.signal,
-		]);
-		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
-		const receiveEpoch = this._peerSessions.receiveEpoch(peer);
-		const lower = this.log.entryIndex;
-		const generation = lower.captureMutationGeneration();
-		// Every fence except the entry-index generation. What the peer reports
-		// present stays true across local writes, so it is kept while this holds.
-		const presenceCurrent = () =>
-			!signal.aborted &&
-			lower === this.log.entryIndex &&
-			this.isEntryInventoryPeerCurrent(peer, session) &&
-			!this._peerSessions.isReplicationInfoBlocked(peer) &&
-			this._peerSessions.isReceiveCleanupGateOpen(peer) &&
-			this._peerSessions.receiveEpoch(peer) === receiveEpoch &&
-			this._peerSyncCapabilitySessions.get(peer) === transportSession &&
-			this.isReceiveOwnershipSnapshotStable(revision);
-		const current = () =>
-			presenceCurrent() &&
-			generation !== undefined &&
-			lower.isMutationGenerationCurrent(generation);
-		if (!current()) return terminal("retry");
-		const cursor = this._coordinates.scanAuthoritativeCoordinateKeys({
-			pageSize: ENTRY_INVENTORY_PAGE_SIZE,
-			signal,
-		});
-		if (!cursor) return terminal("complete"); // No unbounded iterate/all fallback.
-		const confirmed = this.entryInventoryConfirmationsFor(peer, {
-			session,
-			transportSession,
-			receiveEpoch,
-			revision,
-			lower,
-		});
-		let incomplete = false;
+		const ranges = await this.getRangeSummaries();
+		const replicators = new Set(ranges.map(({ hash }) => hash));
+		const covering = new Set(
+			ranges.filter(({ coversAll }) => coversAll).map(({ hash }) => hash),
+		);
+		const allLead =
+			replicators.size <= this.replicas.min.getValue(this) &&
+			!ranges.some(({ isStrict }) => isStrict);
 		return {
-			next: async () => {
-				if (!current()) return "retry";
-				const page = await cursor.next();
-				if (
-					!current() ||
-					(page.status !== "more" && page.status !== "complete")
-				)
-					return "retry";
-				const hashes: string[] = [];
-				for (const key of page.keys) {
-					if (typeof key !== "string")
-						throw new Error("Coordinate inventory key is not a hash");
-					// The peer already confirmed it in this scope.
-					if (confirmed.hashes.has(key)) continue;
-					const coordinate =
-						await this._coordinates.getAuthoritativeCoordinateEntryForInventory(
-							key,
-						);
-					if (!current()) return "retry";
-					if (!coordinate) return "retry";
-					const leaders = await this.findLeadersFromEntry(
-						coordinate,
-						decodeReplicas(coordinate).getValue(this),
-						{ roleAge: 0, freshLeaderPlan: true },
-						lifecycle,
-					);
-					if (!current()) return "retry";
-					if (leaders.has(peer)) hashes.push(key);
-				}
-				if (
-					hashes.length > 0 &&
-					!(await this.recoverEntryInventoryPage(
-						peer,
-						transportSession,
-						hashes,
-						signal,
-						current,
-						(present) =>
-							this.recordEntryInventoryConfirmations(
-								peer,
-								confirmed,
-								present,
-								presenceCurrent,
-							),
-					))
-				) {
-					// A missed page is not proof of presence. Keep walking so loss or
-					// an authorization rejection near the start cannot starve the tail.
-					incomplete = true;
-				}
-				if (!current()) return "retry";
-				if (page.status === "complete") {
-					if (incomplete) return "retry";
-					this.forgetEntryInventoryConfirmations(peer, confirmed);
-					return "complete";
-				}
-				// Page-local arrays fall out of scope before the scheduler parks this
-				// pass. Only cursor position, fences, `incomplete` and the bounded
-				// confirmation record survive a turn.
-				return "more";
-			},
-			close: () => cursor.close(),
+			peers: allLead ? replicators : covering,
+			allCoverAll:
+				covering.size === replicators.size &&
+				covering.has(this.node.identity.publicKey.hashcode()),
 		};
 	}
 
-	private async requestEntryInventoryPage(
-		peer: string,
-		transportSession: bigint,
-		hashes: string[],
-		pageSignal: AbortSignal,
-		current: () => boolean,
-	) {
-		const requested = new Set(hashes);
-		let physical: Promise<void> | undefined;
-		let responses: Awaited<ReturnType<typeof this.rpc.request>>;
-		try {
-			responses = await this.rpc.request(
-				new RequestEntryInventoryV1({
-					expectedReceiverSession: transportSession,
-					hashes,
-				}),
-				{
-					mode: new SilentDelivery({ to: [peer], redundancy: 1 }),
-					amount: 1,
-					priority: SYNC_MESSAGE_PRIORITY,
-					timeout: 1_000,
-					signal: pageSignal,
-					isCurrent: current,
-					onPhysicalSettlement: (settled) => {
-						physical = settled;
-					},
-				},
-			);
-		} finally {
-			// RPC timeout/abort can precede publish settlement. Keep this worker
-			// charged until the physical operation actually relinquishes ownership.
-			await physical;
-		}
-		if (responses.length !== 1) return;
-		const result = responses[0]!;
-		if (
-			!(result.response instanceof ConfirmEntriesMessage) ||
-			result.from?.hashcode() !== peer ||
-			result.message.header.session !== transportSession ||
-			result.response.hashes.length > hashes.length
-		)
-			return;
-		const present = new Set(result.response.hashes);
-		if (
-			present.size !== result.response.hashes.length ||
-			[...present].some((hash) => !requested.has(hash))
-		)
-			return;
-		return present;
+	private async getRangeSummaries() {
+		const all = BigInt(this.indexableDomain.numbers.maxValue);
+		const ranges = await this.replicationIndex
+			.iterate(
+				{},
+				{ reference: true, shape: { hash: true, width: true, mode: true } },
+			)
+			.all();
+		return ranges.map(({ value: { hash, width, mode } }) => ({
+			hash,
+			coversAll: BigInt(width) === all,
+			/** Its peer leads no other entries because of it. */
+			isStrict:
+				mode === ReplicationIntent.Strict && !this.includeStrictFullReplica,
+		}));
 	}
 
-	private async recoverEntryInventoryPage(
-		peer: string,
-		transportSession: bigint,
-		hashes: string[],
-		signal: AbortSignal,
-		isCurrent: () => boolean,
-		onPresent?: (present: ReadonlySet<string>) => void,
-	): Promise<boolean> {
-		const deadline = new AbortController();
-		const timer = setTimeout(() => deadline.abort(), 2_000);
-		const pageSignal = AbortSignal.any([signal, deadline.signal]);
-		const current = () => !pageSignal.aborted && isCurrent();
-		let sent = false;
-		try {
-			while (current()) {
-				await this.waitForPersistedReceiptEgressAdmission(
-					peer,
-					transportSession,
-					hashes.length,
-					pageSignal,
-				);
-				if (!current()) return false;
-				const present = await this.requestEntryInventoryPage(
-					peer,
-					transportSession,
-					hashes,
-					pageSignal,
-					current,
-				);
-				if (!present) return false;
-				// A reply that crossed a local write is never acted on, but what the
-				// peer reported present is still true, so the caller may keep it.
-				onPresent?.(present);
-				if (!current()) return false;
-				const missing = hashes.filter((hash) => !present.has(hash));
-				if (missing.length === 0) return true;
-				if (!sent) {
-					// Do not consult old uncorrelated confirmation hints. Only this fresh
-					// response determines the payload subset, through normal canAppend.
-					for await (const message of createExactExchangeHeadsMessages(
-						this.log,
-						missing,
-						current,
-					)) {
-						if (!current()) return false;
-						message.reserved[0] |= EXCHANGE_HEADS_REPAIR_HINT;
-						await this.rpc.send(message, {
-							mode: new SilentDelivery({ to: [peer], redundancy: 1 }),
-							priority: SYNC_MESSAGE_PRIORITY,
-							signal: pageSignal,
-							isCurrent: current,
-						});
-					}
-					sent = true;
-				}
-				await delay(100, { signal: pageSignal });
-			}
-			return false;
-		} catch (error) {
-			if (
-				!current() ||
-				error instanceof AbortError ||
-				error instanceof TimeoutError
-			)
-				return false;
-			throw error;
-		} finally {
-			clearTimeout(timer);
+	/**
+	 * This peer and every other replicator if there are at most `minReplicas` of
+	 * them, so that each should hold every entry, and none otherwise.
+	 */
+	private getFullReplicaCandidates(
+		minReplicas: number,
+	): MaybePromise<Set<string>> {
+		const selfHash = this.node.identity.publicKey.hashcode();
+		const planner = this._nativeBackbone ?? this._nativeRangePlanner;
+		if (planner) {
+			return new Set(
+				planner.fullReplicaCandidatesFor(
+					minReplicas,
+					selfHash,
+					this.includeStrictFullReplica,
+				),
+			);
 		}
+		return this.getRangeSummaries().then((ranges) => {
+			const peers = new Set([selfHash]);
+			for (const { hash, isStrict } of ranges) {
+				if (!isStrict) peers.add(hash);
+			}
+			return peers.size > minReplicas ? new Set() : peers;
+		});
 	}
 
 	private async sendRepairConfirmation(
@@ -12111,6 +10664,7 @@ export class SharedLog<
 		hashes: Iterable<string>,
 	) {
 		const uniqueHashes = [...new Set(hashes)];
+		this._repair?.received(target.hashcode(), uniqueHashes);
 		for (
 			let i = 0;
 			i < uniqueHashes.length;
@@ -12352,1445 +10906,160 @@ export class SharedLog<
 		}
 	}
 
-	private async pushRepairEntries(
-		target: string,
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-		isStillCurrent: () => boolean = () => true,
-		signal?: AbortSignal,
-	) {
-		return this.pushEntryHashes(target, [...entries.keys()], {
-			isStillCurrent,
-			priority: SYNC_MESSAGE_PRIORITY,
-			repairHint: true,
-			signal,
-		});
-	}
-
-	private async sendRepairEntriesWithTransport(
-		target: string,
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-		transport: RepairTransportMode,
-		options?: {
-			bypassKnownPeers?: boolean;
-			bypassRecentKnownPeers?: boolean;
-			isStillCurrent?: () => boolean;
-			signal?: AbortSignal;
-		},
-		mode?: RepairDispatchMode,
-	) {
-		const ownerIsCurrent = options?.isStillCurrent ?? (() => true);
-		if (!ownerIsCurrent()) return;
-		const lower = this.log.entryIndex;
-		const generation = lower.captureMutationGeneration();
-		const session = this._peerSessions.current(target);
-		const receiveEpoch = this._peerSessions.receiveEpoch(target);
-		const isStillCurrent = () =>
-			ownerIsCurrent() &&
-			!options?.signal?.aborted &&
-			generation !== undefined &&
-			lower === this.log.entryIndex &&
-			lower.isMutationGenerationCurrent(generation) &&
-			this._peerSessions.current(target) === session &&
-			this._peerSessions.receiveEpoch(target) === receiveEpoch;
-		if (generation === undefined || options?.signal?.aborted) {
-			return;
-		}
-		const unknownEntries = new Map<string, RepairDispatchEntry<R>>();
-		const knownHashes: string[] = [];
-		const profile = this._logProperties?.sync?.profile;
-		const startedAt = syncProfileStart(profile);
-		const inputEntries = profile ? entries.size : 0;
-		let selectedEntries = 0;
-		let lastObservedCurrent = true;
-		let outcome = "stale";
-		try {
-			for (const [hash, entry] of entries) {
-				if (
-					(options?.bypassRecentKnownPeers ||
-						!this.isEntryRecentlyKnownByPeer(
-							hash,
-							target,
-							RECENT_KNOWN_REPAIR_SUPPRESSION_MS,
-						)) &&
-					(options?.bypassKnownPeers || !this.isEntryKnownByPeer(hash, target))
-				) {
-					unknownEntries.set(hash, entry);
-				} else {
-					knownHashes.push(hash);
-				}
-			}
-			// A repair frontier can outlive local CUT/prune removal. Recheck the
-			// authoritative lower log before offering those hashes, in bounded reads.
-			// Absence retires only our stale send obligation, never remote presence.
-			const candidates = unknownEntries.keys();
-			while (unknownEntries.size > 0) {
-				const chunk: string[] = [];
-				while (chunk.length < REPAIR_SWEEP_ENTRY_BATCH_SIZE) {
-					const next = candidates.next();
-					if (next.done) break;
-					chunk.push(next.value);
-				}
-				if (chunk.length === 0) break;
-				const present = await this.log.hasMany(chunk);
-				if (!isStillCurrent()) return;
-				const absent = chunk.filter((hash) => !present.has(hash));
-				for (const hash of absent) unknownEntries.delete(hash);
-				if (absent.length > 0) this.clearRepairFrontierHashes(target, absent);
-			}
-			// A custom synchronizer may mutate the Map once it receives it.
-			if (profile) selectedEntries = unknownEntries.size;
-			if (!isStillCurrent()) return;
-			// A known mark retires the hash only from frontiers that honour marks.
-			// A frontier that bypasses them (a peer whose marks may belong to its
-			// previous process, or churn) keeps the hash and its bypass until its
-			// own dispatch offers it and the peer confirms it.
-			this.clearRepairFrontierHashes(target, knownHashes, undefined, {
-				keepBypassingFrontiers: true,
-			});
-			if (unknownEntries.size === 0) {
-				outcome =
-					knownHashes.length === entries.size ? "known-suppressed" : "not-held";
-				return;
-			}
-			if (transport === "simple") {
-				// Observe only checks the lower path already makes, without adding
-				// lifecycle decisions or wrapping the disabled-profiling path.
-				const dispatchIsStillCurrent = profile
-					? () => (lastObservedCurrent = isStillCurrent())
-					: isStillCurrent;
-				// Fallback repair does not wait for the maybe-sync round trip.
-				await this.pushRepairEntries(
-					target,
-					unknownEntries,
-					dispatchIsStillCurrent,
-					options?.signal,
-				);
-			} else {
-				const syncEntries = this._logProperties?.sync?.priority
-					? (this._coordinates.materializeRepairDispatchEntries(
-							unknownEntries,
-						) as unknown as Map<string, SyncEntryCoordinates<R>>)
-					: (unknownEntries as Map<string, SyncEntryCoordinates<R>>);
-				if (!isStillCurrent()) return;
-				await this.syncronizer.onMaybeMissingEntries({
-					entries: syncEntries,
-					targets: [target],
-					signal: options?.signal,
-				});
-			}
-			outcome = !lastObservedCurrent
-				? "stale"
-				: options?.signal?.aborted
-					? "cancelled"
-					: "dispatched";
-		} catch (error) {
-			outcome = "error";
-			throw error;
-		} finally {
-			if (profile) {
-				emitAdvisorySyncProfileDuration(profile, startedAt, {
-					name: "sharedLog.repair.dispatch",
-					component: "shared-log",
-					entries: inputEntries,
-					count: selectedEntries,
-					targets: 1,
-					details: {
-						mode,
-						transport,
-						outcome,
-						knownSuppressedEntries: knownHashes.length,
-					},
-				});
-			}
-		}
-	}
-
-	// Both receivers of a concurrent write know its writer has it, but not
-	// that the other receiver does. Ask before retrying with full payloads.
-	private probeJoinRepairInventory(
-		target: string,
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-		controller: AbortController,
-		phase: "initial" | "priority" | "continue" = "initial",
-	) {
-		const mode = "join-authoritative";
-		const targets = this._repairFrontierByMode.get(mode);
-		const frontier = targets?.get(target);
-		const active = (this._joinInventoryProbes ??= new Map());
-		if (
-			!frontier ||
-			frontier !== entries ||
-			active.has(target) ||
-			active.size >= JOIN_INVENTORY_MAX_ACTIVE
-		)
-			return;
-		const session = this.currentReplicationPeerSession(
-			target,
-			SYNC_CAPABILITY_ENTRY_INVENTORY,
-		);
-		if (!session || session.peerSession.hasPredecessor) return;
-		const lower = this.log.entryIndex;
-		const sameTarget = () => {
-			if (
-				!this.isRepairLifecycleActive(controller) ||
-				this._repairFrontierByMode.get(mode)?.get(target) !== frontier
-			)
-				return false;
-			const now = this.currentReplicationPeerSession(
-				target,
-				SYNC_CAPABILITY_ENTRY_INVENTORY,
-			);
-			return (
-				now?.peerSession === session.peerSession &&
-				now.receiveEpoch === session.receiveEpoch &&
-				now.capabilitySession === session.capabilitySession
-			);
-		};
-		const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
-		const probe = new AbortController();
-		const signal = AbortSignal.any([controller.signal, probe.signal]);
-		const current = () =>
-			!signal.aborted &&
-			sameTarget() &&
-			this.log.entryIndex === lower &&
-			this.isReceiveOwnershipSnapshotStable(revision) &&
-			!this._repairFrontierBypassKnownPeersByMode.get(mode)?.has(target);
-		if (!current()) return;
-		// A later sweep may requeue already confirmed entries behind a large
-		// backlog. Previous replies only prioritize a fresh check; they must
-		// never suppress repair on their own.
-		const limit = ENTRY_INVENTORY_PAGE_SIZE * JOIN_INVENTORY_PAGES;
-		const priority = (this._joinInventoryPriority ??= new WeakMap());
-		const recent = priority.get(session.peerSession) ?? new Set<string>();
-		const candidates = new Map<string, RepairDispatchEntry<R>>();
-		const consider = (hash: string, entry: RepairDispatchEntry<R>) => {
-			// Canonical CID strings are ASCII. Fit even a full page in 16 KiB.
-			if (
-				hash.length <= 128 &&
-				hash !== this._appendHistoryCredit?.tipHash &&
-				!this.isEntryKnownByPeer(hash, target)
-			)
-				candidates.set(hash, entry);
-		};
-		for (const hash of recent) {
-			const entry = frontier.get(hash);
-			if (entry) consider(hash, entry);
-		}
-		if (phase === "initial") {
-			for (const [hash, entry] of frontier) {
-				if (candidates.size === limit) break;
-				consider(hash, entry);
-			}
-		} else if (
-			phase === "continue" &&
-			frontier.size >= ENTRY_INVENTORY_PAGE_SIZE &&
-			limit - candidates.size >= ENTRY_INVENTORY_PAGE_SIZE
-		) {
-			// A full initial hit can leave more already-held entries behind
-			// the page cap. Keep requeued priorities first and bound the extra
-			// scan even if nearly all remaining entries are known.
-			let remaining = JOIN_INVENTORY_RECHECK_SCAN_LIMIT;
-			for (const [hash, entry] of frontier) {
-				if (candidates.size === limit || remaining-- === 0) break;
-				consider(hash, entry);
-			}
-		}
-		if (candidates.size < JOIN_INVENTORY_MIN_ENTRIES) return;
-
-		let retired = 0;
-		active.set(target, probe);
-		const timer = setTimeout(() => probe.abort(), JOIN_INVENTORY_TIMEOUT_MS);
-		const run = async () => {
-			const hashes = [...candidates.keys()];
-			let retryEmpty = true;
-			for (let i = 0; i < hashes.length; ) {
-				const page = hashes.slice(i, i + ENTRY_INVENTORY_PAGE_SIZE);
-				if (
-					!current() ||
-					this.reservePersistedReceiptEgress(
-						target,
-						session.capabilitySession,
-						page.length,
-					) !== 0
-				)
-					break;
-				const present = await this.requestEntryInventoryPage(
-					target,
-					session.capabilitySession,
-					page,
-					signal,
-					current,
-				);
-				if (!current() || !present) break;
-				// A busy peer can return an empty page during a mutation.
-				// Give it one more chance within the same time and credit limits.
-				if (!present.size && retryEmpty) {
-					retryEmpty = false;
-					continue;
-				}
-				i += page.length;
-				// Don't let stale priorities fill every future probe. A busy
-				// initial check still gets its chance in the final window.
-				if (phase !== "initial") {
-					for (const hash of page) recent.delete(hash);
-				}
-				// Retire only the exact join work confirmed by this reply. No
-				// knowledge marks, churn confirmations or durable delivery credit.
-				for (const hash of present) {
-					if (frontier.get(hash) !== candidates.get(hash)) continue;
-					frontier.delete(hash);
-					retired++;
-					recent.delete(hash);
-					if (recent.size === limit)
-						recent.delete(recent.values().next().value!);
-					recent.add(hash);
-				}
-				if (recent.size) priority.set(session.peerSession, recent);
-				if (!frontier.size) {
-					targets!.delete(target);
-					break;
-				}
-			}
-		};
-		// Keep the slot charged until the physical publish settles, even
-		// after the timer or the repair runner has cancelled the probe.
-		const settled = run()
-			.catch(() => {
-				// Unconfirmed entries stay on the normal repair path.
-			})
-			.finally(() => {
-				clearTimeout(timer);
-				active.delete(target);
-			});
+	private toHeldEntry({
+		hash,
+		hashNumber,
+	}: {
+		hash: string;
+		hashNumber: number | bigint;
+	}): HeldEntry {
 		return {
-			abort: () => probe.abort(),
-			settled,
-			// Only retirements on the same live frontier can expand selection.
-			// Each new page still needs its own credit and fresh response.
-			canContinue: () => retired === limit && current(),
+			hash,
+			key: typeof hashNumber === "bigint" ? hashNumber : getEntryKey(hash),
 		};
 	}
 
-	private async sendMaybeMissingEntriesNow(
-		target: string,
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-		options: {
-			mode: RepairDispatchMode;
-			transport: RepairTransportMode;
-			bypassRecentDedupe?: boolean;
-			bypassKnownPeerHints?: boolean;
-		},
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	) {
-		if (
-			entries.size === 0 ||
-			!this.isRepairLifecycleActive(repairLifecycleController)
-		) {
-			return;
-		}
-
-		const now = Date.now();
-		let recentlyDispatchedByHash = this._recentRepairDispatch.get(target);
-		if (!recentlyDispatchedByHash) {
-			recentlyDispatchedByHash = new Map();
-			this._recentRepairDispatch.set(target, recentlyDispatchedByHash);
-		}
-		for (const [hash, ts] of recentlyDispatchedByHash) {
-			if (now - ts > RECENT_REPAIR_DISPATCH_TTL_MS) {
-				recentlyDispatchedByHash.delete(hash);
-			}
-		}
-
-		const filteredEntries =
-			options.bypassRecentDedupe === true
-				? new Map(entries)
-				: new Map<string, RepairDispatchEntry<any>>();
-		// Only the retrying frontier calls this method. Announcing the tip
-		// mid-stream would cause a backwards pull through the unsent suffix.
-		// Skip this dispatch only, without clearing the frontier or recording
-		// a send. Cancellation, timeout or a session change restores repair.
-		const flight = this._appendHistoryCredit;
-		const deferredTip =
-			flight &&
-			entries.has(flight.tipHash) &&
-			this.isReceiveOwnershipSnapshotStable(flight.revision) &&
-			flight.covers(target, this.currentReplicationPeerSession(target))
-				? flight.tipHash
-				: undefined;
-		if (options.bypassRecentDedupe !== true) {
-			for (const [hash, entry] of entries) {
-				if (hash === deferredTip) continue;
-				const prev = recentlyDispatchedByHash.get(hash);
-				if (prev != null && now - prev <= RECENT_REPAIR_DISPATCH_TTL_MS) {
-					continue;
+	private createRepair(): Repair {
+		const session = (peer: string) =>
+			this.currentReplicationPeerSession(peer, SYNC_CAPABILITY_REPAIR);
+		const keyShape = { hash: true, hashNumber: true } as const;
+		return new Repair({
+			positionBits: this.domain.resolution === "u32" ? 32 : 64,
+			count: async () => this._coordinates.countRows(),
+			held: async (from, to, limit) =>
+				(
+					await this._coordinates.rowsByHashNumber(from, to, {
+						limit,
+						shape: keyShape,
+					})
+				).map((row) => this.toHeldEntry(row)),
+			heldFor: async (peer, from, to) => {
+				if ((await this.getFullReplicas()).peers.has(peer)) {
+					const rows = await this._coordinates.rowsByHashNumber(from, to, {
+						shape: keyShape,
+					});
+					return {
+						entries: rows.map((row) => this.toHeldEntry(row)),
+						all: true,
+					};
 				}
-				recentlyDispatchedByHash.set(hash, now);
-				filteredEntries.set(hash, entry);
-			}
-		} else {
-			if (deferredTip) filteredEntries.delete(deferredTip);
-			for (const hash of filteredEntries.keys()) {
-				recentlyDispatchedByHash.set(hash, now);
-			}
-		}
-		if (filteredEntries.size === 0) {
-			return;
-		}
-
-		const bucket = this._repairMetrics[options.mode];
-		bucket.dispatches += 1;
-		bucket.entries += filteredEntries.size;
-		if (options.transport === "simple") {
-			bucket.simpleFallbackPasses += 1;
-		} else {
-			bucket.ratelessFirstPasses += 1;
-		}
-		const bypassKnownPeerHints = this.shouldBypassKnownPeerHints(
-			options.mode,
-			options.bypassKnownPeerHints,
-		);
-		if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-			return;
-		}
-
-		await Promise.resolve(
-			this.sendRepairEntriesWithTransport(
-				target,
-				filteredEntries,
-				options.transport,
-				{
-					bypassKnownPeers: bypassKnownPeerHints,
-					bypassRecentKnownPeers: bypassKnownPeerHints,
-					isStillCurrent: () =>
-						this.isRepairLifecycleActive(repairLifecycleController),
-					signal: repairLifecycleController.signal,
-				},
-				options.mode,
-			),
-		).catch((error: any) => logger.error(error));
-	}
-
-	private ensureRepairFrontierRunner(
-		mode: RepairDispatchMode,
-		target: string,
-		retryScheduleMs?: number[],
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	) {
-		const activeTargets = this._repairFrontierActiveTargetsByMode.get(mode);
-		if (
-			!activeTargets ||
-			activeTargets.has(target) ||
-			!this.isRepairLifecycleActive(repairLifecycleController)
-		) {
-			return;
-		}
-		const runnerToken = {};
-		activeTargets.set(target, runnerToken);
-		const isCurrentRunner = () =>
-			activeTargets.get(target) === runnerToken &&
-			this.isRepairLifecycleActive(repairLifecycleController);
-		const retrySchedule = resolveRepairRetrySchedule(
-			mode,
-			retryScheduleMs,
-			this.isFrontierTrackedRepairMode(mode),
-		);
-		const steadyStateDelay =
-			retrySchedule.length > 1
-				? Math.max(
-						1,
-						retrySchedule[retrySchedule.length - 1] -
-							retrySchedule[retrySchedule.length - 2],
-					)
-				: Math.max(retrySchedule[0] || 1_000, 1_000);
-
-		void (async () => {
-			let attemptIndex = 0;
-			try {
-				for (;;) {
-					if (!isCurrentRunner()) {
-						return;
-					}
-					const pending = this._repairFrontierByMode.get(mode)?.get(target);
-					if (!pending || pending.size === 0) {
-						if (!isCurrentRunner()) {
-							return;
-						}
-						this._repairFrontierBypassKnownPeersByMode
-							.get(mode)
-							?.delete(target);
-						return;
-					}
-
-					if (
-						(mode === "join-warmup" || mode === "join-authoritative") &&
-						this.isAssumeSyncedRepairSuppressed()
-					) {
-						if (
-							!(await this.sleepTracked(
-								Math.max(
-									250,
-									this._assumeSyncedRepairSuppressedUntil - Date.now(),
-								),
-								repairLifecycleController,
-							))
-						) {
-							return;
-						}
-						continue;
-					}
-
-					if (!isCurrentRunner()) {
-						return;
-					}
-					await this.sendMaybeMissingEntriesNow(
-						target,
-						pending,
-						{
-							mode,
-							transport: getRepairTransportForAttempt(mode, attemptIndex),
-							bypassRecentDedupe: true,
-							bypassKnownPeerHints:
-								this._repairFrontierBypassKnownPeersByMode
-									.get(mode)
-									?.has(target) === true,
-						},
-						repairLifecycleController,
-					);
-					if (!isCurrentRunner()) {
-						return;
-					}
-
-					const remaining = this._repairFrontierByMode.get(mode)?.get(target);
-					if (!remaining || remaining.size === 0) {
-						return;
-					}
-
-					const waitMs =
-						attemptIndex + 1 < retrySchedule.length
-							? Math.max(
-									0,
-									retrySchedule[attemptIndex + 1] - retrySchedule[attemptIndex],
-								)
-							: steadyStateDelay;
-					if (
-						mode === "join-authoritative" &&
-						waitMs >= JOIN_INVENTORY_TIMEOUT_MS
-					) {
-						const probe =
-							remaining.size >= JOIN_INVENTORY_MIN_ENTRIES
-								? this.probeJoinRepairInventory(
-										target,
-										remaining,
-										repairLifecycleController,
-									)
-								: undefined;
-						// A sweep can refill or replace the frontier before dispatch.
-						let late: { abort: () => void } | undefined;
-						const recheck = () => {
-							try {
-								if (!isCurrentRunner()) return;
-								const live = this._repairFrontierByMode.get(mode)?.get(target);
-								if (live && live.size >= JOIN_INVENTORY_MIN_ENTRIES) {
-									late = this.probeJoinRepairInventory(
-										target,
-										live,
-										repairLifecycleController,
-										probe?.canContinue() ? "continue" : "priority",
-									);
-								}
-							} catch (error) {
-								// The retry must still run if the optional check cannot start.
-								if (isCurrentRunner()) logger.error(error);
-							}
-						};
-						const timer =
-							waitMs >= 2 * JOIN_INVENTORY_TIMEOUT_MS
-								? setTimeout(recheck, waitMs - JOIN_INVENTORY_TIMEOUT_MS)
-								: undefined;
-						timer?.unref?.();
-						try {
-							// Never await the RPC or extend the original retry deadline.
-							if (!(await this.sleepTracked(waitMs, repairLifecycleController)))
-								return;
-						} finally {
-							clearTimeout(timer);
-							probe?.abort();
-							late?.abort();
-						}
-					} else if (
-						!(await this.sleepTracked(waitMs, repairLifecycleController))
-					) {
-						return;
-					}
-					attemptIndex = Math.min(attemptIndex + 1, retrySchedule.length - 1);
-				}
-			} finally {
-				if (activeTargets.get(target) === runnerToken) {
-					activeTargets.delete(target);
-					if (
-						this.isRepairLifecycleActive(repairLifecycleController) &&
-						(this._repairFrontierByMode.get(mode)?.get(target)?.size || 0) > 0
-					) {
-						this.ensureRepairFrontierRunner(
-							mode,
-							target,
-							retryScheduleMs,
-							repairLifecycleController,
-						);
-					}
-				}
-			}
-		})().catch((error: any) => {
-			if (activeTargets.get(target) === runnerToken) {
-				activeTargets.delete(target);
-			}
-			if (this.isRepairLifecycleActive(repairLifecycleController)) {
-				logger.error(error);
-			}
+				const rows = await this._coordinates.rowsByHashNumber(from, to);
+				const leaders = await this.findEntryReplicatedLeaderBatch(rows, {
+					roleAge: 0,
+				});
+				return {
+					entries: rows
+						.filter((_, i) => leaders[i]!.has(peer))
+						.map((row) => this.toHeldEntry(row)),
+					all: false,
+				};
+			},
+			keyOf: getEntryKey,
+			isLeaving: (hash) => this._checkedPrune.hasActiveWork(hash),
+			present: async (hashes) => this.log.hasMany(hashes),
+			send: (peer, hashes, signal) => {
+				// The head of a chain that is on its way comes after the chain.
+				const chain = this._appendHistoryCredit;
+				const isOnItsWay =
+					chain?.covers(peer, this.currentReplicationPeerSession(peer)) &&
+					this.isReceiveOwnershipSnapshotStable(chain.revision);
+				return this.pushEntryHashes(
+					peer,
+					isOnItsWay
+						? hashes.filter((hash) => hash !== chain!.tipHash)
+						: hashes,
+					{
+						priority: CONVERGENCE_MESSAGE_PRIORITY,
+						repairHint: true,
+						signal,
+						isStillCurrent: () => !signal.aborted,
+					},
+				);
+			},
+			ask: async (peer, question, signal) => {
+				const transportSession = session(peer)?.capabilitySession;
+				if (transportSession === undefined) return;
+				const [answer] = await this.rpc.request(question, {
+					mode: new SilentDelivery({ to: [peer], redundancy: 1 }),
+					amount: 1,
+					priority: CONVERGENCE_MESSAGE_PRIORITY,
+					timeout: REPAIR_ANSWER_TIMEOUT_MS,
+					signal,
+				});
+				return answer?.response instanceof RepairAnswer &&
+					answer.from?.hashcode() === peer &&
+					answer.message.header.session === transportSession
+					? answer.response.states
+					: undefined;
+			},
+			isReady: (peer) => session(peer) !== undefined,
+			compareAfter: () => this._assumeSyncedRepairSuppressedUntil,
+			onError: (error) => {
+				if (!isNotStartedError(error as Error)) logger.error(error);
+			},
 		});
 	}
 
-	private flushAppendBackfill(repairLifecycleController: AbortController) {
-		if (
-			!this.isRepairLifecycleActive(repairLifecycleController) ||
-			this._appendBackfillPendingByTarget.size === 0
-		) {
-			return;
-		}
-		const pending = this._appendBackfillPendingByTarget;
-		this._appendBackfillPendingByTarget = new Map();
-		for (const [target, entries] of pending) {
-			this.dispatchMaybeMissingEntries(
-				target,
-				entries,
-				{
-					mode: "append-backfill",
-				},
-				repairLifecycleController,
-			);
-		}
-	}
-
+	/** Offers an entry that is on its way to a peer unless the peer confirms it. */
 	private queueAppendBackfill(
 		target: string,
-		entry: EntryReplicated<R>,
+		entry: Entry<T>,
 		repairLifecycleController: AbortController,
 	) {
-		if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-			return;
+		if (this.isRepairLifecycleActive(repairLifecycleController)) {
+			this._repair?.offer(
+				target,
+				[
+					this.toHeldEntry({
+						hash: entry.hash,
+						hashNumber: this.getEntryHashNumber(entry),
+					}),
+				],
+				APPEND_CONFIRMATION_MS,
+			);
 		}
-		let entries = this._appendBackfillPendingByTarget.get(target);
-		if (!entries) {
-			entries = new Map();
-			this._appendBackfillPendingByTarget.set(target, entries);
-		}
-		entries.set(entry.hash, entry);
-		if (entries.size >= this.repairSweepTargetBufferSize) {
-			this.flushAppendBackfill(repairLifecycleController);
-			return;
-		}
-		if (this._appendBackfillTimer || this.closed) {
-			return;
-		}
-		const timer = setTimeout(() => {
-			this._repairRetryTimers.delete(timer);
-			if (this._appendBackfillTimer === timer) {
-				this._appendBackfillTimer = undefined;
-			}
-			if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-				return;
-			}
-			this.flushAppendBackfill(repairLifecycleController);
-		}, APPEND_BACKFILL_DELAY_MS);
-		timer.unref?.();
-		this._repairRetryTimers.add(timer);
-		this._appendBackfillTimer = timer;
+	}
+
+	/** Offers entries that were committed locally to the peers that lead them. */
+	private offerCommitted(hashes: string[]): void {
+		void (async () => {
+			const rows = (
+				await Promise.all(
+					hashes.map((hash) =>
+						this._coordinates.getAuthoritativeCoordinateEntryForReceipt(hash),
+					),
+				)
+			).filter((row) => row !== undefined);
+			const leaders = await this.findEntryReplicatedLeaderBatch(rows, {
+				roleAge: 0,
+			});
+			const selfHash = this.node.identity.publicKey.hashcode();
+			rows.forEach((row, i) => {
+				for (const peer of leaders[i]!.keys()) {
+					if (peer !== selfHash) {
+						this._repair?.offer(peer, [this.toHeldEntry(row)]);
+					}
+				}
+			});
+		})().catch((error) => {
+			if (!isNotStartedError(error as Error)) logger.error(error);
+		});
 	}
 
 	private queuePersistedAppendBackfill(
-		source: PersistedAppendBackfillSource<T, R>,
+		source: PersistedAppendBackfillSource<T>,
 		leaders: LeaderMap,
-		replicas: number,
 		repairLifecycleController: AbortController,
 		ownershipRevision: number,
 	): void {
-		try {
-			if (
-				!this.isRepairLifecycleActive(repairLifecycleController) ||
-				!this.isReceiveOwnershipSnapshotStable(ownershipRevision)
-			) {
-				return;
-			}
-			const assignmentLeaders = new Map(leaders);
-			const deliveryTargets = new Set(leaders.keys());
-			if (source.extrasOwnershipRevision === ownershipRevision) {
-				for (const [peer, sample] of source.assignmentExtraLeaders) {
-					assignmentLeaders.set(peer, sample);
-				}
-				for (const peer of source.deliveryExtraTargets) {
-					deliveryTargets.add(peer);
-				}
-			}
-			const repairEntry = this.createEntryReplicatedForRepair({
-				entry: source.entry,
-				coordinates: source.coordinates,
-				leaders: assignmentLeaders,
-				replicas,
-			});
-			const selfHash = this.node.identity.publicKey.hashcode();
-			for (const peer of assignmentLeaders.keys()) {
-				deliveryTargets.add(peer);
-			}
-			for (const peer of deliveryTargets) {
-				if (peer === selfHash) continue;
-				if (!this.isReceiveOwnershipSnapshotStable(ownershipRevision)) return;
-				try {
-					this.queueAppendBackfill(
-						peer,
-						repairEntry,
-						repairLifecycleController,
-					);
-				} catch (error) {
-					if (this.isRepairLifecycleActive(repairLifecycleController)) {
-						logger.error(error);
-					}
-				}
-			}
-		} catch (error) {
-			if (this.isRepairLifecycleActive(repairLifecycleController)) {
-				logger.error(error);
-			}
+		const targets = new Set(leaders.keys());
+		if (source.extrasOwnershipRevision === ownershipRevision) {
+			for (const peer of source.extraTargets) targets.add(peer);
 		}
-	}
-
-	private dispatchMaybeMissingEntries(
-		target: string,
-		entries: ReadonlyMap<string, RepairDispatchEntry<R>>,
-		options: {
-			mode: RepairDispatchMode;
-			bypassRecentDedupe?: boolean;
-			bypassKnownPeerHints?: boolean;
-			retryScheduleMs?: number[];
-		},
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	) {
-		if (
-			entries.size === 0 ||
-			!this.isRepairLifecycleActive(repairLifecycleController)
-		) {
-			return;
-		}
-
-		if (this.isFrontierTrackedRepairMode(options.mode)) {
-			if (
-				!this.queueRepairFrontierEntries(
-					options.mode,
-					target,
-					entries,
-					{
-						bypassKnownPeerHints: this.shouldBypassKnownPeerHints(
-							options.mode,
-							options.bypassKnownPeerHints,
-						),
-					},
-					repairLifecycleController,
-				)
-			) {
-				return;
-			}
-			this.ensureRepairFrontierRunner(
-				options.mode,
-				target,
-				options.retryScheduleMs,
-				repairLifecycleController,
-			);
-			return;
-		}
-
-		const now = Date.now();
-		let recentlyDispatchedByHash = this._recentRepairDispatch.get(target);
-		if (!recentlyDispatchedByHash) {
-			recentlyDispatchedByHash = new Map();
-			this._recentRepairDispatch.set(target, recentlyDispatchedByHash);
-		}
-		for (const [hash, ts] of recentlyDispatchedByHash) {
-			if (now - ts > RECENT_REPAIR_DISPATCH_TTL_MS) {
-				recentlyDispatchedByHash.delete(hash);
-			}
-		}
-
-		const filteredEntries =
-			options.bypassRecentDedupe === true
-				? new Map(entries)
-				: new Map<string, RepairDispatchEntry<any>>();
-		if (options.bypassRecentDedupe !== true) {
-			for (const [hash, entry] of entries) {
-				const prev = recentlyDispatchedByHash.get(hash);
-				if (prev != null && now - prev <= RECENT_REPAIR_DISPATCH_TTL_MS) {
-					continue;
-				}
-				recentlyDispatchedByHash.set(hash, now);
-				filteredEntries.set(hash, entry);
-			}
-		} else {
-			for (const hash of entries.keys()) {
-				recentlyDispatchedByHash.set(hash, now);
-			}
-		}
-		if (filteredEntries.size === 0) {
-			return;
-		}
-
-		if (
-			(options.mode === "join-warmup" ||
-				options.mode === "join-authoritative") &&
-			this.isAssumeSyncedRepairSuppressed()
-		) {
-			return;
-		}
-
-		const retrySchedule = resolveRepairRetrySchedule(
-			options.mode,
-			options.retryScheduleMs,
-			this.isFrontierTrackedRepairMode(options.mode),
-		);
-		const bucket = this._repairMetrics[options.mode];
-		bucket.dispatches += 1;
-		bucket.entries += filteredEntries.size;
-		const warmupSession =
-			options.mode === "join-warmup"
-				? this.joinWarmup.ensureWarmupSession(target)
-				: undefined;
-		const bypassKnownPeerHints = this.shouldBypassKnownPeerHints(
-			options.mode,
-			options.bypassKnownPeerHints,
-		);
-
-		const run = (transport: RepairTransportMode) => {
-			if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-				return;
-			}
-			if (
-				transport === "simple" &&
-				options.mode === "join-warmup" &&
-				warmupSession
-			) {
-				this.joinWarmup.queueJoinWarmupSend(
-					target,
-					warmupSession,
-					filteredEntries,
-					bypassKnownPeerHints,
-					repairLifecycleController,
-				);
-				return;
-			}
-			if (transport === "rateless") {
-				bucket.ratelessFirstPasses += 1;
-			} else {
-				bucket.simpleFallbackPasses += 1;
-			}
-			return Promise.resolve(
-				this.sendRepairEntriesWithTransport(
-					target,
-					filteredEntries,
-					transport,
-					{
-						bypassKnownPeers: bypassKnownPeerHints,
-						bypassRecentKnownPeers: bypassKnownPeerHints,
-						isStillCurrent: () =>
-							this.isRepairLifecycleActive(repairLifecycleController),
-						signal: repairLifecycleController.signal,
-					},
-					options.mode,
-				),
-			).catch((error: any) => logger.error(error));
-		};
-
-		const delayedJoinWarmupRetries: number[] = [];
-		retrySchedule.forEach((delayMs, index) => {
-			const transport = getRepairTransportForAttempt(options.mode, index);
-			if (delayMs === 0) {
-				void run(transport);
-				return;
-			}
-			if (
-				options.mode === "join-warmup" &&
-				warmupSession &&
-				transport === "simple"
-			) {
-				delayedJoinWarmupRetries.push(delayMs);
-				return;
-			}
-			const timer = setTimeout(() => {
-				if (
-					repairLifecycleController ===
-					(this._instanceLifecycle
-						?.ownershipLifecycleController as AbortController)
-				) {
-					this._repairRetryTimers.delete(timer);
-				}
-				if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-					return;
-				}
-				void run(transport);
-			}, delayMs);
-			timer.unref?.();
-			this._repairRetryTimers.add(timer);
-		});
-		if (warmupSession && delayedJoinWarmupRetries.length > 0) {
-			this.joinWarmup.scheduleJoinWarmupRetries(
-				target,
-				warmupSession,
-				delayedJoinWarmupRetries,
-				filteredEntries,
-				bypassKnownPeerHints,
-				repairLifecycleController,
-			);
-		}
-	}
-
-	private scheduleRepairSweep(
-		options: {
-			mode: RepairDispatchMode;
-			peers?: Iterable<string>;
-			warmupSessions?: ReadonlyMap<string, WarmupSession>;
-			// The pass that takes these peers queues their hashes with the
-			// known-mark bypass.
-			bypassKnownPeerHints?: boolean;
-		},
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	) {
-		if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-			return;
-		}
-		const pendingPeers = this._repairSweepPendingPeersByMode.get(options.mode);
-		const bypassPeers =
-			options.bypassKnownPeerHints === true
-				? this._repairSweepBypassKnownPeersByMode.get(options.mode)
-				: undefined;
-		if (pendingPeers) {
-			for (const peer of options.peers ?? []) {
-				if (options.mode === "join-warmup") {
-					const session =
-						options.warmupSessions?.get(peer) ??
-						this.joinWarmup.ensureWarmupSession(peer);
-					if (this.joinWarmup._warmupSessionsByTarget.get(peer) !== session) {
-						continue;
-					}
-					this.joinWarmup._repairSweepWarmupSessionByTarget.set(peer, session);
-				}
-				pendingPeers.add(peer);
-				bypassPeers?.add(peer);
-			}
-		}
-		if (!pendingPeers || pendingPeers.size === 0) {
-			return;
-		}
-		this._repairSweepPendingModes.add(options.mode);
-		if (!this._repairSweepRunning && !this.closed) {
-			this._repairSweepRunning = true;
-			void this.runRepairSweep(repairLifecycleController);
-		}
-	}
-
-	private scheduleJoinAuthoritativeRepair(
-		peers: Set<string>,
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	) {
-		if (
-			!this.isRepairLifecycleActive(repairLifecycleController) ||
-			peers.size === 0
-		) {
-			return;
-		}
-
-		for (const delayMs of JOIN_AUTHORITATIVE_REPAIR_SWEEP_DELAYS_MS) {
-			let pendingPeers = this._joinAuthoritativeRepairPeersByDelay.get(delayMs);
-			if (!pendingPeers) {
-				pendingPeers = new Set();
-				this._joinAuthoritativeRepairPeersByDelay.set(delayMs, pendingPeers);
-			}
-			for (const peer of peers) {
-				pendingPeers.add(peer);
-			}
-
-			if (this._joinAuthoritativeRepairTimersByDelay.has(delayMs)) {
-				continue;
-			}
-
-			const timer = setTimeout(() => {
-				if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-					return;
-				}
-				this._repairRetryTimers.delete(timer);
-				this._joinAuthoritativeRepairTimersByDelay.delete(delayMs);
-
-				const peersForSweep = new Set(
-					this._joinAuthoritativeRepairPeersByDelay.get(delayMs) ?? [],
-				);
-				this._joinAuthoritativeRepairPeersByDelay.delete(delayMs);
-				if (peersForSweep.size === 0) {
-					return;
-				}
-
-				// A joiner's leader view can still be partial on the first delayed pass
-				// under pubsub jitter. Bounded per-peer rescans widen the authoritative
-				// frontier without adding per-append sweeps.
-				this.scheduleRepairSweep({
-					mode: "join-authoritative",
-					peers: peersForSweep,
-				});
-			}, delayMs);
-			timer.unref?.();
-			this._repairRetryTimers.add(timer);
-			this._joinAuthoritativeRepairTimersByDelay.set(delayMs, timer);
-		}
-	}
-
-	private async runRepairSweep(
-		repairLifecycleController: AbortController = this._instanceLifecycle
-			?.ownershipLifecycleController as AbortController,
-	) {
-		const profile = this._logProperties?.sync?.profile;
-		const startedAt = syncProfileStart(profile);
-		const profileCounts = profile
-			? {
-					passes: 0,
-					inputEntries: 0,
-					nativePasses: 0,
-					repairCandidates: 0,
-					repairBatches: 0,
-					outcome: "stale",
-				}
-			: undefined;
-		try {
-			while (this.isRepairLifecycleActive(repairLifecycleController)) {
-				if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-					return;
-				}
-				const pendingModes = new Set(this._repairSweepPendingModes);
-				const pendingPeersByMode = cloneRepairPendingPeersByMode(
-					this._repairSweepPendingPeersByMode,
-				);
-				const bypassKnownPeersByMode = cloneRepairPendingPeersByMode(
-					this._repairSweepBypassKnownPeersByMode,
-				);
-				const pendingWarmupSessions = new Map(
-					this.joinWarmup._repairSweepWarmupSessionByTarget,
-				);
-				this._repairSweepPendingModes.clear();
-				for (const peers of this._repairSweepPendingPeersByMode.values()) {
-					peers.clear();
-				}
-				for (const peers of this._repairSweepBypassKnownPeersByMode.values()) {
-					peers.clear();
-				}
-				this.joinWarmup._repairSweepWarmupSessionByTarget.clear();
-				const pendingJoinWarmupPeers = pendingPeersByMode.get("join-warmup");
-				const pruneStaleJoinWarmupPeers = () => {
-					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-						return false;
-					}
-					for (const peer of [...(pendingJoinWarmupPeers ?? [])]) {
-						if (
-							this.joinWarmup._warmupSessionsByTarget.get(peer) !==
-							pendingWarmupSessions.get(peer)
-						) {
-							pendingJoinWarmupPeers?.delete(peer);
-						}
-					}
-					if (pendingJoinWarmupPeers?.size === 0) {
-						pendingModes.delete("join-warmup");
-					}
-					return pendingModes.size > 0;
-				};
-				pruneStaleJoinWarmupPeers();
-
-				if (pendingModes.size === 0) {
-					if (profileCounts) profileCounts.outcome = "completed";
-					return;
-				}
-				if (profileCounts) profileCounts.passes += 1;
-
-				const optimisticGidPeersByMode = new Map<
-					RepairDispatchMode,
-					Map<string, Set<string>>
-				>();
-				const optimisticGidPeersConsumedByMode = new Map<
-					RepairDispatchMode,
-					Map<string, Map<string, RepairSweepOptimisticPeerState>>
-				>();
-				for (const mode of pendingModes) {
-					const modePeers = pendingPeersByMode.get(mode);
-					if (!modePeers || modePeers.size === 0) {
-						continue;
-					}
-					const optimisticGidPeers = new Map<string, Set<string>>();
-					const optimisticGidPeersConsumed = new Map<
-						string,
-						Map<string, RepairSweepOptimisticPeerState>
-					>();
-					for (const [gid, peerCounts] of this
-						._repairSweepOptimisticGidPeersPending) {
-						let matchedPeers: Set<string> | undefined;
-						let matchedCounts:
-							| Map<string, RepairSweepOptimisticPeerState>
-							| undefined;
-						for (const [peer, state] of peerCounts) {
-							if (!modePeers.has(peer)) {
-								continue;
-							}
-							matchedPeers ||= new Set();
-							matchedCounts ||= new Map();
-							matchedPeers.add(peer);
-							matchedCounts.set(peer, { ...state });
-						}
-						if (matchedPeers && matchedCounts) {
-							optimisticGidPeers.set(gid, matchedPeers);
-							optimisticGidPeersConsumed.set(gid, matchedCounts);
-						}
-					}
-					if (optimisticGidPeers.size > 0) {
-						optimisticGidPeersByMode.set(mode, optimisticGidPeers);
-						optimisticGidPeersConsumedByMode.set(
-							mode,
-							optimisticGidPeersConsumed,
-						);
-					}
-				}
-
-				const pendingByMode = new Map<
-					RepairDispatchMode,
-					Map<string, Map<string, RepairDispatchEntry<any>>>
-				>(REPAIR_DISPATCH_MODES.map((mode) => [mode, new Map()]));
-				const pendingRepairPeers = new Set<string>();
-				for (const peers of pendingPeersByMode.values()) {
-					for (const peer of peers) {
-						pendingRepairPeers.add(peer);
-					}
-				}
-				const fullReplicaRepairCandidates =
-					await this.getFullReplicaRepairCandidates(pendingRepairPeers, {
-						includeSubscribers: false,
-					});
-				if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-					return;
-				}
-				pruneStaleJoinWarmupPeers();
-				const fullReplicaRepairCandidateCount = Math.max(
-					1,
-					fullReplicaRepairCandidates.size,
-				);
-				// Join batches, including the tail, merge directly into the live
-				// frontier on flush. Replaying a whole join scan at the end would
-				// revive work confirmed while we awaited a later iterator page.
-				const churnFrontier = new Map<
-					string,
-					Map<string, RepairDispatchEntry<any>>
-				>();
-				const flushTarget = (mode: RepairDispatchMode, target: string) => {
-					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-						return;
-					}
-					const targets = pendingByMode.get(mode);
-					const entries = targets?.get(target);
-					if (!entries || entries.size === 0) {
-						return;
-					}
-					if (
-						mode === "join-warmup" &&
-						this.joinWarmup._warmupSessionsByTarget.get(target) !==
-							pendingWarmupSessions.get(target)
-					) {
-						targets?.delete(target);
-						pendingJoinWarmupPeers?.delete(target);
-						if (pendingJoinWarmupPeers?.size === 0) {
-							pendingModes.delete("join-warmup");
-						}
-						return;
-					}
-					if (profileCounts) {
-						profileCounts.repairCandidates += entries.size;
-						profileCounts.repairBatches += 1;
-					}
-					this.dispatchMaybeMissingEntries(
-						target,
-						entries,
-						{
-							bypassRecentDedupe: true,
-							bypassKnownPeerHints:
-								mode === "churn" ||
-								bypassKnownPeersByMode.get(mode)?.has(target) === true ||
-								this._repairFrontierBypassKnownPeersByMode
-									.get(mode)
-									?.has(target) === true,
-							mode,
-						},
-						repairLifecycleController,
-					);
-					targets?.delete(target);
-				};
-				const queueEntryForTarget = (
-					mode: RepairDispatchMode,
-					target: string,
-					entry: RepairDispatchEntry<any>,
-				) => {
-					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-						return;
-					}
-					if (
-						mode === "join-warmup" &&
-						this.joinWarmup._warmupSessionsByTarget.get(target) !==
-							pendingWarmupSessions.get(target)
-					) {
-						pendingJoinWarmupPeers?.delete(target);
-						if (pendingJoinWarmupPeers?.size === 0) {
-							pendingModes.delete("join-warmup");
-						}
-						return;
-					}
-					if (mode === "churn") {
-						let sweepSet = churnFrontier.get(target);
-						if (!sweepSet) {
-							sweepSet = new Map();
-							churnFrontier.set(target, sweepSet);
-						}
-						sweepSet.set(entry.hash, entry);
-					}
-					const targets = pendingByMode.get(mode)!;
-					let set = targets.get(target);
-					if (!set) {
-						set = new Map();
-						targets.set(target, set);
-					}
-					if (set.has(entry.hash)) {
-						return;
-					}
-					set.set(entry.hash, entry);
-					if (set.size >= this.repairSweepTargetBufferSize) {
-						flushTarget(mode, target);
-					}
-				};
-
-				const residentEntriesByHash =
-					this._coordinates._residentEntryCoordinatesByHash;
-				if (
-					(this._nativeBackbone ?? this._nativeSharedLogState) &&
-					residentEntriesByHash &&
-					!this.hasCustomFindLeaders()
-				) {
-					if (profileCounts) {
-						profileCounts.nativePasses += 1;
-						profileCounts.inputEntries += residentEntriesByHash.size;
-					}
-					const repairDispatchPlan = pruneStaleJoinWarmupPeers()
-						? await this.planResidentRepairDispatchBatch(
-								{
-									pendingModes,
-									pendingPeersByMode,
-									optimisticGidPeersByMode,
-									fullReplicaRepairCandidates,
-									fullReplicaRepairCandidateCount,
-									selfHash: this.node.identity.publicKey.hashcode(),
-								},
-								repairLifecycleController,
-							)
-						: new Map();
-					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-						return;
-					}
-					pruneStaleJoinWarmupPeers();
-					for (const [mode, targets] of repairDispatchPlan) {
-						for (const [target, hashes] of targets) {
-							for (const hash of hashes) {
-								const residentEntry = residentEntriesByHash.get(hash);
-								if (residentEntry) {
-									queueEntryForTarget(mode, target, residentEntry);
-								}
-							}
-						}
-					}
-				} else if (pruneStaleJoinWarmupPeers()) {
-					const iterator = this.entryCoordinatesIndex.iterate({});
-					try {
-						while (
-							this.isRepairLifecycleActive(repairLifecycleController) &&
-							!iterator.done() &&
-							pruneStaleJoinWarmupPeers()
-						) {
-							const entries = await iterator.next(
-								REPAIR_SWEEP_ENTRY_BATCH_SIZE,
-							);
-							if (profileCounts) profileCounts.inputEntries += entries.length;
-							if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-								return;
-							}
-							if (!pruneStaleJoinWarmupPeers()) {
-								break;
-							}
-							const entryReplicatedBatch = entries.map((entry) => entry.value);
-							const requestedReplicasBatch = entryReplicatedBatch.map((entry) =>
-								decodeReplicas(entry).getValue(this),
-							);
-							const repairDispatchPlan = await this.planRepairDispatchBatch(
-								{
-									entries: entryReplicatedBatch,
-									requestedReplicasBatch,
-									pendingModes,
-									pendingPeersByMode,
-									optimisticGidPeersByMode,
-									fullReplicaRepairCandidates,
-									fullReplicaRepairCandidateCount,
-									selfHash: this.node.identity.publicKey.hashcode(),
-								},
-								repairLifecycleController,
-							);
-							if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-								return;
-							}
-							if (!pruneStaleJoinWarmupPeers()) {
-								break;
-							}
-							const entriesByHash = new Map(
-								entryReplicatedBatch.map((entry) => [entry.hash, entry]),
-							);
-							for (const [mode, targets] of repairDispatchPlan) {
-								for (const [target, hashes] of targets) {
-									for (const hash of hashes) {
-										const entry = entriesByHash.get(hash);
-										if (entry) {
-											queueEntryForTarget(mode, target, entry);
-										}
-									}
-								}
-							}
-						}
-					} finally {
-						await iterator.close();
-					}
-				}
-
-				if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-					return;
-				}
-				for (const [
-					,
-					optimisticGidPeersConsumed,
-				] of optimisticGidPeersConsumedByMode) {
-					for (const [gid, peerCounts] of optimisticGidPeersConsumed) {
-						const pendingPeerCounts =
-							this._repairSweepOptimisticGidPeersPending.get(gid);
-						if (!pendingPeerCounts) {
-							continue;
-						}
-						for (const [peer, consumed] of peerCounts) {
-							const current = pendingPeerCounts.get(peer);
-							if (!current || current.session !== consumed.session) {
-								continue;
-							}
-							const next = current.count - consumed.count;
-							if (next > 0) {
-								pendingPeerCounts.set(peer, {
-									count: next,
-									session: current.session,
-								});
-							} else {
-								pendingPeerCounts.delete(peer);
-								const gids = this._repairSweepOptimisticGidsByPeer.get(peer);
-								gids?.delete(gid);
-								if (gids?.size === 0) {
-									this._repairSweepOptimisticGidsByPeer.delete(peer);
-								}
-							}
-						}
-						if (pendingPeerCounts.size === 0) {
-							this._repairSweepOptimisticGidPeersPending.delete(gid);
-						}
-					}
-				}
-
-				if (pendingModes.has("churn")) {
-					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-						return;
-					}
-					const mode = "churn";
-					const frontierTargets = this._repairFrontierByMode.get(mode);
-					for (const target of pendingPeersByMode.get(mode) ?? []) {
-						const replacement = churnFrontier.get(target);
-						// These repairs are receipt-driven: a later sweep can have a narrower
-						// transient leader view, but it must not forget unconfirmed hashes
-						// that were already queued for this target.
-						if (replacement && replacement.size > 0) {
-							const existing = frontierTargets?.get(target);
-							if (existing && existing.size > 0) {
-								for (const [hash, entry] of replacement) {
-									existing.set(hash, entry);
-								}
-							} else {
-								frontierTargets?.set(target, replacement);
-							}
-							// Merged hashes keep the bypass this pass carries for them.
-							if (bypassKnownPeersByMode.get(mode)?.has(target)) {
-								this._repairFrontierBypassKnownPeersByMode
-									.get(mode)
-									?.add(target);
-							}
-						}
-					}
-				}
-
-				for (const [mode, targets] of pendingByMode) {
-					if (!this.isRepairLifecycleActive(repairLifecycleController)) {
-						return;
-					}
-					for (const target of [...targets.keys()]) {
-						flushTarget(mode, target);
-					}
-				}
-			}
-		} catch (error: any) {
-			if (profileCounts) profileCounts.outcome = "error";
-			if (
-				this.isRepairLifecycleActive(repairLifecycleController) &&
-				!isNotStartedError(error)
-			) {
-				logger.error(`Repair sweep failed: ${error?.message ?? error}`);
-			}
-		} finally {
-			if (
-				repairLifecycleController ===
-				(this._instanceLifecycle
-					?.ownershipLifecycleController as AbortController)
-			) {
-				this._repairSweepRunning = false;
-				if (
-					this.isRepairLifecycleActive(repairLifecycleController) &&
-					this._repairSweepPendingModes.size > 0
-				) {
-					this._repairSweepRunning = true;
-					void this.runRepairSweep(repairLifecycleController);
-				}
-			}
-			if (profileCounts) {
-				emitAdvisorySyncProfileDuration(profile, startedAt, {
-					name: "sharedLog.placement.pass",
-					component: "shared-log",
-					entries: profileCounts.inputEntries,
-					count: profileCounts.repairCandidates,
-					details: {
-						phase: "repair-sweep",
-						outcome: profileCounts.outcome,
-						passes: profileCounts.passes,
-						nativePasses: profileCounts.nativePasses,
-						repairBatches: profileCounts.repairBatches,
-					},
-				});
-			}
+		targets.delete(this.node.identity.publicKey.hashcode());
+		for (const peer of targets) {
+			if (!this.isReceiveOwnershipSnapshotStable(ownershipRevision)) return;
+			this.queueAppendBackfill(peer, source.entry, repairLifecycleController);
 		}
 	}
 
@@ -13905,7 +11174,6 @@ export class SharedLog<
 
 	private async revalidateCheckedPruneGrantLocalLeaders(
 		hashes: string[],
-		prunePeer: string,
 		ownershipLifecycleController: AbortController,
 	) {
 		this.throwIfReplicationOwnershipLifecycleInactive(
@@ -13928,7 +11196,6 @@ export class SharedLog<
 				if (!entry) {
 					continue;
 				}
-				this.removePeerFromGidPeerHistory(prunePeer, entry.gid);
 				nativeItems.push({
 					hash: hashes[index]!,
 					gid: entry.gid,
@@ -13969,7 +11236,6 @@ export class SharedLog<
 			if (!indexedEntry) {
 				continue;
 			}
-			this.removePeerFromGidPeerHistory(prunePeer, indexedEntry.value.meta.gid);
 			const plan = await this.planEntryLeaders(
 				indexedEntry.value,
 				decodeReplicas(indexedEntry.value).getValue(this),
@@ -14327,7 +11593,7 @@ export class SharedLog<
 				this.isRepairLifecycleActive(ownershipLifecycleController) &&
 				!iterator.done()
 			) {
-				const entries = await iterator.next(REPAIR_SWEEP_ENTRY_BATCH_SIZE);
+				const entries = await iterator.next(PRUNE_SCAN_ENTRY_BATCH_SIZE);
 				this.throwIfReplicationOwnershipLifecycleInactive(
 					ownershipLifecycleController,
 				);
@@ -14815,9 +12081,7 @@ export class SharedLog<
 		let persistedPlanningRecord:
 			| PersistedDeliveryPlanningRecord<T, R>
 			| undefined;
-		let persistedBackfillSource:
-			| PersistedAppendBackfillSource<T, R>
-			| undefined;
+		let persistedBackfillSource: PersistedAppendBackfillSource<T> | undefined;
 		let persistedBackfillLeaders: LeaderMap | undefined;
 		let persistedBackfillOwnershipRevision: number | undefined;
 		let localAppendProcessed = false;
@@ -14944,7 +12208,6 @@ export class SharedLog<
 					this.queuePersistedAppendBackfill(
 						persistedBackfillSource,
 						persistedBackfillLeaders,
-						minReplicasValue,
 						ownershipLifecycleController,
 						persistedBackfillOwnershipRevision,
 					);
@@ -15020,7 +12283,6 @@ export class SharedLog<
 		entry: Entry<T>;
 		removed: ShallowOrFullEntry<T>[];
 		removedHashes?: string[];
-		removedGids?: string[];
 		appendCommit: PreparedLocalAppendCommit<R>;
 	}> {
 		this.throwIfNativeDurableCommitFailed();
@@ -15043,13 +12305,13 @@ export class SharedLog<
 			appendOptions,
 			properties?.localCommitEvidence,
 		);
-		let coalescedNativeAppendPlan: NativeAppendEntryPlan<R> | undefined;
+		let coalescedNativeAppendPlan: AppendEntryPlan<R> | undefined;
 		const coalesceTrimCoordinates =
 			options?.target === "none" &&
 			options.replicate !== true &&
 			!this.shouldDeferHeadCoordinatePersistence(options) &&
 			this.domain.type === "hash" &&
-			(!!this._nativeSharedLogState || !!this._nativeBackbone);
+			!!this._nativeBackbone;
 		const result = await asTrustedLowerLog(this.log).appendLocallyPrepared(
 			data,
 			appendOptions,
@@ -15064,7 +12326,7 @@ export class SharedLog<
 								minReplicasValue,
 								removed.map((entry) => entry.hash),
 								ownershipLifecycleController,
-								{ hashMutationLockOwner },
+								hashMutationLockOwner,
 							);
 							if (!plan) return false;
 							coalescedNativeAppendPlan = plan;
@@ -15095,11 +12357,10 @@ export class SharedLog<
 				entry: result.entry,
 				removed: result.removed,
 				removedHashes: result.removedHashes,
-				removedGids: result.removedGids,
 				appendCommit: nativePreparedCommit,
 			};
 		}
-		let nativeAppendPlan: NativeAppendEntryPlan<R> | undefined;
+		let nativeAppendPlan: AppendEntryPlan<R> | undefined;
 		let deferredCoordinateDeleteHashes: string[] | undefined;
 		if (this.canCoalescePreparedAppendCoordinateDeletes(result, options)) {
 			deferredCoordinateDeleteHashes =
@@ -15142,7 +12403,6 @@ export class SharedLog<
 			entry: result.entry,
 			removed: result.removed,
 			removedHashes: result.removedHashes,
-			removedGids: result.removedGids,
 			appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 				result.appendFacts,
 				nativeAppendPlan,
@@ -15155,11 +12415,8 @@ export class SharedLog<
 		replicas: number,
 		deleteCandidates: string[],
 		ownershipLifecycleController: AbortController,
-		properties?: {
-			hashMutationLockOwner?: EntryIndexHashMutationLockOwner;
-			coordinateIndex?: PutAndDeleteIndex<EntryReplicated<R>>;
-		},
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+		hashMutationLockOwner?: EntryIndexHashMutationLockOwner,
+	): Promise<AppendEntryPlan<R> | undefined> {
 		return this._coordinates.withCoordinateMutationOwner(
 			[appendFacts.hash, ...appendFacts.next, ...deleteCandidates],
 			async (owner) => {
@@ -15183,30 +12440,19 @@ export class SharedLog<
 						owner,
 					);
 					if (!plan) return undefined;
-					const write = {
-						prepared: plan.preparedCoordinate,
-						hash: appendFacts.hash,
-						nextHashes: appendFacts.next,
-						deleteHashes,
-						coordinates: plan.coordinates,
-						replicas: plan.coordinates.length,
-						commitNative: plan.committedNativeCoordinateState !== true,
-						commitNativeBackbone:
-							plan.committedNativeBackboneCoordinateState !== true,
-					};
-					if (properties?.coordinateIndex) {
-						await this._coordinates.persistPreparedCoordinateNativeTransaction(
-							{ ...write, coordinateIndex: properties.coordinateIndex },
-							ownershipLifecycleController,
-							owner,
-						);
-					} else {
-						await this._coordinates.persistPreparedCoordinate(
-							write,
-							ownershipLifecycleController,
-							owner,
-						);
-					}
+					await this._coordinates.persistPreparedCoordinate(
+						{
+							prepared: plan.preparedCoordinate,
+							hash: appendFacts.hash,
+							nextHashes: appendFacts.next,
+							deleteHashes,
+							coordinates: plan.coordinates,
+							replicas: plan.coordinates.length,
+							commitNativeBackbone: false,
+						},
+						ownershipLifecycleController,
+						owner,
+					);
 					this.throwIfReplicationOwnershipLifecycleInactive(
 						ownershipLifecycleController,
 					);
@@ -15217,7 +12463,7 @@ export class SharedLog<
 					throw error;
 				}
 			},
-			properties?.hashMutationLockOwner,
+			hashMutationLockOwner,
 		);
 	}
 
@@ -15227,14 +12473,13 @@ export class SharedLog<
 			materializeEntry?: () => Entry<T>;
 			removed: ShallowOrFullEntry<T>[];
 			removedHashes?: string[];
-			removedGids?: string[];
 			change?: Change<T>;
 			appendFacts: PreparedAppendFacts;
 		},
 		options: SharedAppendOptions<T> | undefined,
 		properties: {
 			minReplicasValue: number;
-			nativeAppendPlan?: NativeAppendEntryPlan<R>;
+			nativeAppendPlan?: AppendEntryPlan<R>;
 			ownershipLifecycleController?: AbortController;
 		},
 	): Promise<PreparedLocalAppendCommit<R> | undefined> {
@@ -15248,7 +12493,7 @@ export class SharedLog<
 			options?.target !== "none" ||
 			options?.replicate === true ||
 			this.shouldDeferHeadCoordinatePersistence(options) ||
-			(!this._nativeSharedLogState && !this._nativeBackbone) ||
+			!this._nativeBackbone ||
 			!this.canPlanNativeAppendFacts(result.appendFacts)
 		) {
 			return undefined;
@@ -15278,7 +12523,6 @@ export class SharedLog<
 				() => this.materializePreparedAppendResultEntry(result),
 				{
 					removedHashes: result.removedHashes,
-					removedGids: result.removedGids,
 					ownershipLifecycleController,
 				},
 			);
@@ -15361,7 +12605,6 @@ export class SharedLog<
 			options?.target !== "none" ||
 			options?.replicate === true ||
 			(!this.shouldDeferHeadCoordinatePersistence(options) &&
-				!this._nativeSharedLogState &&
 				!this._coordinates.canUseNativeBackboneResidentCoordinateState())
 		) {
 			return undefined;
@@ -15438,7 +12681,6 @@ export class SharedLog<
 			options?.target !== "none" ||
 			options?.replicate === true ||
 			(!this.shouldDeferHeadCoordinatePersistence(options) &&
-				!this._nativeSharedLogState &&
 				!this._coordinates.canUseNativeBackboneResidentCoordinateState())
 		) {
 			return undefined;
@@ -15617,9 +12859,7 @@ export class SharedLog<
 		let lowerPublicationRollback:
 			| {
 					committedHashes: string[];
-					trimmedEntries?: Parameters<
-						NativePeerbitBackbone["graph"]["putBatch"]
-					>[0];
+					trimmedHashes: string[];
 					coordinateEntries?: NativeBackboneCoordinateRollback<R>;
 					documents?: NativeBackboneDocumentRollback[];
 					durableWrapper?: {
@@ -15674,7 +12914,7 @@ export class SharedLog<
 						lowerPublicationRollback.lowerPublicationStarted;
 					await this.rollbackFailedNativeBackboneTransaction({
 						committedHashes: lowerPublicationRollback.committedHashes,
-						trimmedEntries: lowerPublicationRollback.trimmedEntries,
+						trimmedHashes: lowerPublicationRollback.trimmedHashes,
 						coordinateEntries: lowerPublicationRollback.coordinateEntries,
 						documents: lowerPublicationRollback.documents,
 						durableWrapper: lowerPublicationStarted
@@ -15764,12 +13004,7 @@ export class SharedLog<
 					if (prepared) {
 						const preparedHash = prepared.cid ?? prepared.hash;
 						const preparedNext = prepared.next ?? next;
-						const nativeTrimmedHashes =
-							prepared.trimmedEntryHashes ??
-							(
-								prepared.trimmedEntries as Array<{ hash?: string }> | undefined
-							)?.flatMap((entry) => (entry.hash ? [entry.hash] : [])) ??
-							[];
+						const nativeTrimmedHashes = prepared.trimmedEntryHashes ?? [];
 						const coordinateRollback =
 							this._coordinates.snapshotResidentCoordinateEntries(
 								[
@@ -15781,7 +13016,7 @@ export class SharedLog<
 							);
 						lowerPublicationRollback = {
 							committedHashes: preparedHash ? [preparedHash] : [],
-							trimmedEntries: prepared.trimmedEntries,
+							trimmedHashes: nativeTrimmedHashes,
 							coordinateEntries: coordinateRollback,
 							documents: nativeDocumentRollback
 								? [nativeDocumentRollback]
@@ -15815,7 +13050,7 @@ export class SharedLog<
 							try {
 								await this.rollbackFailedNativeBackboneTransaction({
 									committedHashes: committedCids,
-									trimmedEntries: prepared.trimmedEntries,
+									trimmedHashes: nativeTrimmedHashes,
 									coordinateEntries: coordinateRollback,
 									documents: nativeDocumentRollback
 										? [nativeDocumentRollback]
@@ -16056,7 +13291,6 @@ export class SharedLog<
 						},
 						removed: prepared.removed,
 						removedHashes: prepared.removedHashes,
-						removedGids: prepared.removedGids,
 						appendCommit,
 					};
 				};
@@ -16098,7 +13332,6 @@ export class SharedLog<
 						prepared.materializeEntry,
 						{
 							removedHashes: prepared.removedHashes,
-							removedGids: prepared.removedGids,
 						},
 					);
 				},
@@ -16324,11 +13557,6 @@ export class SharedLog<
 					const nativeTrimmedHashes =
 						backboneAppend.trimmedHashes ??
 						backboneAppend.trimmed.map((entry) => entry.hash);
-					const nativeTrimmedGids =
-						backboneAppend.trimmedGids ??
-						(backboneAppend.trimmed.length > 0
-							? backboneAppend.trimmed.map((entry) => entry.gid)
-							: undefined);
 					const committedHash =
 						backboneAppend.entry.cid ?? backboneAppend.entry.hash;
 					const committedNext = backboneAppend.entry.next ?? next;
@@ -16359,7 +13587,7 @@ export class SharedLog<
 						try {
 							await this.rollbackFailedNativeBackboneTransaction({
 								committedHashes: committedCids,
-								trimmedEntries: backboneAppend?.trimmed,
+								trimmedHashes: nativeTrimmedHashes,
 								coordinateEntries: nativeCoordinateRollback,
 								documents: nativeDocumentRollback
 									? [nativeDocumentRollback]
@@ -16413,9 +13641,6 @@ export class SharedLog<
 							: backboneAppend.trimmed,
 						trimmedEntryHashes: useTrimmedHashesOnly
 							? backboneAppend.trimmedHashes
-							: undefined,
-						trimmedEntryGids: useTrimmedHashesOnly
-							? nativeTrimmedGids
 							: undefined,
 						nativeBlocksDeleted: commitBlocksInBackbone,
 						nativeDeleteCleanupToken,
@@ -16631,7 +13856,6 @@ export class SharedLog<
 							},
 							removed: prepared.removed,
 							removedHashes: prepared.removedHashes,
-							removedGids: prepared.removedGids,
 							appendCommit,
 						};
 					};
@@ -16730,7 +13954,6 @@ export class SharedLog<
 										coordinates: backboneAppend.coordinate
 											.coordinates as NumberFromType<R>[],
 										replicas: backboneAppend.coordinate.coordinates.length,
-										commitNative: true,
 										commitNativeBackbone: false,
 									},
 									undefined,
@@ -16771,7 +13994,6 @@ export class SharedLog<
 								prepared.materializeEntry,
 								{
 									removedHashes: prepared.removedHashes,
-									removedGids: prepared.removedGids,
 								},
 							);
 						},
@@ -16813,7 +14035,6 @@ export class SharedLog<
 					materializeEntry: () => Entry<T>;
 					removed: ShallowOrFullEntry<T>[];
 					removedHashes?: string[];
-					removedGids?: string[];
 					appendFacts: PreparedAppendFacts;
 			  }
 			| undefined,
@@ -16836,7 +14057,6 @@ export class SharedLog<
 					result.materializeEntry,
 					{
 						removedHashes: result.removedHashes,
-						removedGids: result.removedGids,
 						ownershipLifecycleController,
 					},
 				);
@@ -16866,7 +14086,6 @@ export class SharedLog<
 							},
 							removed: result.removed,
 							removedHashes: result.removedHashes,
-							removedGids: result.removedGids,
 							appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 								result.appendFacts,
 							),
@@ -16880,21 +14099,10 @@ export class SharedLog<
 				},
 				removed: result.removed,
 				removedHashes: result.removedHashes,
-				removedGids: result.removedGids,
 				appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 					result.appendFacts,
 				),
 			};
-		}
-
-		const nativeTransaction = this.finishPreparedPayloadNativeAppendTransaction(
-			result,
-			options,
-			minReplicasValue,
-			ownershipLifecycleController,
-		);
-		if (nativeTransaction) {
-			return nativeTransaction;
 		}
 
 		return this.finishPreparedPayloadCommitOnlyAppendAsync(
@@ -16905,197 +14113,12 @@ export class SharedLog<
 		);
 	}
 
-	private finishPreparedPayloadNativeAppendTransaction(
-		result: {
-			entry: Entry<T>;
-			materializeEntry: () => Entry<T>;
-			removed: ShallowOrFullEntry<T>[];
-			removedHashes?: string[];
-			removedGids?: string[];
-			appendFacts: PreparedAppendFacts;
-		},
-		options: SharedAppendOptions<T> | undefined,
-		minReplicasValue: number,
-		ownershipLifecycleController: AbortController,
-	): MaybePromise<PreparedPayloadCommitOnlyResult<T, R> | undefined> {
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const coordinateIndex = this.getNativeTransactionCoordinateIndex(
-			result,
-			options,
-		);
-		if (!coordinateIndex) {
-			return undefined;
-		}
-		return this.finishPreparedPayloadNativeAppendTransactionAsync(
-			result,
-			minReplicasValue,
-			coordinateIndex,
-			ownershipLifecycleController,
-		);
-	}
-
-	private getNativeTransactionCoordinateIndex(
-		result: { appendFacts: PreparedAppendFacts },
-		options: SharedAppendOptions<T> | undefined,
-	): PutAndDeleteIndex<EntryReplicated<R>> | undefined {
-		if (
-			options?.target !== "none" ||
-			options?.replicate === true ||
-			this.shouldDeferHeadCoordinatePersistence(options) ||
-			(!this._nativeSharedLogState &&
-				!this._coordinates.canUseNativeBackboneResidentCoordinateState()) ||
-			!this.canPlanNativeAppendFacts(result.appendFacts)
-		) {
-			return undefined;
-		}
-		const coordinateIndex = this.entryCoordinatesIndex as PutAndDeleteIndex<
-			EntryReplicated<R>
-		>;
-		return coordinateIndex.putSharedLogCoordinateFieldsAndDeleteHashesNoReturn
-			? coordinateIndex
-			: undefined;
-	}
-
-	private async finishPreparedPayloadNativeAppendTransactionAsync(
-		result: {
-			entry: Entry<T>;
-			materializeEntry: () => Entry<T>;
-			removed: ShallowOrFullEntry<T>[];
-			removedHashes?: string[];
-			removedGids?: string[];
-			appendFacts: PreparedAppendFacts;
-		},
-		minReplicasValue: number,
-		coordinateIndex: PutAndDeleteIndex<EntryReplicated<R>>,
-		ownershipLifecycleController: AbortController,
-	): Promise<PreparedPayloadCommitOnlyResult<T, R> | undefined> {
-		const nativePreparedCommit =
-			await this.processNativePreparedTargetNoneAppendTransaction(result, {
-				minReplicasValue,
-				coordinateIndex,
-				ownershipLifecycleController,
-			});
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		if (!nativePreparedCommit) {
-			return undefined;
-		}
-		const sharedLog = this;
-		return {
-			get entry() {
-				return sharedLog.materializePreparedAppendResultEntry(result);
-			},
-			removed: result.removed,
-			removedHashes: result.removedHashes,
-			removedGids: result.removedGids,
-			appendCommit: nativePreparedCommit,
-		};
-	}
-
-	private async processNativePreparedTargetNoneAppendTransaction(
-		result: {
-			entry?: Entry<T>;
-			materializeEntry?: () => Entry<T>;
-			removed: ShallowOrFullEntry<T>[];
-			removedHashes?: string[];
-			removedGids?: string[];
-			change?: Change<T>;
-			appendFacts: PreparedAppendFacts;
-		},
-		properties: {
-			minReplicasValue: number;
-			coordinateIndex: PutAndDeleteIndex<EntryReplicated<R>>;
-			ownershipLifecycleController: AbortController;
-		},
-	): Promise<PreparedLocalAppendCommit<R> | undefined> {
-		const ownershipLifecycleController =
-			properties.ownershipLifecycleController;
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const plannedCoordinateDeleteHashes =
-			result.change?.removed.map((entry) => entry.hash) ??
-			result.removed.map((entry) => entry.hash);
-		const nativeAppendPlan = await this.planAndPersistNativeLocalAppendFacts(
-			result.appendFacts,
-			properties.minReplicasValue,
-			plannedCoordinateDeleteHashes,
-			ownershipLifecycleController,
-			{ coordinateIndex: properties.coordinateIndex },
-		);
-		if (!nativeAppendPlan) return undefined;
-		if (result.change) {
-			this.applyChangeWithDeferredCoordinateDeletes(result.change, {
-				ownershipLifecycleController,
-			});
-		} else {
-			this.applyPreparedAppendFactsWithDeferredCoordinateDeletes(
-				result.appendFacts,
-				result.removed,
-				() => this.materializePreparedAppendResultEntry(result),
-				{
-					removedHashes: result.removedHashes,
-					removedGids: result.removedGids,
-					ownershipLifecycleController,
-				},
-			);
-		}
-
-		const delayAdaptiveRebalance = this.shouldDelayAdaptiveRebalance();
-		if (!nativeAppendPlan.isLeader && !delayAdaptiveRebalance) {
-			let leaders = nativeAppendPlan.leaders;
-			let pruneEntry: EntryReplicated<R> | undefined;
-			if (!leaders) {
-				pruneEntry = this._coordinates.materializePreparedCoordinateEntry(
-					nativeAppendPlan.preparedCoordinate,
-				);
-				leaders = (
-					await this.planEntryLeaders(
-						pruneEntry,
-						properties.minReplicasValue,
-						{
-							persist: false,
-						},
-						ownershipLifecycleController,
-					)
-				).leaders;
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					ownershipLifecycleController,
-				);
-			}
-			pruneEntry ??= this._coordinates.materializePreparedCoordinateEntry(
-				nativeAppendPlan.preparedCoordinate,
-			);
-			await this.pruneDebouncedFnAddIfNotKeeping(
-				{
-					key: pruneEntry.hash,
-					value: { entry: pruneEntry, leaders },
-				},
-				ownershipLifecycleController,
-			);
-			this.throwIfReplicationOwnershipLifecycleInactive(
-				ownershipLifecycleController,
-			);
-		}
-		if (!delayAdaptiveRebalance) {
-			this.rebalanceParticipationDebounced?.call();
-		}
-		return this.createPreparedLocalAppendCommitFromFacts(
-			result.appendFacts,
-			nativeAppendPlan,
-		);
-	}
-
 	private async finishPreparedPayloadCommitOnlyAppendAsync(
 		result: {
 			entry: Entry<T>;
 			materializeEntry: () => Entry<T>;
 			removed: ShallowOrFullEntry<T>[];
 			removedHashes?: string[];
-			removedGids?: string[];
 			appendFacts: PreparedAppendFacts;
 		},
 		options: SharedAppendOptions<T> | undefined,
@@ -17117,12 +14140,11 @@ export class SharedLog<
 				},
 				removed: result.removed,
 				removedHashes: result.removedHashes,
-				removedGids: result.removedGids,
 				appendCommit: nativePreparedCommit,
 			};
 		}
 
-		let nativeAppendPlan: NativeAppendEntryPlan<R> | undefined;
+		let nativeAppendPlan: AppendEntryPlan<R> | undefined;
 		let deferredCoordinateDeleteHashes: string[] | undefined;
 		if (this.canCoalescePreparedAppendCoordinateDeletes(result, options)) {
 			deferredCoordinateDeleteHashes =
@@ -17132,12 +14154,11 @@ export class SharedLog<
 					result.materializeEntry,
 					{
 						removedHashes: result.removedHashes,
-						removedGids: result.removedGids,
 						ownershipLifecycleController,
 					},
 				);
 		} else {
-			this.onEntryAddedHash(result.appendFacts.hash, result.materializeEntry);
+			this.onEntryAdded(result.appendFacts.hash, result.materializeEntry);
 			if (result.removed.length > 0) {
 				await this.applyRemovedChange(
 					result.removed,
@@ -17176,7 +14197,6 @@ export class SharedLog<
 			},
 			removed: result.removed,
 			removedHashes: result.removedHashes,
-			removedGids: result.removedGids,
 			appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 				result.appendFacts,
 				nativeAppendPlan,
@@ -17193,7 +14213,7 @@ export class SharedLog<
 			options?.target === "none" &&
 			options?.replicate !== true &&
 			!this.shouldDeferHeadCoordinatePersistence(options) &&
-			(!!this._nativeSharedLogState || !!this._nativeBackbone)
+			!!this._nativeBackbone
 		);
 	}
 
@@ -17209,6 +14229,7 @@ export class SharedLog<
 				entries: Entry<T>[];
 				materializeEntries?: Array<() => Entry<T>>;
 				removed: ShallowOrFullEntry<T>[];
+				removedHashes?: string[];
 				appendCommits: PreparedLocalAppendCommit<R>[];
 		  }
 		| undefined
@@ -17450,9 +14471,7 @@ export class SharedLog<
 						try {
 							await this.rollbackFailedNativeBackboneTransaction({
 								committedHashes: committedCids,
-								trimmedEntries: committedAppends.flatMap(
-									(append) => append.trimmed,
-								),
+								trimmedHashes: nativeTrimmedHashes,
 								coordinateEntries: batchCoordinateRollback,
 								documents: batchDocumentRollbacks,
 								durableWrapper,
@@ -17504,11 +14523,6 @@ export class SharedLog<
 						nativeIndexMutationLockOwner:
 							nativeStrictTransaction?.lowerHashMutationLockOwner,
 						trimmedEntryHashes: append.trimmedHashes,
-						trimmedEntryGids:
-							append.trimmedGids ??
-							(append.trimmed.length > 0
-								? append.trimmed.map((entry) => entry.gid)
-								: undefined),
 						nativeBlocksDeleted: true,
 						nativeDeleteCleanupToken,
 						documentTrimmedHeadsProcessed: append.documentTrimmedHeadsProcessed,
@@ -17861,14 +14875,7 @@ export class SharedLog<
 								facts,
 								[],
 								appended.materializeEntries[i]!,
-								{
-									removedHashes: plannedCoordinateDeleteHashes,
-									removedGids:
-										backboneAppend.trimmedGids ??
-										(backboneAppend.trimmed.length > 0
-											? backboneAppend.trimmed.map((entry) => entry.gid)
-											: undefined),
-								},
+								{ removedHashes: plannedCoordinateDeleteHashes },
 							);
 							committedHashes?.push(facts.hash);
 							const appendCommit =
@@ -17906,6 +14913,7 @@ export class SharedLog<
 			},
 			materializeEntries: appended.materializeEntries,
 			removed: appended.removed,
+			removedHashes: appended.removedHashes,
 			appendCommits,
 		};
 	}
@@ -17919,6 +14927,7 @@ export class SharedLog<
 				entries: Entry<T>[];
 				materializeEntries?: Array<() => Entry<T>>;
 				removed: ShallowOrFullEntry<T>[];
+				removedHashes?: string[];
 				appendCommits: PreparedLocalAppendCommit<R>[];
 		  }
 		| undefined
@@ -18018,7 +15027,7 @@ export class SharedLog<
 			};
 		}
 
-		let nativeAppendPlans = await this.planAndPersistNativeAppendEntries(
+		let nativeAppendPlans = await this.planAndPersistAppendEntries(
 			result.entries,
 			minReplicasValue,
 			options,
@@ -18161,7 +15170,7 @@ export class SharedLog<
 			return result;
 		}
 
-		const nativeAppendPlans = await this.planAndPersistNativeAppendEntries(
+		const nativeAppendPlans = await this.planAndPersistAppendEntries(
 			result.entries,
 			minReplicasValue,
 			options,
@@ -18403,27 +15412,26 @@ export class SharedLog<
 		);
 	}
 
-	private async planAndPersistNativeAppendEntries(
+	/** Plans the leaders of all of these entries, and writes their rows at once. */
+	private async planAndPersistAppendEntries(
 		entries: Entry<T>[],
 		replicas: number,
 		options: SharedAppendOptions<T> | undefined,
 		ownershipLifecycleController: AbortController,
-	): Promise<Array<NativeAppendEntryPlan<R> | undefined> | undefined> {
+	): Promise<Array<AppendEntryPlan<R> | undefined> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
 		if (
 			entries.length === 0 ||
 			options?.target === "all" ||
-			options?.replicate === true ||
-			(!this._nativeBackbone && !this._nativeSharedLogState)
+			options?.replicate === true
 		) {
 			return undefined;
 		}
 		return this._coordinates.withCoordinateMutationOwner(
 			entries.flatMap((entry) => [entry.hash, ...entry.meta.next]),
 			async (owner) => {
-				this.log.entryIndex.allowDisjointInventory(owner);
 				const retained: Entry<T>[] = [];
 				for (const entry of entries) {
 					if ((await this.log.entryIndex.getShallow(entry.hash))?.value.head) {
@@ -18453,7 +15461,7 @@ export class SharedLog<
 						);
 						return undefined;
 					}
-					const plans =
+					const nativePlans =
 						options?.target === "none"
 							? await this.planNativeLocalAppendEntries(
 									retained,
@@ -18469,7 +15477,13 @@ export class SharedLog<
 									ownershipLifecycleController,
 									owner,
 								);
-					if (!plans) return undefined;
+					const plans =
+						nativePlans ??
+						(await this.planAppendEntries(
+							retained,
+							replicas,
+							ownershipLifecycleController,
+						));
 					await this._coordinates.persistCoordinatesBatch(
 						retained.map((entry, index) => {
 							const plan = plans[index]!;
@@ -18479,12 +15493,9 @@ export class SharedLog<
 								replicas: plan.coordinates.length,
 								entry,
 								assignedToRangeBoundary: plan.assignedToRangeBoundary,
-								commitNative:
-									(index === 0 && deleteHashes.length > 0) ||
-									plan.committedNativeCoordinateState !== true,
+								// A native plan has written the rows to the backbone.
 								commitNativeBackbone:
-									(index === 0 && deleteHashes.length > 0) ||
-									plan.committedNativeBackboneCoordinateState !== true,
+									!nativePlans || (index === 0 && deleteHashes.length > 0),
 								hashNumber: plan.hashNumber,
 								prepared: plan.preparedCoordinate,
 								deleteHashes: index === 0 ? deleteHashes : undefined,
@@ -18503,6 +15514,38 @@ export class SharedLog<
 				}
 			},
 		);
+	}
+
+	private async planAppendEntries(
+		entries: Entry<T>[],
+		replicas: number,
+		ownershipLifecycleController: AbortController,
+	): Promise<AppendEntryPlan<R>[]> {
+		const plans = await this.planEntryLeaderBatch(
+			entries.map((entry) => ({
+				entry,
+				replicas,
+				options: { persist: false },
+			})),
+			ownershipLifecycleController,
+		);
+		return plans.map((plan, index) => {
+			const entry = entries[index]!;
+			const preparedCoordinate =
+				this._coordinates.createCoordinatePersistenceEntryFromLeaderPlan({
+					entry,
+					plan,
+					replicas,
+				});
+			if (!preparedCoordinate) {
+				throw new Error("An appended entry has no placement row");
+			}
+			return {
+				...plan,
+				hashNumber: this.getEntryHashNumber(entry),
+				preparedCoordinate,
+			};
+		});
 	}
 
 	private createLogAppendOptions(
@@ -18590,15 +15633,14 @@ export class SharedLog<
 	private getAppendFactsHashNumber(
 		appendFacts: PreparedAppendFacts,
 	): NumberFromType<R> {
-		return this.indexableDomain.numbers.bytesToNumber(
-			appendFacts.hashDigestBytes ??
-				cidifyString(appendFacts.hash).multihash.digest,
-		);
+		return appendFacts.hashDigestBytes
+			? digestToHashNumber(this.domain.resolution, appendFacts.hashDigestBytes)
+			: getHashNumber(this.domain.resolution, appendFacts.hash);
 	}
 
 	private createCoordinateFieldsFromNativePlanFacts(properties: {
 		appendFacts: PreparedAppendFacts;
-		plan: NativeAppendCoordinatePlan;
+		plan: NativeBackboneCoordinatePlan;
 		prev?: EntryReplicated<R>;
 	}): SharedLogCoordinateNativeFields<R> | false {
 		if (
@@ -18639,7 +15681,7 @@ export class SharedLog<
 
 	private createCoordinatePersistenceEntryFromNativePlanFacts(properties: {
 		appendFacts: PreparedAppendFacts;
-		plan: NativeAppendCoordinatePlan;
+		plan: NativeBackboneCoordinatePlan;
 		prev?: EntryReplicated<R>;
 	}): PreparedCoordinatePersistence<R> | false {
 		const fields = this.createCoordinateFieldsFromNativePlanFacts(properties);
@@ -18658,11 +15700,11 @@ export class SharedLog<
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeAppendFacts(appendFacts)) {
 			return undefined;
 		}
@@ -18670,7 +15712,6 @@ export class SharedLog<
 		// In zero-maturity logs a complete unfiltered proof also covers
 		// local append planning. Consume it synchronously, including the
 		// separate delivery candidate lookup. Settlement still replans.
-		const source = nativePlanner as NativeFullReplicaCandidateSource;
 		const allowPlain =
 			!!appendFacts.storageBytes?.length &&
 			appendFacts.storageBytes.length <= MAX_ROOT_BYTES;
@@ -18684,8 +15725,6 @@ export class SharedLog<
 			appendFacts.payloadSize <= MAX_ROOT_BYTES &&
 			(this._logProperties?.sync?.rawExchangeHeads === true || allowPlain) &&
 			this._logProperties?.canGroupIndependentRoots &&
-			nativePlanner === this._nativeBackbone &&
-			typeof source.fullReplicaCandidatesFor === "function" &&
 			this.timeUntilRoleMaturity <= 0 &&
 			this.getDefaultMinRoleAge === SharedLog.prototype.getDefaultMinRoleAge &&
 			this.findLeadersFromEntry === SharedLog.prototype.findLeadersFromEntry
@@ -18698,12 +15737,8 @@ export class SharedLog<
 					)
 				: undefined;
 		let leaderOptions;
-		let fullReplicaDeliveryCandidates: Set<string>;
 		if (immediate) {
 			leaderOptions = immediate;
-			fullReplicaDeliveryCandidates = new Set(
-				source.fullReplicaCandidatesFor!(replicas, immediate.selfHash),
-			);
 		} else {
 			const context = await this.createLeaderSelectionContext(
 				undefined,
@@ -18712,11 +15747,6 @@ export class SharedLog<
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			fullReplicaDeliveryCandidates =
-				await this.getNativeFullReplicaDeliveryCandidates(
-					replicas,
-					context.selfHash,
-				);
 			leaderOptions = this.createNativeLeaderOptions(context);
 		}
 		this.throwIfReplicationOwnershipLifecycleInactive(
@@ -18736,7 +15766,11 @@ export class SharedLog<
 				hashNumber,
 				nextHashes: appendFacts.next,
 				replicas,
-				fullReplicaCandidates: fullReplicaDeliveryCandidates,
+				fullReplicaCandidates: nativePlanner.fullReplicaCandidatesFor(
+					replicas,
+					this.node.identity.publicKey.hashcode(),
+					this.includeStrictFullReplica,
+				),
 				selfHash: leaderOptions.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
@@ -18765,10 +15799,6 @@ export class SharedLog<
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
 			delivery: plan.delivery,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
 		};
 	}
 
@@ -18778,11 +15808,11 @@ export class SharedLog<
 		options: { deleteHashes?: string[] } | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeAppendFacts(appendFacts)) {
 			return undefined;
 		}
@@ -18845,12 +15875,6 @@ export class SharedLog<
 			assignedToRangeBoundary: plan.assignedToRangeBoundary,
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
-			committedNativeCoordinateDeletes:
-				!!options?.deleteHashes && options.deleteHashes.length > 0,
 		};
 	}
 
@@ -18860,11 +15884,11 @@ export class SharedLog<
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeHashGid(entry)) {
 			return undefined;
 		}
@@ -18873,14 +15897,6 @@ export class SharedLog<
 			undefined,
 			ownershipLifecycleController,
 		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const fullReplicaDeliveryCandidates =
-			await this.getNativeFullReplicaDeliveryCandidates(
-				replicas,
-				context.selfHash,
-			);
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
@@ -18898,7 +15914,11 @@ export class SharedLog<
 				hashNumber,
 				nextHashes: entry.meta.next,
 				replicas,
-				fullReplicaCandidates: fullReplicaDeliveryCandidates,
+				fullReplicaCandidates: nativePlanner.fullReplicaCandidatesFor(
+					replicas,
+					this.node.identity.publicKey.hashcode(),
+					this.includeStrictFullReplica,
+				),
 				selfHash: context.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
@@ -18927,10 +15947,6 @@ export class SharedLog<
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
 			delivery: plan.delivery,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
 		};
 	}
 
@@ -18939,11 +15955,11 @@ export class SharedLog<
 		replicas: number,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeHashGid(entry)) {
 			return undefined;
 		}
@@ -18990,10 +16006,6 @@ export class SharedLog<
 			assignedToRangeBoundary: plan.assignedToRangeBoundary,
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
 		};
 	}
 
@@ -19002,11 +16014,11 @@ export class SharedLog<
 		replicas: number,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R>[] | undefined> {
+	): Promise<AppendEntryPlan<R>[] | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (
 			!nativePlanner ||
 			entries.length === 0 ||
@@ -19050,7 +16062,7 @@ export class SharedLog<
 		if (plans.length !== entries.length) {
 			throw new Error("Native append coordinate batch result count mismatch");
 		}
-		const out: NativeAppendEntryPlan<R>[] = [];
+		const out: AppendEntryPlan<R>[] = [];
 		for (let index = 0; index < plans.length; index++) {
 			const plan = plans[index]!;
 			const { entry } = entriesWithHashNumbers[index]!;
@@ -19074,10 +16086,6 @@ export class SharedLog<
 				assignedToRangeBoundary: plan.assignedToRangeBoundary,
 				hashNumber: hashNumberFromPlan,
 				preparedCoordinate,
-				committedNativeCoordinateState:
-					nativePlanner === this._nativeSharedLogState,
-				committedNativeBackboneCoordinateState:
-					nativePlanner === this._nativeBackbone,
 			});
 		}
 		return out;
@@ -19090,12 +16098,12 @@ export class SharedLog<
 		options: SharedAppendOptions<T> | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R>[] | undefined> {
+	): Promise<AppendEntryPlan<R>[] | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
 		const target = options?.target;
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (
 			target === "all" ||
 			target === "none" ||
@@ -19110,14 +16118,6 @@ export class SharedLog<
 			undefined,
 			ownershipLifecycleController,
 		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const fullReplicaDeliveryCandidates =
-			await this.getNativeFullReplicaDeliveryCandidates(
-				replicas,
-				context.selfHash,
-			);
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
@@ -19140,7 +16140,11 @@ export class SharedLog<
 					nextHashes: entry.meta.next,
 					replicas,
 				})),
-				fullReplicaCandidates: fullReplicaDeliveryCandidates,
+				fullReplicaCandidates: nativePlanner.fullReplicaCandidatesFor(
+					replicas,
+					this.node.identity.publicKey.hashcode(),
+					this.includeStrictFullReplica,
+				),
 				selfHash: context.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
@@ -19152,7 +16156,7 @@ export class SharedLog<
 		if (plans.length !== entries.length) {
 			throw new Error("Native append coordinate batch result count mismatch");
 		}
-		const out: NativeAppendEntryPlan<R>[] = [];
+		const out: AppendEntryPlan<R>[] = [];
 		for (let index = 0; index < plans.length; index++) {
 			const plan = plans[index]!;
 			const { entry } = entriesWithHashNumbers[index]!;
@@ -19177,10 +16181,6 @@ export class SharedLog<
 				hashNumber: hashNumberFromPlan,
 				preparedCoordinate,
 				delivery: plan.delivery,
-				committedNativeCoordinateState:
-					nativePlanner === this._nativeSharedLogState,
-				committedNativeBackboneCoordinateState:
-					nativePlanner === this._nativeBackbone,
 			});
 		}
 		return out;
@@ -19195,15 +16195,15 @@ export class SharedLog<
 			appendFacts?: PreparedAppendFacts;
 			deferHeadCoordinatePersistence?: boolean;
 			captureDeferredBackfillSource?: (
-				source: PersistedAppendBackfillSource<T, R>,
+				source: PersistedAppendBackfillSource<T>,
 			) => void;
-			nativeAppendPlan?: NativeAppendEntryPlan<R>;
+			nativeAppendPlan?: AppendEntryPlan<R>;
 			coordinatesAlreadyPersisted?: boolean;
 			extraCoordinateDeleteHashes?: string[];
 			chain?: AppendHistory;
 			ownershipLifecycleController?: AbortController;
 		},
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		const ownershipLifecycleController =
 			properties.ownershipLifecycleController ??
 			this.captureReplicationOwnershipLifecycle();
@@ -19240,8 +16240,7 @@ export class SharedLog<
 		const selfHash = this.node.identity.publicKey.hashcode();
 		const target = options?.target;
 		const deliveryArg = options?.delivery;
-		let nativeAppendPlan = properties.nativeAppendPlan;
-		let supersededCoordinatesDeleted = false;
+		let appendPlan = properties.nativeAppendPlan;
 		const coordinateHashes = [
 			entry.hash,
 			...(properties.appendFacts?.next ?? entry.meta.next),
@@ -19256,99 +16255,80 @@ export class SharedLog<
 			}
 			return hashes;
 		};
-		const deleteSupersededCoordinates = async (
-			owner: EntryIndexHashMutationLockOwner,
-		) => {
-			await this._coordinates.deleteCoordinatesForHashes(
-				await obsoleteCoordinateHashes(coordinateHashes),
-				ownershipLifecycleController,
-				owner,
-			);
-		};
-		if (!properties.coordinatesAlreadyPersisted && target !== "all") {
-			nativeAppendPlan = await this._coordinates.withCoordinateMutationOwner(
+		if (!properties.coordinatesAlreadyPersisted) {
+			appendPlan = await this._coordinates.withCoordinateMutationOwner(
 				coordinateHashes,
 				async (owner) => {
 					try {
 						if (
 							!(await this.log.entryIndex.getShallow(entry.hash))?.value.head
 						) {
-							await deleteSupersededCoordinates(owner);
-							supersededCoordinatesDeleted = true;
+							await this._coordinates.deleteCoordinatesForHashes(
+								await obsoleteCoordinateHashes(coordinateHashes),
+								ownershipLifecycleController,
+								owner,
+							);
 							return undefined;
 						}
+						const nativePlan =
+							properties.nativeAppendPlan ??
+							(target === "all"
+								? undefined
+								: target === "none"
+									? properties.appendFacts
+										? await this.planNativeLocalAppendFacts(
+												properties.appendFacts,
+												properties.minReplicasValue,
+												undefined,
+												ownershipLifecycleController,
+												owner,
+											)
+										: await this.planNativeLocalAppendEntry(
+												entry,
+												properties.minReplicasValue,
+												ownershipLifecycleController,
+												owner,
+											)
+									: properties.appendFacts
+										? await this.planNativeAppendFacts(
+												properties.appendFacts,
+												properties.minReplicasValue,
+												deliveryArg,
+												ownershipLifecycleController,
+												owner,
+											)
+										: await this.planNativeAppendEntry(
+												entry,
+												properties.minReplicasValue,
+												deliveryArg,
+												ownershipLifecycleController,
+												owner,
+											));
 						const plan =
-							nativeAppendPlan ??
-							(target === "none"
-								? properties.appendFacts
-									? await this.planNativeLocalAppendFacts(
-											properties.appendFacts,
-											properties.minReplicasValue,
-											undefined,
-											ownershipLifecycleController,
-											owner,
-										)
-									: await this.planNativeLocalAppendEntry(
-											entry,
-											properties.minReplicasValue,
-											ownershipLifecycleController,
-											owner,
-										)
-								: properties.appendFacts
-									? await this.planNativeAppendFacts(
-											properties.appendFacts,
-											properties.minReplicasValue,
-											deliveryArg,
-											ownershipLifecycleController,
-											owner,
-										)
-									: await this.planNativeAppendEntry(
-											entry,
-											properties.minReplicasValue,
-											deliveryArg,
-											ownershipLifecycleController,
-											owner,
-										));
-						if (!plan) return undefined;
-						if (properties.appendFacts) {
-							await this._coordinates.persistPreparedCoordinate(
-								{
-									prepared: plan.preparedCoordinate,
-									hash: properties.appendFacts.hash,
-									nextHashes: properties.appendFacts.next,
-									deleteHashes: await obsoleteCoordinateHashes(
-										properties.extraCoordinateDeleteHashes ?? [],
-									),
-									coordinates: plan.coordinates,
-									replicas: plan.coordinates.length,
-									commitNative: plan.committedNativeCoordinateState !== true,
-									commitNativeBackbone:
-										plan.committedNativeBackboneCoordinateState !== true,
-								},
-								ownershipLifecycleController,
-								owner,
-							);
-						} else {
-							await this._coordinates.persistCoordinate(
-								{
-									leaders: plan.leaders ?? false,
-									coordinates: plan.coordinates,
-									replicas: plan.coordinates.length,
-									entry,
-									assignedToRangeBoundary: plan.assignedToRangeBoundary,
-									commitNative: plan.committedNativeCoordinateState !== true,
-									commitNativeBackbone:
-										plan.committedNativeBackboneCoordinateState !== true,
-									deleteHashes: await obsoleteCoordinateHashes(
-										properties.extraCoordinateDeleteHashes ?? [],
-									),
-									hashNumber: plan.hashNumber,
-									prepared: plan.preparedCoordinate,
-								},
-								ownershipLifecycleController,
-								owner,
-							);
-						}
+							nativePlan ??
+							(
+								await this.planAppendEntries(
+									[entry],
+									properties.minReplicasValue,
+									ownershipLifecycleController,
+								)
+							)[0]!;
+						await this._coordinates.persistPreparedCoordinate(
+							{
+								prepared: plan.preparedCoordinate,
+								hash: entry.hash,
+								nextHashes: properties.appendFacts?.next ?? entry.meta.next,
+								deleteHashes: await obsoleteCoordinateHashes(
+									properties.extraCoordinateDeleteHashes ?? [],
+								),
+								coordinates: plan.coordinates,
+								replicas: plan.coordinates.length,
+								// A native plan has written the row to the backbone.
+								commitNativeBackbone: !nativePlan,
+							},
+							ownershipLifecycleController,
+							owner,
+						);
 						return plan;
 					} catch (error) {
 						this.poisonNativeStrictDurableTransaction(error);
@@ -19357,76 +16337,25 @@ export class SharedLog<
 				},
 			);
 		}
-		let coordinates: NumberFromType<R>[];
-		let leaders: LeaderMap | undefined;
-		let isLeader: boolean;
-		let nativeDeliveryPlan: AppendDeliveryPlan | undefined;
-		if (nativeAppendPlan) {
-			coordinates = nativeAppendPlan.coordinates;
-			leaders = nativeAppendPlan.leaders;
-			isLeader = nativeAppendPlan.isLeader;
-			nativeDeliveryPlan = nativeAppendPlan.delivery;
-			if (!isLeader && !leaders) {
-				leaders = (
-					await this.planEntryLeaders(
-						entry,
-						properties.minReplicasValue,
-						{
-							persist: false,
-						},
-						ownershipLifecycleController,
-					)
-				).leaders;
-			}
-		} else {
-			const plan = await this.planEntryLeaders(
+		const planLeaders = () =>
+			this.planEntryLeaders(
 				entry,
 				properties.minReplicasValue,
-				{
-					persist: false,
-				},
+				{ persist: false },
 				ownershipLifecycleController,
 			);
-			({ coordinates, leaders, isLeader } = plan);
-			if (!supersededCoordinatesDeleted) {
-				await this._coordinates.withCoordinateMutationOwner(
-					coordinateHashes,
-					async (owner) => {
-						if (
-							!(await this.log.entryIndex.getShallow(entry.hash))?.value.head
-						) {
-							await deleteSupersededCoordinates(owner);
-							return;
-						}
-						await this._coordinates.persistCoordinate(
-							{
-								leaders: leaders ?? false,
-								coordinates,
-								replicas: coordinates.length,
-								entry,
-								assignedToRangeBoundary: plan.assignedToRangeBoundary,
-								deleteHashes: await obsoleteCoordinateHashes(
-									properties.extraCoordinateDeleteHashes ?? [],
-								),
-							},
-							ownershipLifecycleController,
-							owner,
-						);
-					},
-				);
-			}
-		}
+		const { coordinates, isLeader, leaders: plannedLeaders } =
+			appendPlan ?? (await planLeaders());
+		const leaders =
+			plannedLeaders ?? (isLeader ? undefined : (await planLeaders()).leaders);
+		const nativeDeliveryPlan = appendPlan?.delivery;
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
 
 		if (properties.captureDeferredBackfillSource) {
-			let extras: Omit<
-				PersistedAppendBackfillSource<T, R>,
-				"entry" | "coordinates"
-			> = {
-				assignmentExtraLeaders: new Map(),
-				deliveryExtraTargets: new Set(),
+			let extras: Omit<PersistedAppendBackfillSource<T>, "entry"> = {
+				extraTargets: new Set(),
 			};
 			try {
 				extras = await this.collectDeferredAppendBackfillExtras(
@@ -19446,7 +16375,6 @@ export class SharedLog<
 			);
 			properties.captureDeferredBackfillSource({
 				entry,
-				coordinates: [...coordinates],
 				...extras,
 			});
 		}
@@ -19510,12 +16438,12 @@ export class SharedLog<
 		// window and re-check participation/memory.
 		this.rebalanceParticipationDebounced?.call();
 
-		return nativeAppendPlan;
+		return appendPlan;
 	}
 
 	private createPreparedLocalAppendCommit(
 		entry: Entry<T>,
-		nativeAppendPlan?: NativeAppendEntryPlan<R>,
+		nativeAppendPlan?: AppendEntryPlan<R>,
 	): PreparedLocalAppendCommit<R> {
 		return {
 			hash: entry.hash,
@@ -19694,7 +16622,7 @@ export class SharedLog<
 
 	private createPreparedLocalAppendCommits(
 		entries: Entry<T>[],
-		nativeAppendPlans?: Array<NativeAppendEntryPlan<R> | undefined>,
+		nativeAppendPlans?: Array<AppendEntryPlan<R> | undefined>,
 	): PreparedLocalAppendCommit<R>[] {
 		return entries.map((entry, index) =>
 			this.createPreparedLocalAppendCommit(entry, nativeAppendPlans?.[index]),
@@ -19704,7 +16632,7 @@ export class SharedLog<
 	private createPreparedLocalAppendCommitsFromFacts(
 		appendFacts: PreparedAppendFacts[] | undefined,
 		entries: Entry<T>[],
-		nativeAppendPlans?: Array<NativeAppendEntryPlan<R> | undefined>,
+		nativeAppendPlans?: Array<AppendEntryPlan<R> | undefined>,
 	): PreparedLocalAppendCommit<R>[] {
 		if (appendFacts && appendFacts.length === entries.length) {
 			return appendFacts.map((facts, index) =>
@@ -19824,37 +16752,9 @@ export class SharedLog<
 		this._receiveHandlerDrainByPeer = new Map();
 		this._openingSyncCapabilitiesByPeer = new Map();
 		this._repairRetryTimers = new Set();
-		this._recentRepairDispatch = new Map();
-		this._repairSweepRunning = false;
-		this._repairSweepPendingModes = new Set();
-		this._repairSweepPendingPeersByMode = createRepairPendingPeersByMode();
-		this._repairSweepBypassKnownPeersByMode = createRepairPendingPeersByMode();
-		this._repairFrontierByMode = createRepairFrontierByMode() as Map<
-			RepairDispatchMode,
-			Map<string, Map<string, RepairDispatchEntry<R>>>
-		>;
-		this._repairFrontierActiveTargetsByMode = createRepairActiveTargetsByMode();
-		this._repairFrontierBypassKnownPeersByMode =
-			createRepairFrontierBypassKnownPeersByMode();
-		// Deserialized instances never ran the constructor; create the coordinator
-		// lazily on first open. Reopens keep the SAME coordinator instance so a
-		// still-running drain from a previous lifecycle observes reset()'s map
-		// swaps via property lookup.
-		this.joinWarmup ??= this.createJoinWarmupCoordinator();
-		this.joinWarmup.reset();
-		this._repairSweepOptimisticGidPeersPending = new Map();
-		this._repairSweepOptimisticGidsByPeer = new Map();
-		this._entryKnownPeers = new Map();
-		this._entryKnownPeerObservedAt = new Map();
-		this._entryKnownPeerObservedAtSweptAt = 0;
-		this._joinAuthoritativeRepairTimersByDelay = new Map();
-		this._joinAuthoritativeRepairPeersByDelay = new Map();
+		this._expectedConfirmations = new ExpectedConfirmations();
 		this._assumeSyncedRepairSuppressedUntil = 0;
-		this._appendBackfillTimer = undefined;
-		this._appendBackfillPendingByTarget = new Map();
-		this._repairMetrics = createRepairMetrics();
-		this._topicSubscribersCache = new Map();
-		this._localReachablePeerHashesCache = new Map();
+		this._reachablePeers = undefined;
 		this._leaderSelectionContextCache = undefined;
 		this._leaderPlanCache = new LeaderPlanCache({
 			max: LEADER_PLAN_CACHE_MAX,
@@ -19874,7 +16774,6 @@ export class SharedLog<
 		this._persistedReceiptRequestsInFlightTotal = 0;
 		this._liveRawGossipBatches = new Map();
 		this._liveRawGossipFlushScheduled = false;
-		this.coordinateToHash = new Cache<string>({ max: 1e6, ttl: 1e4 });
 		this.recentlyRebalanced = new Cache<string>({ max: 1e4, ttl: 1e5 });
 
 		this.uniqueReplicators = new Set();
@@ -19912,11 +16811,6 @@ export class SharedLog<
 		this.oldestOpenTime = this.openTime;
 		this.distributionDebounceTime =
 			options?.distributionDebounceTime || DEFAULT_DISTRIBUTION_DEBOUNCE_TIME; // expect > 0
-		this.repairSweepTargetBufferSize = toPositiveInteger(
-			options?.sync?.repairSweepTargetBufferSize,
-			REPAIR_SWEEP_TARGET_BUFFER_SIZE,
-			"sync.repairSweepTargetBufferSize",
-		);
 
 		this.timeUntilRoleMaturity =
 			options?.timeUntilRoleMaturity ?? WAIT_FOR_ROLE_MATURITY;
@@ -20076,6 +16970,7 @@ export class SharedLog<
 		this._entryCoordinatesIndex = await replicationIndex.init({
 			schema: this.indexableDomain.constructorEntry,
 		});
+		await this.convertHashNumbers();
 		emitAdvisorySyncProfileDuration(openProfile, localStateStartedAt, {
 			name: "sharedLog.open.localState",
 			component: "shared-log",
@@ -20188,9 +17083,7 @@ export class SharedLog<
 					emitResolution?.("aborted", 0);
 					return [];
 				}
-				const locallyReachable = new Set(
-					await this._getLocalReachablePeerHashes(this.topic),
-				);
+				const locallyReachable = await this.getReachablePeers();
 				if (opts?.signal?.aborted) {
 					emitResolution?.("aborted", 0, 0, locallyReachable.size);
 					return [];
@@ -20391,9 +17284,6 @@ export class SharedLog<
 				],
 			})) > 0;
 
-		this._gidPeersHistory = new Map();
-		this._successorFullRepairSessions = new WeakSet();
-		this.resetGidPeerHistoryCleanupState();
 		const replicationChangeOwnershipLifecycleController =
 			this.captureReplicationOwnershipLifecycle();
 		let replicationChangeDebounceFn!: typeof this.replicationChangeDebounceFn;
@@ -20671,28 +17561,14 @@ export class SharedLog<
 			this._nativeDurableRecoveryReadyForReopen = false;
 			this._nativeDurableRecoveryCids.clear();
 		}
-		this.syncronizer = createSyncronizer<R>({
-			numbers: this.indexableDomain.numbers,
-			entryIndex: this.entryCoordinatesIndex,
-			rangeIndex: this._replicationRangeIndex,
-			log: this.log,
-			rpc: this.rpc,
-			coordinateToHash: this.coordinateToHash,
-			getNativeState: () => this._nativeBackbone ?? this._nativeSharedLogState,
-			isEntryRecentlyKnownByPeer: (hash, peer, maxAgeMs) =>
-				this.isEntryRecentlyKnownByPeer(hash, peer, maxAgeMs),
-			peerSupportsRawExchangeHeads: (peer) =>
-				this.peerSupportsRawExchangeHeads(peer),
-			sendRawExchangeHeads: (
-				hashes: string[],
-				to: string[],
-				sendOptions?: { priority?: number; signal?: AbortSignal },
-			) => this.trySendFusedRawExchangeHeads(hashes, to, sendOptions),
-			warn,
-			resolution: this.domain.resolution,
-			sync: options?.sync,
-			syncronizer: options?.syncronizer,
-		});
+		this._repair = this.createRepair();
+
+		// A restarted replicator is new again: it may have missed what its peers wrote.
+		// Its ranges say so before any peer can ask for them.
+		if (hasIndexedReplicationInfo) {
+			this._isReplicating = true;
+			await this.updateTimestampOfOwnedReplicationRanges();
+		}
 
 		// Open for communcation
 		this._onSubscriptionFn =
@@ -20712,18 +17588,6 @@ export class SharedLog<
 		const communicationStartedAt = syncProfileStart(openProfile);
 		const membershipController =
 			this._instanceLifecycle!.membershipLifecycleController!;
-		this._entryInventoryRecovery?.close();
-		this._entryInventoryConfirmed = new Map();
-		this._entryInventoryConfirmedTotal = 0;
-		this._entryInventoryRecovery = new EntryInventoryRecovery({
-			signal: membershipController.signal,
-			isCurrent: (peer, session) =>
-				this.isEntryInventoryPeerCurrent(peer, session),
-			create: (peer, session, signal) =>
-				this.recoverPeerEntryInventory(peer, session, signal),
-			onError: (error) =>
-				logger.trace("Reconnect entry inventory interrupted", error),
-		});
 		this.node.services.pubsub.addEventListener(
 			"peer:stream-ready",
 			({ detail }) => {
@@ -20740,16 +17604,8 @@ export class SharedLog<
 					peerSession,
 					receiveEpoch: this._peerSessions.receiveEpoch(peerHash),
 				});
-				// Only a session whose peer Full has already committed starts the
-				// inventory pass. On a direct route, a session that a reconnect or a
-				// restart created has not committed its Full at its own edge (the
-				// Full answers a request sent on this transport), so it is skipped
-				// here, although the pass could plan from rows already in the
-				// replication index. That session's first Full repairs it instead:
-				// membership-driven repair when the Full changes those rows, and the
-				// unchanged-Full repair when it does not, including after a local
-				// restart, when the rows that the Full matches survived on disk.
-				if (settled) this._entryInventoryRecovery?.wake(peerHash, peerSession);
+				// In a new session, the first Full does this.
+				if (settled) this._repair?.connected(peerHash);
 			},
 			{ signal: membershipController.signal },
 		);
@@ -20777,17 +17633,10 @@ export class SharedLog<
 		});
 
 		const providerChannelStartedAt = syncProfileStart(openProfile);
-		const fanoutOpenPromise = this._openFanoutChannel(options?.fanout);
-		// Mark previously-owned replication ranges as "new" only when they already exist.
-		// Fresh opens have nothing to touch here, so skip the extra scan/write entirely.
-		const updateOwnedReplicationPromise = hasIndexedReplicationInfo
-			? this.updateTimestampOfOwnedReplicationRanges()
-			: Promise.resolve();
-		await Promise.all([fanoutOpenPromise, updateOwnedReplicationPromise]);
+		await this._openFanoutChannel(options?.fanout);
 		emitAdvisorySyncProfileDuration(openProfile, providerChannelStartedAt, {
-			name: "sharedLog.open.providerAndOwnership",
+			name: "sharedLog.open.providerChannel",
 			component: "shared-log",
-			details: { indexedReplicationInfo: hasIndexedReplicationInfo },
 		});
 
 		// if we had a previous session with replication info, and new replication info dictates that we unreplicate
@@ -20829,12 +17678,6 @@ export class SharedLog<
 				action: replicationAction,
 			},
 		});
-		const synchronizerStartedAt = syncProfileStart(openProfile);
-		await this.syncronizer.open();
-		emitAdvisorySyncProfileDuration(openProfile, synchronizerStartedAt, {
-			name: "sharedLog.open.synchronizer",
-			component: "shared-log",
-		});
 
 		this.interval = setInterval(() => {
 			void this.rebalanceParticipationDebounced?.call();
@@ -20869,7 +17712,6 @@ export class SharedLog<
 		const errors: unknown[] = [];
 		for (const operation of [
 			() => this._nativeRangePlanner?.put(nativeRange),
-			() => this._nativeSharedLogState?.put(nativeRange),
 			() => this._nativeBackbone?.putRange(nativeRange),
 		]) {
 			try {
@@ -20895,7 +17737,6 @@ export class SharedLog<
 		const errors: unknown[] = [];
 		for (const operation of [
 			() => this._nativeRangePlanner?.delete(range.idString),
-			() => this._nativeSharedLogState?.delete(range.idString),
 			() => this._nativeBackbone?.deleteRange(range.idString),
 		]) {
 			try {
@@ -20935,37 +17776,28 @@ export class SharedLog<
 		}
 	}
 
-	private async hydrateNativeSharedLogState(
-		state: SharedLogNativeState,
-	): Promise<void> {
-		state.clearEntryCoordinates();
-		this._coordinates._residentEntryCoordinatesByHash = new Map();
-		const iterator = this.entryCoordinatesIndex.iterate({});
-		try {
-			for (;;) {
-				const batch = await iterator.next(256);
-				if (batch.length === 0) {
-					break;
-				}
-				for (const result of batch) {
-					const requestedReplicas = decodeReplicas(result.value).getValue(this);
-					state.putEntryCoordinates(
-						result.value.hash,
-						result.value.gid,
-						result.value.coordinates,
-						result.value.assignedToRangeBoundary,
-						requestedReplicas,
-						result.value.hashNumber,
-					);
-					this._coordinates._residentEntryCoordinatesByHash.set(
-						result.value.hash,
-						result.value,
-					);
-				}
-			}
-		} finally {
-			await iterator.close();
+	/**
+	 * Before version 17, hash numbers did not follow the order of the hashes.
+	 * Rows are converted in that order, so the last one tells whether all are.
+	 */
+	private async convertHashNumbers(): Promise<void> {
+		const index = this.entryCoordinatesIndex;
+		const sorted = (direction: SortDirection) =>
+			index.iterate({ sort: new Sort({ key: "hash", direction }) });
+		const numberOf = ({ hash }: { hash: string }) =>
+			getHashNumber(this.domain.resolution, hash);
+		const last = sorted(SortDirection.DESC);
+		const [row] = await last.next(1);
+		await last.close();
+		if (!row || row.value.hashNumber === numberOf(row.value)) return;
+		const rows = sorted(SortDirection.ASC);
+		while (!rows.done()) {
+			const batch = (await rows.next(1_000)).map(({ value }) => value);
+			for (const value of batch) value.hashNumber = numberOf(value);
+			if (index.putBatch) await index.putBatch(batch);
+			else for (const value of batch) await index.put(value);
 		}
+		await rows.close();
 	}
 
 	private async hydrateNativeBackboneSharedLog(
@@ -21021,9 +17853,6 @@ export class SharedLog<
 						result.value.hash,
 						result.value,
 					);
-					for (const value of result.value.coordinates) {
-						this.coordinateToHash.add(value, result.value.hash);
-					}
 				}
 			}
 		} finally {
@@ -21087,7 +17916,6 @@ export class SharedLog<
 		}
 		for (const hash of orphaned) {
 			this._nativeBackbone.deleteEntryCoordinates(hash);
-			this._nativeSharedLogState?.deleteEntryCoordinates(hash);
 			this._coordinates._residentEntryCoordinatesByHash?.delete(hash);
 		}
 		const flushed = this._coordinates.flushNativeBackboneCoordinateJournal();
@@ -21172,26 +18000,21 @@ export class SharedLog<
 		backbone: NativePeerbitBackbone,
 	): void {
 		const fields = backbone.getEntryCoordinateFields();
-		this._nativeSharedLogState?.clearEntryCoordinates();
+		if (
+			fields[0] &&
+			fields[0].hashNumberString !==
+				String(getHashNumber(this.domain.resolution, fields[0].hash))
+		) {
+			throw new Error("The native store was written by an older version");
+		}
 		this._coordinates._residentEntryCoordinatesByHash = new Map();
 		for (const coordinate of fields) {
 			const sharedFields =
 				this.nativeBackboneCoordinateFieldsToSharedLogFields(coordinate);
-			this._nativeSharedLogState?.putEntryCoordinates(
-				sharedFields.hash,
-				sharedFields.gid,
-				sharedFields.coordinates,
-				sharedFields.assignedToRangeBoundary,
-				coordinate.requestedReplicas,
-				sharedFields.hashNumber,
-			);
 			this._coordinates._residentEntryCoordinatesByHash.set(
 				sharedFields.hash,
 				sharedFields,
 			);
-			for (const value of sharedFields.coordinates) {
-				this.coordinateToHash.add(value, sharedFields.hash);
-			}
 		}
 	}
 
@@ -21224,7 +18047,6 @@ export class SharedLog<
 		options: SharedLogOptions<T, D, R>["nativeRangePlanner"],
 	): Promise<void> {
 		this._nativeRangePlanner = undefined;
-		this._nativeSharedLogState = undefined;
 		this._nativeBackbone = undefined;
 		this._coordinates._nativeBackboneCoordinatePersistence = undefined;
 		this._coordinates._nativeBackboneCoordinateJournalLastFlushMs = 0;
@@ -21242,22 +18064,13 @@ export class SharedLog<
 		}
 
 		try {
-			const { createRangePlanner, createSharedLogState } = await import(
+			const { createRangePlanner } = await import(
 				/* @vite-ignore */ "@peerbit/shared-log-rust"
 			);
-			const [planner, state] = await Promise.all([
-				createRangePlanner(this.domain.resolution),
-				createSharedLogState(this.domain.resolution),
-			]);
-			await Promise.all([
-				this.hydrateNativeRangePlanner(planner),
-				this.hydrateNativeRangePlanner(state),
-			]);
-			await this.hydrateNativeSharedLogState(state);
+			const planner = await createRangePlanner(this.domain.resolution);
+			await this.hydrateNativeRangePlanner(planner);
 			this._nativeRangePlanner = planner;
-			this._nativeSharedLogState = state;
 		} catch (error) {
-			this._coordinates._residentEntryCoordinatesByHash = undefined;
 			if (options?.optional === false) {
 				throw error;
 			}
@@ -21590,11 +18403,6 @@ export class SharedLog<
 
 	async afterOpen(): Promise<void> {
 		await super.afterOpen();
-		// Start the broader discovery eagerly, in parallel with rebalance, for its
-		// routing/cache side effects. It also contains connected/provider/fanout
-		// candidates that have not subscribed to this log, so only the authoritative
-		// pubsub snapshot below may create subscription fallback sessions.
-		const subscriberDiscoveryPromise = this._getTopicSubscribers(this.topic);
 		const existingSubscribersPromise = this.node.services.pubsub.getSubscribers(
 			this.topic,
 		);
@@ -21609,7 +18417,6 @@ export class SharedLog<
 		this._liveness.startReplicatorLivenessSweep();
 
 		await this.rebalanceParticipation();
-		await subscriberDiscoveryPromise;
 
 		// Take into account existing subscription
 		(await existingSubscribersPromise)?.forEach((v) => {
@@ -21905,9 +18712,8 @@ export class SharedLog<
 		// That is useful for repair, but it must not fill the bounded fetch target set
 		// with departed peers while a reachable holder is available. The local
 		// snapshot performs no tracker/provider discovery or key resolution.
-		const reachable = await this._getLocalReachablePeerHashes(this.topic);
+		const reachable = await this.getReachablePeers();
 		if (options?.signal?.aborted) return undefined;
-		const reachableSet = new Set(reachable);
 		const confirmed = this._checkedPrune.getConfirmedReplicators(hash);
 		const contacted = this._checkedPrune.getContactedReplicators(hash);
 		const evidenceTiers: readonly Iterable<string>[] = [
@@ -21941,7 +18747,7 @@ export class SharedLog<
 		}
 		const liveKnownSet = new Set(liveKnown);
 		const liveOnly = pickDeterministicSubset(
-			reachable.filter((peer) => !liveKnownSet.has(peer)),
+			[...reachable].filter((peer) => !liveKnownSet.has(peer)),
 			(seed ^ 0x85ebca6b) >>> 0,
 			maxPeers,
 		);
@@ -21951,11 +18757,11 @@ export class SharedLog<
 			const available: string[] = [];
 			let inspected = 0;
 			for (const peer of evidenceTiers[tier]) {
-				if (inspected++ >= LOCAL_REACHABLE_PEERS_MAX) break;
+				if (inspected++ >= REACHABLE_PEERS_MAX) break;
 				if (
 					!peer ||
 					peer === self ||
-					reachableSet.has(peer) ||
+					reachable.has(peer) ||
 					historicalSeen.has(peer)
 				) {
 					continue;
@@ -22359,7 +19165,7 @@ export class SharedLog<
 			});
 		}
 		for (const added of change.added) {
-			this.onEntryAdded(added.entry);
+			this.onEntryAdded(added.entry.hash, () => added.entry);
 		}
 		if (change.removed.length === 0) {
 			return undefined;
@@ -22382,17 +19188,13 @@ export class SharedLog<
 			);
 		}
 		for (const added of change.added) {
-			this.onEntryAdded(added.entry);
+			this.onEntryAdded(added.entry.hash, () => added.entry);
 		}
 		if (change.removed.length === 0) {
 			return undefined;
 		}
 		const deferredCoordinateDeleteHashes = change.removed.map(
 			(removed) => removed.hash,
-		);
-		this.onEntryRemovedHashes(deferredCoordinateDeleteHashes);
-		this.scheduleDeadGidPeerHistoryReclaim(
-			change.removed.map((removed) => removed.meta.gid),
 		);
 		// The caller persists these deletes together with its coordinate write,
 		// under one mutation owner. Do not change resident/native state early.
@@ -22416,7 +19218,6 @@ export class SharedLog<
 		materializeEntry: () => Entry<T>,
 		options?: {
 			removedHashes?: string[];
-			removedGids?: string[];
 			ownershipLifecycleController?: AbortController;
 		},
 	): string[] | undefined {
@@ -22425,7 +19226,7 @@ export class SharedLog<
 				options.ownershipLifecycleController,
 			);
 		}
-		this.onEntryAddedHash(appendFacts.hash, materializeEntry);
+		this.onEntryAdded(appendFacts.hash, materializeEntry);
 		const removedHashes = options?.removedHashes;
 		if (
 			removed.length === 0 &&
@@ -22436,12 +19237,6 @@ export class SharedLog<
 		const deferredCoordinateDeleteHashes = removedHashes
 			? normalizedHashValues(removedHashes)
 			: removed.map((entry) => entry.hash);
-		this.onEntryRemovedHashes(deferredCoordinateDeleteHashes);
-		this.scheduleDeadGidPeerHistoryReclaim(
-			removed.length > 0
-				? removed.map((entry) => entry.meta.gid)
-				: options?.removedGids,
-		);
 		// Physical and resident deletion belongs to the caller's owned persistence.
 		return deferredCoordinateDeleteHashes;
 	}
@@ -22469,132 +19264,8 @@ export class SharedLog<
 					ownershipLifecycleController,
 				);
 			}
-			this.onEntryRemoved(removed.hash);
 		}
-		this.scheduleDeadGidPeerHistoryReclaim(
-			removedEntries.map((removed) => removed.meta.gid),
-		);
 		return undefined;
-	}
-
-	private async reclaimDeadGidPeerHistory(
-		gids: Iterable<string> | undefined,
-		history = this._gidPeersHistory,
-	): Promise<void> {
-		if (!gids) return;
-		const candidates = [...new Set(gids)].filter(
-			(gid) => history === this._gidPeersHistory && !!gid && history.has(gid),
-		);
-		if (candidates.length === 0) return;
-		const hasHeads = await this.hasAnyHeadForGidSets(
-			candidates.map((gid) => [gid]),
-		);
-		if (history !== this._gidPeersHistory) return;
-		for (let index = 0; index < candidates.length; index++) {
-			const gid = candidates[index]!;
-			if (!hasHeads[index] && history.has(gid)) {
-				this.deleteGidPeerHistory(gid);
-			}
-		}
-	}
-
-	private resetGidPeerHistoryCleanupState(): void {
-		this._gidPeerHistoryCleanupState = {
-			history: this._gidPeersHistory,
-			tail: Promise.resolve(),
-			pending: new Set(),
-			draining: false,
-			highWater: 0,
-		};
-	}
-
-	private scheduleDeadGidPeerHistoryReclaim(
-		gids: Iterable<string> | undefined,
-	): void {
-		if (!gids) return;
-		const state = this._gidPeerHistoryCleanupState;
-		const history = state.history;
-		for (const gid of gids) {
-			if (!gid || !history.has(gid)) continue;
-			if (state.pending.has(gid)) continue;
-			if (state.pending.size >= GID_PEER_HISTORY_CLEANUP_PENDING_CAPACITY) {
-				// History is only a suppression memo. Under sustained synchronous
-				// production, forgetting an overflow row is the bounded, safe fallback:
-				// it can cause redundant delivery but cannot affect ownership or data.
-				this.deleteGidPeerHistory(gid);
-				continue;
-			}
-			state.pending.add(gid);
-		}
-		state.highWater = Math.max(state.highWater, state.pending.size);
-		if (state.pending.size === 0) return;
-		// A macrotask gate lets sequential awaited appends coalesce; a Promise
-		// microtask runs before the caller can enqueue the next trimmed gid. The
-		// fixed early-wake threshold also amortizes latest-only (retain=1) logs,
-		// while the separate pending cap remains the absolute memory bound.
-		const wakeThreshold = GID_PEER_HISTORY_CLEANUP_BATCH_SIZE;
-		if (state.draining) {
-			if (state.pending.size >= wakeThreshold) state.wake?.();
-			return;
-		}
-		state.draining = true;
-		let wake!: () => void;
-		const batchReady = new Promise<void>((resolve) => {
-			let settled = false;
-			let cancel = () => {};
-			wake = () => {
-				if (settled) return;
-				settled = true;
-				cancel();
-				if (state.wake === wake) state.wake = undefined;
-				resolve();
-			};
-			state.wake = wake;
-			if (typeof setImmediate === "function") {
-				const handle = setImmediate(wake);
-				cancel = () => clearImmediate(handle);
-			} else {
-				const handle = setTimeout(wake, 0);
-				cancel = () => clearTimeout(handle);
-			}
-		});
-		if (state.pending.size >= wakeThreshold) wake();
-		const drain = state.tail
-			.then(async () => {
-				await batchReady;
-				while (history === this._gidPeersHistory) {
-					const batch = [...state.pending].slice(
-						0,
-						GID_PEER_HISTORY_CLEANUP_BATCH_SIZE,
-					);
-					if (batch.length === 0) break;
-					for (const gid of batch) state.pending.delete(gid);
-					try {
-						await this.reclaimDeadGidPeerHistory(batch, history);
-					} catch (error) {
-						warn(`Failed to reclaim gid peer history: ${String(error)}`);
-						if (history === this._gidPeersHistory) {
-							for (const gid of batch) this.deleteGidPeerHistory(gid);
-						}
-					}
-				}
-			})
-			.catch((error) => {
-				warn(`Failed to reclaim gid peer history: ${String(error)}`);
-			});
-		state.tail = drain.finally(() => {
-			state.draining = false;
-			if (history !== this._gidPeersHistory) {
-				state.pending.clear();
-			}
-			if (
-				history === this._gidPeersHistory &&
-				state.pending.size > 0 &&
-				state === this._gidPeerHistoryCleanupState
-			) {
-				this.scheduleDeadGidPeerHistoryReclaim([]);
-			}
-		});
 	}
 
 	private receiveSignatureVerificationResult(
@@ -23139,10 +19810,8 @@ export class SharedLog<
 				return [];
 			}
 
-			// add all in flight
-			for (const [key, _] of this.syncronizer.syncInFlight) {
-				set.add(key);
-			}
+			// They have entries that are still on their way to this one.
+			for (const peer of this._repair?.senders() ?? []) set.add(peer);
 
 			const selfHash = this.node.identity.publicKey.hashcode();
 
@@ -23151,39 +19820,15 @@ export class SharedLog<
 					this.node.services.pubsub as any
 				)?.peers;
 
-				// Prefer the live pubsub subscriber set when filtering reachability. In some
-				// flows peers can be reachable/active even before (or without) subscriber
-				// state converging, so also consider direct pubsub peers.
-				const subscribers =
-					(await this._getTopicSubscribers(this.topic)) ?? undefined;
-				const subscriberHashcodes = subscribers
-					? new Set(subscribers.map((key) => key.hashcode()))
-					: undefined;
-
-				// If reachability is requested but we have no basis for filtering yet
-				// (subscriber snapshot hasn't converged), return the full cover set.
-				// Otherwise, only keep peers we can currently reach.
-				const canFilter =
-					directPeers != null ||
-					(subscriberHashcodes && subscriberHashcodes.size > 0);
-				if (!canFilter) {
+				const reachable = await this.getReachablePeers();
+				// Without anything to go by, keep them all.
+				if (!directPeers && reachable.size === 0) {
 					return [...set];
 				}
-
-				const reachable: string[] = [];
-				for (const peer of set) {
-					if (peer === selfHash) {
-						reachable.push(peer);
-						continue;
-					}
-					if (
-						(subscriberHashcodes && subscriberHashcodes.has(peer)) ||
-						(directPeers && directPeers.has(peer))
-					) {
-						reachable.push(peer);
-					}
-				}
-				return reachable;
+				return [...set].filter(
+					(peer) =>
+						peer === selfHash || reachable.has(peer) || directPeers?.has(peer),
+				);
 			}
 
 			return [...set];
@@ -23231,7 +19876,6 @@ export class SharedLog<
 		await capture(() =>
 			this._coordinates.closeNativeBackboneCoordinatePersistence(),
 		);
-		await capture(() => this.syncronizer?.close());
 
 		captureSync(() => {
 			for (const [_key, peerMap] of this.pendingMaturity ?? []) {
@@ -23245,11 +19889,9 @@ export class SharedLog<
 		captureSync(() => this._providerHandle?.close());
 		this._providerHandle = undefined;
 		captureSync(() => {
-			this.coordinateToHash?.clear();
 			this.recentlyRebalanced?.clear();
 			this.uniqueReplicators?.clear();
-			this._topicSubscribersCache?.clear();
-			this._localReachablePeerHashesCache?.clear();
+			this._reachablePeers = undefined;
 			this._closeController.abort();
 			clearInterval(this.interval);
 			this._liveness?.stopReplicatorLivenessSweep();
@@ -23267,43 +19909,10 @@ export class SharedLog<
 			),
 		);
 		captureSync(() => {
-			this.joinWarmup.cancelAllJoinWarmupTargets();
+			this._repair?.close();
 			this.clearCheckedPruneAuditTimer();
 			for (const timer of this._repairRetryTimers ?? []) clearTimeout(timer);
 			this._repairRetryTimers?.clear();
-			this._recentRepairDispatch?.clear();
-			this._repairSweepRunning = false;
-			this._repairSweepPendingModes?.clear();
-			for (const peers of this._repairSweepPendingPeersByMode?.values() ?? [])
-				peers.clear();
-			for (const peers of this._repairSweepBypassKnownPeersByMode?.values() ??
-				[])
-				peers.clear();
-			this.joinWarmup?.clearRepairSweepWarmupSessions();
-			this._repairSweepOptimisticGidPeersPending?.clear();
-			this._repairSweepOptimisticGidsByPeer?.clear();
-			this._entryKnownPeers?.clear();
-			this._entryKnownPeerObservedAt?.clear();
-			this._nativeSharedLogState?.clearEntryKnownPeers();
-			this._nativeBackbone?.clearEntryKnownPeers();
-			for (const timer of this._joinAuthoritativeRepairTimersByDelay?.values() ??
-				[])
-				clearTimeout(timer);
-			this._joinAuthoritativeRepairTimersByDelay?.clear();
-			this._joinAuthoritativeRepairPeersByDelay?.clear();
-			for (const targets of this._repairFrontierByMode?.values() ?? [])
-				targets.clear();
-			for (const targets of this._repairFrontierActiveTargetsByMode?.values() ??
-				[])
-				targets.clear();
-			for (const targets of this._repairFrontierBypassKnownPeersByMode?.values() ??
-				[])
-				targets.clear();
-			if (this._appendBackfillTimer) {
-				clearTimeout(this._appendBackfillTimer);
-				this._appendBackfillTimer = undefined;
-			}
-			this._appendBackfillPendingByTarget?.clear();
 			for (const [_key, value] of this._pendingIHave ?? []) value.clear();
 			if (this._pendingIHaveExpiryTimer) {
 				clearTimeout(this._pendingIHaveExpiryTimer);
@@ -23324,10 +19933,6 @@ export class SharedLog<
 			this._activeReceiveHandlersByPeer?.clear();
 			this._receiveHandlerDrainByPeer?.clear();
 			this._openingSyncCapabilitiesByPeer?.clear();
-			this._gidPeersHistory?.clear();
-			this._successorFullRepairSessions = new WeakSet();
-			this._entryInventoryConfirmed?.clear();
-			this._entryInventoryConfirmedTotal = 0;
 			this._peerSyncCapabilities?.clear();
 			this._peerSyncCapabilitySessions?.clear();
 			this._peerSyncCapabilityTimestamps?.clear();
@@ -23338,8 +19943,6 @@ export class SharedLog<
 			this._v2Receive?.clearForClose();
 			this._v2Send?.clearForClose();
 			this._liveRawGossipBatches?.clear();
-			this._nativeSharedLogState?.clearGidPeers();
-			this._nativeBackbone?.clearGidPeers();
 			this._replicationRangeMutationTail = Promise.resolve();
 		});
 		// Cancel every debounce independently so one faulty close hook cannot keep
@@ -23372,7 +19975,6 @@ export class SharedLog<
 			});
 		}
 		this._nativeRangePlanner = undefined;
-		this._nativeSharedLogState = undefined;
 		this._coordinates._residentEntryCoordinatesByHash = undefined;
 		captureSync(() => this.cpuUsage?.stop?.());
 
@@ -23416,15 +20018,8 @@ export class SharedLog<
 		const pruneRemoveTerminalFence = this.acquirePruneRemoveTerminalFence();
 		try {
 			this.stopSubscriptionChangeCallbackAdmission();
-			// A receive may be awaiting a synchronizer response shipment. Cancel
-			// its dispatch generation before draining that receive, rather than
-			// waiting for _close() to reach the synchronizer's final teardown.
-			this.syncronizer?.beginClose?.();
-			this.joinWarmup.cancelAllJoinWarmupTargets();
+			this._repair?.close();
 			await this.drainSubscriptionChangeCallbacks();
-			// An already-admitted subscription callback can create a fresh warmup
-			// generation while the first cancellation is draining.
-			this.joinWarmup.cancelAllJoinWarmupTargets();
 			await this.drainReceiveHandlers();
 			await this.drainReplicationInfoApplyQueues();
 			await replicationRangeTerminalFence.drained;
@@ -23558,12 +20153,8 @@ export class SharedLog<
 		const pruneRemoveTerminalFence = this.acquirePruneRemoveTerminalFence();
 		try {
 			this.stopSubscriptionChangeCallbackAdmission();
-			this.syncronizer?.beginClose?.();
-			this.joinWarmup.cancelAllJoinWarmupTargets();
+			this._repair?.close();
 			await this.drainSubscriptionChangeCallbacks();
-			// An already-admitted subscription callback can create a fresh warmup
-			// generation while the first cancellation is draining.
-			this.joinWarmup.cancelAllJoinWarmupTargets();
 			await this.drainReceiveHandlers();
 			await this.drainReplicationInfoApplyQueues();
 			await replicationRangeTerminalFence.drained;
@@ -23845,7 +20436,6 @@ export class SharedLog<
 		}
 		if (rawConfirmedHashes.size > 0 && !fromIsSelf) {
 			const rawConfirmStartedAt = syncProfileStart(syncProfile);
-			this.markEntriesKnownByPeer(rawConfirmedHashes, rawFrom.hashcode());
 			await this.sendRepairConfirmation(rawFrom, rawConfirmedHashes);
 			if (syncProfile) {
 				emitSyncProfileDuration(syncProfile, rawConfirmStartedAt, {
@@ -23878,7 +20468,6 @@ export class SharedLog<
 			!this._isReplicating &&
 			!this.keep &&
 			!this.closed &&
-			!!this.syncronizer.onReceivedEntryHashes &&
 			rawMissingHeads.every((head) => head.gidRefrences.length === 0);
 		const verifyNativeBackboneSignaturesDuringPrepare =
 			rawPrepareVerifySetting === true ||
@@ -24196,7 +20785,8 @@ export class SharedLog<
 				!context.from.equals(this.node.identity.publicKey) &&
 				!(msg instanceof RequestReplicationInfoV2Message) &&
 				!(msg instanceof RequestPersistedEntriesV1) &&
-				!(msg instanceof RequestEntryInventoryV1) &&
+				!(msg instanceof CompareBuckets) &&
+				!(msg instanceof OfferEntries) &&
 				!isReplicationInfoV2Message(msg)
 			) {
 				this._liveness.markReplicatorActivity(receiveFromHash);
@@ -24356,9 +20946,6 @@ export class SharedLog<
 					}
 					const fromIsSelf = context.from.equals(this.node.identity.publicKey);
 					const contextFromHash = context.from.hashcode();
-					if (!fromIsSelf) {
-						this.markEntriesKnownByPeer(headHashes, contextFromHash);
-					}
 
 					if (filteredHeads.length === 0) {
 						finishPersistedTransfer?.();
@@ -24929,36 +21516,6 @@ export class SharedLog<
 						}
 					}
 
-					const notifyStartedAt = syncProfileStart(syncProfile);
-					if (this.syncronizer.onReceivedEntryHashes) {
-						await this.syncronizer.onReceivedEntryHashes({
-							hashes: filteredHeadHashes,
-							from: context.from!,
-						});
-					} else {
-						await this.syncronizer.onReceivedEntries({
-							entries: filteredHeads.map((head) =>
-								isPreparedRawEntryWithRefs(head)
-									? new EntryWithRefs({
-											entry: head.entry,
-											gidRefrences: head.gidRefrences,
-										})
-									: head,
-							),
-							from: context.from!,
-						});
-					}
-					if (syncProfile) {
-						emitSyncProfileDuration(syncProfile, notifyStartedAt, {
-							name: "sharedLog.receive.notifySynchronizer",
-							component: "shared-log",
-							entries: filteredHeads.length,
-							messages: 1,
-							details: {
-								hashOnly: !!this.syncronizer.onReceivedEntryHashes,
-							},
-						});
-					}
 					const canFastDropNativeRawReceive =
 						rawMaterializedKnownMissing &&
 						usedNativeRawGroups &&
@@ -25056,7 +21613,6 @@ export class SharedLog<
 						(!this.keep || canUseAllKeptNativeJoinPlan);
 					if (canUseNativeSynchronousJoinPlan) {
 						usedNativeSynchronousJoinPlan = true;
-						const contextFromHashes = [contextFromHash];
 						if (canUseAllKeptNativeJoinPlan) {
 							usedNativeAllKeptJoinPlan = true;
 							const toMerge: EntryWithRefs<any>[] = [];
@@ -25070,9 +21626,6 @@ export class SharedLog<
 									group.isLeader !== true &&
 									isRepairHint &&
 									(group.fromIsLeader ?? false);
-								if (group.fromIsLeader) {
-									this.addPeersToGidPeerHistory(group.gid, contextFromHashes);
-								}
 								for (const entry of group.entries) {
 									const hash = getExchangeHeadHash(entry);
 									cleanupHashes.push(hash);
@@ -25127,9 +21680,6 @@ export class SharedLog<
 										toMerge.push(entry);
 										toPersist.push(getReceiveHeadShallowOrEntry(entry));
 									}
-									if (fromIsLeader) {
-										this.addPeersToGidPeerHistory(group.gid, [contextFromHash]);
-									}
 									if (
 										group.maxReplicasFromNewEntries < group.maxReplicasFromHead
 									) {
@@ -25153,7 +21703,6 @@ export class SharedLog<
 							groupIndex++
 						) {
 							const {
-								gid,
 								entries,
 								latestEntry,
 								maxReplicasFromHead,
@@ -25255,9 +21804,6 @@ export class SharedLog<
 										}
 										this._checkedPrune.removeRequestSent(hash);
 										this._checkedPrune.clearConfirmedReplicators(hash);
-									}
-									if (fromIsLeader) {
-										this.addPeersToGidPeerHistory(gid, [contextFromHash]);
 									}
 
 									if (maxReplicasFromNewEntries < maxReplicasFromHead) {
@@ -25448,14 +21994,6 @@ export class SharedLog<
 							});
 						}
 						const lowerLogJoinStartedAt = syncProfileStart(syncProfile);
-						const hashOnlyEntryAdded =
-							!programOnChange &&
-							!!this.syncronizer.onEntryAddedHash &&
-							this._pendingIHave.size === 0;
-						const batchHashOnlyEntryAdded =
-							!programOnChange &&
-							!!this.syncronizer.onEntryAddedHashes &&
-							this._pendingIHave.size === 0;
 						let mergeEntryByHash: Map<string, EntryWithRefs<any>> | undefined;
 						const materializeMergedEntry = (hash: string) => {
 							mergeEntryByHash ??= new Map(
@@ -25468,28 +22006,8 @@ export class SharedLog<
 							return entryRef.entry;
 						};
 						const onAppendHashes = (hashes: string[]) => {
-							if (batchHashOnlyEntryAdded) {
-								let hashesWithoutWaiters: string[] | undefined;
-								for (const hash of hashes) {
-									if (this._pendingIHave.has(hash)) {
-										this.onEntryAddedHash(hash, () =>
-											materializeMergedEntry(hash),
-										);
-										continue;
-									}
-									(hashesWithoutWaiters ??= []).push(hash);
-								}
-								if (hashesWithoutWaiters) {
-									this.syncronizer.onEntryAddedHashes?.(hashesWithoutWaiters);
-								}
-								return;
-							}
 							for (const hash of hashes) {
-								if (hashOnlyEntryAdded && !this._pendingIHave.has(hash)) {
-									this.onEntryAddedHash(hash);
-									continue;
-								}
-								this.onEntryAddedHash(hash, () => materializeMergedEntry(hash));
+								this.onEntryAdded(hash, () => materializeMergedEntry(hash));
 							}
 						};
 						const preparedAppendFacts: PreparedAppendJoinFacts[] = [];
@@ -25511,50 +22029,35 @@ export class SharedLog<
 						const entriesToPersist = usedNativeAllKeptJoinPlan
 							? allToMergeShallowEntries
 							: joinPlans.flatMap((plan) => plan.toPersist);
-						let coordinatePersistFallbackEntries: ShallowOrFullEntry<any>[] =
-							[];
-						let reusableCoordinatePersistItems: CoordinatePersistBatchItem<R>[] =
-							[];
-						for (const entry of entriesToPersist) {
-							const reusablePlan = reusableCoordinatePlans.get(entry.hash);
-							if (!reusablePlan) {
-								coordinatePersistFallbackEntries.push(entry);
-								continue;
-							}
-							reusableCoordinatePersistItems.push({
-								coordinates: reusablePlan.plan.coordinates,
-								entry,
-								leaders: reusablePlan.plan.leaders,
-								replicas: reusablePlan.replicas,
-								assignedToRangeBoundary:
-									reusablePlan.plan.assignedToRangeBoundary,
-								prepared: reusablePlan.prepared,
-							});
-						}
-						// Complete all planning before lower admission. A cancelled receive may
+						// Plan every row before the log admits an entry. A cancelled receive may
 						// finish fixed writes, but cannot start user/domain planning while closing.
-						for (const entry of coordinatePersistFallbackEntries) {
+						const coordinateItems: CoordinatePersistBatchItem<R>[] = [];
+						for (const entry of entriesToPersist) {
+							const reusable = reusableCoordinatePlans.get(entry.hash);
 							const replicas =
+								reusable?.replicas ??
 								receiveReplicaCounts.get(entry.hash) ??
 								decodeReplicas(entry).getValue(this);
-							const plan = await this.planEntryLeaders(
-								entry,
-								replicas,
-								{ roleAge: 0, persist: false },
-								receiveOwnershipLifecycleController,
-							);
-							reusableCoordinatePersistItems.push({
+							const plan =
+								reusable?.plan ??
+								(await this.planEntryLeaders(
+									entry,
+									replicas,
+									{ roleAge: 0, persist: false },
+									receiveOwnershipLifecycleController,
+								));
+							coordinateItems.push({
 								entry,
 								replicas,
 								coordinates: plan.coordinates,
 								leaders: plan.leaders,
 								assignedToRangeBoundary: plan.assignedToRangeBoundary,
+								prepared: reusable?.prepared,
 							});
 						}
-						coordinatePersistFallbackEntries = [];
 						const receiveCoordinateCompletion =
 							this._coordinates.prepareReceiveCoordinateCompletion(
-								reusableCoordinatePersistItems,
+								coordinateItems,
 							);
 						const completeReceiveCoordinates = async (
 							...args: Parameters<typeof receiveCoordinateCompletion.complete>
@@ -25571,11 +22074,9 @@ export class SharedLog<
 						let nativePreparedCoordinateBatch:
 							| NativeBackboneReceiveCoordinateBatch<R>
 							| undefined;
-						let nativePreparedCoordinatesFinished = false;
-						let nativeBackboneOnlyPersistedHashes: Set<string> | undefined;
 						const nativeReceiveCoordinateBatch = canUsePreparedAppendFacts
 							? this._coordinates.createBackboneOnlyReceiveCoordinateBatch(
-									reusableCoordinatePersistItems,
+									coordinateItems,
 								)
 							: undefined;
 						try {
@@ -25606,22 +22107,14 @@ export class SharedLog<
 										}
 									}
 								: undefined;
-							const finishNativePreparedCoordinates = async (properties: {
-								nativePreparedCommitted: boolean;
-							}) => {
-								if (
-									!properties.nativePreparedCommitted ||
-									!nativePreparedCoordinateBatch
-								) {
-									return;
-								}
+							const finishNativePreparedCoordinates = async (
+								batch: NativeBackboneReceiveCoordinateBatch<R>,
+							) => {
 								try {
-									nativeBackboneOnlyPersistedHashes =
-										await this._coordinates.finishBackboneOnlyReceiveCoordinateBatch(
-											nativePreparedCoordinateBatch,
-											syncProfile,
-										);
-									nativePreparedCoordinatesFinished = true;
+									return await this._coordinates.finishBackboneOnlyReceiveCoordinateBatch(
+										batch,
+										syncProfile,
+									);
 								} catch (error) {
 									// Lower entries are already committed. Removing only their
 									// coordinates would strand them on the next receive retry.
@@ -25673,26 +22166,23 @@ export class SharedLog<
 												nativePreparedJoinCommit,
 											__peerbitNativePreparedJoinCommitValidatesPlan:
 												nativePreparedJoinCommitValidatesPlan,
-											__peerbitOnJoinCommitted: nativePreparedJoinCommit
-												? async (committed) => {
-														await finishNativePreparedCoordinates(committed);
-														if (committed.nativePreparedCommitted) {
-															for (const hash of nativeBackboneOnlyPersistedHashes ??
-																[])
-																receiveCoordinateCompletion.handledHashes.add(
-																	hash,
-																);
-														}
-														await completeReceiveCoordinates(
-															committed.hashes,
-															committed.hashMutationLockOwner,
-														);
-													}
-												: (committed) =>
-														completeReceiveCoordinates(
-															committed.hashes,
-															committed.hashMutationLockOwner,
-														),
+											// The join that admits an entry writes its row, before it
+											// lets go of the entry's lock.
+											__peerbitOnJoinCommitted: async (committed) => {
+												const written =
+													nativePreparedCoordinateBatch &&
+													(await finishNativePreparedCoordinates(
+														nativePreparedCoordinateBatch,
+													));
+												await completeReceiveCoordinates(
+													written
+														? committed.hashes.filter(
+																(hash) => !written.has(hash),
+															)
+														: committed.hashes,
+													committed.hashMutationLockOwner,
+												);
+											},
 										},
 									));
 								if (!joinedPreparedFacts) {
@@ -25808,30 +22298,6 @@ export class SharedLog<
 									: allToMergeShallowEntries.filter((entry) =>
 											admittedHashes.has(entry.hash),
 										);
-							if (!joinedPreparedFacts) {
-								reusableCoordinatePersistItems =
-									reusableCoordinatePersistItems.filter((item) =>
-										admittedHashes.has(item.entry.hash),
-									);
-								coordinatePersistFallbackEntries =
-									coordinatePersistFallbackEntries.filter((entry) =>
-										admittedHashes.has(entry.hash),
-									);
-							}
-							reusableCoordinatePersistItems =
-								reusableCoordinatePersistItems.filter(
-									(item) =>
-										!receiveCoordinateCompletion.handledHashes.has(
-											item.entry.hash,
-										),
-								);
-							coordinatePersistFallbackEntries =
-								coordinatePersistFallbackEntries.filter(
-									(entry) =>
-										!receiveCoordinateCompletion.handledHashes.has(entry.hash),
-								);
-							const reusableCoordinatePersistItemCount =
-								reusableCoordinatePersistItems.length;
 							if (syncProfile) {
 								emitSyncProfileDuration(syncProfile, lowerLogJoinStartedAt, {
 									name: "sharedLog.receive.lowerLogJoin",
@@ -25839,62 +22305,11 @@ export class SharedLog<
 									entries: allToMerge.length,
 									messages: 1,
 									details: {
-										hashOnlyEntryAdded,
-										batchHashOnlyEntryAdded,
 										programOnChange,
 										joinedPreparedFacts,
 										admittedEntries: admittedHashes.size,
-										nativePreparedCoordinatesFinished,
 									},
 								});
-							}
-							const coordinatePersistStartedAt = syncProfileStart(syncProfile);
-							if (nativePreparedCoordinatesFinished) {
-								// The lower-log prepared receive transaction already finished
-								// the native coordinate mirror/journal after entry-index commit.
-							} else if (nativePreparedCoordinateBatch) {
-								await finishNativePreparedCoordinates({
-									nativePreparedCommitted: true,
-								});
-							}
-							let unchangedCoordinateRows = 0;
-							if (reusableCoordinatePersistItems.length > 0) {
-								const { native, unchanged } =
-									await this._coordinates.persistBorrowedReceiveHeads(
-										reusableCoordinatePersistItems,
-										nativeBackboneOnlyPersistedHashes,
-									);
-								nativeBackboneOnlyPersistedHashes = native;
-								unchangedCoordinateRows = unchanged;
-							}
-							if (coordinatePersistFallbackEntries.length > 0) {
-								await this.planEntryLeaderBatch(
-									coordinatePersistFallbackEntries.map((entry) => ({
-										entry,
-										replicas:
-											receiveReplicaCounts.get(entry.hash) ??
-											decodeReplicas(entry).getValue(this),
-										options: { roleAge: 0, persist: {} },
-									})),
-								);
-							}
-							if (syncProfile) {
-								emitSyncProfileDuration(
-									syncProfile,
-									coordinatePersistStartedAt,
-									{
-										name: "sharedLog.receive.coordinatePersist",
-										component: "shared-log",
-										entries: entriesToPersist.length,
-										messages: 1,
-										details: {
-											reusedLeaderPlans: reusableCoordinatePersistItemCount,
-											nativeBackboneOnly:
-												nativeBackboneOnlyPersistedHashes?.size ?? 0,
-											unchangedRows: unchangedCoordinateRows,
-										},
-									},
-								);
 							}
 							for (const hash of admittedHashes) {
 								confirmedHashes.add(hash);
@@ -26076,11 +22491,11 @@ export class SharedLog<
 				};
 				// The prelude already threw when `context.from` was missing.
 				const laneRequestContext = context as ReceiveRequestContext;
-				if (msg instanceof RequestEntryInventoryV1) {
-					return await this.handleRequestEntryInventoryV1(
-						msg,
-						laneRequestContext,
-						lane,
+				if (msg instanceof CompareBuckets || msg instanceof OfferEntries) {
+					// What this log lacks does not depend on the state of the peer. When
+					// it asks at once after connecting, that may not be known yet.
+					return (
+						(await this._repair?.answer(receiveFromHash, msg)) ?? NO_ANSWER
 					);
 				} else if (msg instanceof RequestPersistedEntriesV1) {
 					return await this.handleRequestPersistedEntriesV1(
@@ -26108,8 +22523,8 @@ export class SharedLog<
 							transport,
 							msg.hashes,
 						);
-					this.markEntriesKnownByPeer(msg.hashes, context.from.hashcode());
-					this.clearRepairFrontierHashes(context.from.hashcode(), msg.hashes);
+					this._expectedConfirmations.confirm(receiveFromHash, msg.hashes);
+					this._repair?.confirm(receiveFromHash, msg.hashes);
 					return;
 				} else if (msg instanceof RequestReplicationInfoV2AppliedMessage) {
 					if (
@@ -26280,12 +22695,6 @@ export class SharedLog<
 						this._liveness.markReplicatorActivity(receiveFromHash);
 					}
 					return;
-				} else if (
-					await this.syncronizer.onMessage(msg, context, {
-						signal: peerReceiveLease.signal,
-					})
-				) {
-					return; // the syncronizer has handled the message
 				} else if (msg instanceof BlocksMessage) {
 					await this.remoteBlocks.onMessage(msg.message, {
 						from: context.from!.hashcode(),
@@ -26369,21 +22778,11 @@ export class SharedLog<
 		context: ReceiveRequestContext,
 		lane: ReceiveLaneContext,
 	): boolean {
-		return (
-			!!this._persistedReceiptStorage &&
-			this.isEntryPresenceRequestSessionCurrent(request, context, lane)
-		);
-	}
-
-	private isEntryPresenceRequestSessionCurrent(
-		request: { expectedReceiverSession: bigint },
-		context: ReceiveRequestContext,
-		lane: ReceiveLaneContext,
-	): boolean {
 		const session = lane.session;
 		return (
-			!context.from.equals(this.node.identity.publicKey) &&
+			!!this._persistedReceiptStorage &&
 			request.expectedReceiverSession === this.ownTransportSession() &&
+			!context.from.equals(this.node.identity.publicKey) &&
 			session !== null &&
 			session.phase === "open" &&
 			this._peerSessions.isCurrent(lane.fromHash, session) &&
@@ -26480,155 +22879,6 @@ export class SharedLog<
 		peerBudget.requestTokens -= 1;
 		peerBudget.hashTokens -= hashCost;
 		return true;
-	}
-
-	private tryAcquireReceiptSlot(peer: string, inventory: boolean) {
-		let slots = this._persistedReceiptRequestsInFlight.get(peer);
-		if (
-			(slots?.active ?? 0) >= MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
-			this._persistedReceiptRequestsInFlightTotal >=
-				MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL
-		)
-			return;
-		if (!slots) {
-			slots = { active: 0, inventory: 0 };
-			this._persistedReceiptRequestsInFlight.set(peer, slots);
-		}
-		slots.active++;
-		if (inventory) slots.inventory++;
-		this._persistedReceiptRequestsInFlightTotal++;
-		return slots;
-	}
-
-	private releaseReceiptSlot(
-		peer: string,
-		slots: ReceiptSlots,
-		inventory: boolean,
-	) {
-		if (this._persistedReceiptRequestsInFlight.get(peer) !== slots) return;
-		if (inventory) slots.inventory--;
-		// Transfer the reservation before waking the receipt. A new request
-		// cannot take its place between this release and the continuation.
-		if (slots.handoff?.()) return;
-		if (--slots.active === 0)
-			this._persistedReceiptRequestsInFlight.delete(peer);
-		this._persistedReceiptRequestsInFlightTotal--;
-	}
-
-	// Both slots may already be occupied by an inventory page and a
-	// receipt. Park one validated receipt per such peer (at most four
-	// globally), without another ingress charge or any storage work.
-	private waitForReceiptSlot(lane: ReceiveLaneContext) {
-		const slots = this._persistedReceiptRequestsInFlight.get(lane.fromHash);
-		if (
-			!slots?.inventory ||
-			slots.active < MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
-			slots.handoff
-		)
-			return;
-		const signal = AbortSignal.any([
-			lane.lease.signal,
-			lane.ownershipLifecycleController.signal,
-		]);
-		if (signal.aborted) return;
-		const deadline = performance.now() + RECEIPT_SLOT_WAIT_MS;
-		return new Promise<ReceiptSlots | undefined>((resolve) => {
-			const finish = (transfer: boolean) => {
-				clearTimeout(timer);
-				signal.removeEventListener("abort", cancel);
-				slots.handoff = undefined;
-				resolve(transfer ? slots : undefined);
-				return transfer;
-			};
-			const cancel = () => finish(false);
-			const timer = setTimeout(cancel, RECEIPT_SLOT_WAIT_MS);
-			signal.addEventListener("abort", cancel, { once: true });
-			slots.handoff = () =>
-				finish(!signal.aborted && performance.now() < deadline);
-		});
-	}
-
-	private async handleRequestEntryInventoryV1(
-		request: RequestEntryInventoryV1,
-		context: ReceiveRequestContext,
-		lane: ReceiveLaneContext,
-	): Promise<ConfirmEntriesMessage | undefined> {
-		if (
-			!this.isEntryPresenceRequestSessionCurrent(request, context, lane) ||
-			((this._peerSyncCapabilities.get(lane.fromHash) ?? 0) &
-				SYNC_CAPABILITY_ENTRY_INVENTORY) ===
-				0 ||
-			// Both request variants share ingress credits: switching variants cannot
-			// double the work available to an authenticated peer.
-			!this.admitPersistedReceiptIngress(
-				lane.fromHash,
-				context.message.header.session,
-				request.hashes.length,
-			)
-		)
-			return undefined;
-		if (
-			request.hashes.length === 0 ||
-			request.hashes.length > ENTRY_INVENTORY_PAGE_SIZE
-		)
-			return undefined;
-		let bytes = 0;
-		for (const hash of request.hashes) {
-			// Canonical CIDs are ASCII. Bound work before parsing or allocating reads.
-			if (hash.length === 0) return undefined;
-			bytes += hash.length;
-			if (bytes > 16 * 1024) return undefined;
-		}
-		if (!this.hasValidPersistedReceiptHashes(request)) return undefined;
-		const slots = this.tryAcquireReceiptSlot(lane.fromHash, true);
-		if (!slots) return undefined;
-		try {
-			const lower = this.log.entryIndex;
-			const generation = lower.captureMutationGeneration();
-			// Bind the disjointness check and all subsequent reads to the same
-			// page. Any overlap keeps the whole page eligible for an empty retry.
-			const hashes = request.hashes.slice();
-			const disjoint =
-				generation === undefined
-					? lower.captureDisjointInventory(hashes)
-					: undefined;
-			const revision = this._instanceLifecycle?._receiveOwnershipRevision ?? 0;
-			const current = () =>
-				lower === this.log.entryIndex &&
-				(generation === undefined
-					? disjoint?.()
-					: lower.isMutationGenerationCurrent(generation)) &&
-				this.isReceiveOwnershipSnapshotStable(revision) &&
-				this.isEntryPresenceRequestSessionCurrent(request, context, lane);
-			if (!current()) return new ConfirmEntriesMessage({ hashes: [] });
-			this.throwIfNativeDurableCommitFailed();
-			const blocks = await this.remoteBlocks.localStore.hasMany(hashes);
-			if (!current()) return new ConfirmEntriesMessage({ hashes: [] });
-			const present: string[] = [];
-			for (let i = 0; i < hashes.length; i++) {
-				if (!blocks[i]) continue;
-				const hash = hashes[i]!;
-				const [row, coordinate] = await Promise.all([
-					lower.hasShallowRow(hash),
-					this._coordinates.hasAuthoritativeCoordinateForInventory(hash),
-				]);
-				if (!current()) return new ConfirmEntriesMessage({ hashes: [] });
-				if (row && coordinate && !this._checkedPrune.hasActiveWork(hash))
-					present.push(hash);
-			}
-			this.throwIfNativeDurableCommitFailed();
-			// No barriers, fsync or durable acknowledgment: only a fresh presence
-			// answer to this exact RPC request. Never feed this into delivery receipts.
-			// A checked prune can start while later hashes are being read,
-			// without yet mutating the lower index.
-			return new ConfirmEntriesMessage({
-				hashes: current()
-					? present.filter((hash) => !this._checkedPrune.hasActiveWork(hash))
-					: [],
-			});
-		} finally {
-			this.releaseReceiptSlot(lane.fromHash, slots, true);
-		}
 	}
 
 	private async enqueuePersistedReceipt(
@@ -26754,7 +23004,6 @@ export class SharedLog<
 		const confirmed: string[] = [];
 		if (
 			this.findLeadersFromEntry === SharedLog.prototype.findLeadersFromEntry &&
-			(this._nativeBackbone || !this._nativeSharedLogState) &&
 			this.canPlanNativeEntryLeaderBatch(items)
 		) {
 			const replicas = items[0]!.replicas;
@@ -26826,20 +23075,18 @@ export class SharedLog<
 		if (!this.hasValidPersistedReceiptHashes(request)) {
 			return undefined;
 		}
-		const immediate = this.tryAcquireReceiptSlot(lane.fromHash, false);
-		const slots = immediate ?? (await this.waitForReceiptSlot(lane));
-		if (!slots) return undefined;
-
+		const inFlight =
+			this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 0;
+		if (
+			inFlight >= MAX_PERSISTED_RECEIPT_REQUESTS_PER_PEER ||
+			this._persistedReceiptRequestsInFlightTotal >=
+				MAX_PERSISTED_RECEIPT_REQUESTS_GLOBAL
+		) {
+			return undefined;
+		}
+		this._persistedReceiptRequestsInFlight.set(lane.fromHash, inFlight + 1);
+		this._persistedReceiptRequestsInFlightTotal++;
 		try {
-			if (!immediate) {
-				if (
-					lane.lease.signal.aborted ||
-					lane.ownershipLifecycleController.signal.aborted ||
-					!this.isPersistedReceiptRequestSessionCurrent(request, context, lane)
-				)
-					return undefined;
-				this.throwIfNativeDurableCommitFailed();
-			}
 			const pending =
 				lane.session &&
 				this._persistedTransferReceives?.wait(
@@ -26891,7 +23138,17 @@ export class SharedLog<
 				lane.ownershipLifecycleController,
 			);
 		} finally {
-			this.releaseReceiptSlot(lane.fromHash, slots, false);
+			const remaining =
+				(this._persistedReceiptRequestsInFlight.get(lane.fromHash) ?? 1) - 1;
+			if (remaining <= 0) {
+				this._persistedReceiptRequestsInFlight.delete(lane.fromHash);
+			} else {
+				this._persistedReceiptRequestsInFlight.set(lane.fromHash, remaining);
+			}
+			this._persistedReceiptRequestsInFlightTotal = Math.max(
+				0,
+				this._persistedReceiptRequestsInFlightTotal - 1,
+			);
 		}
 	}
 
@@ -26917,8 +23174,6 @@ export class SharedLog<
 		}
 
 		const coordinatorCleanupStartedAt = syncProfileStart(syncProfile);
-		this.removeEntriesKnownByPeer(hashes, from);
-		this._joinInventoryProbes?.get(from)?.abort();
 		// A prune request means the sender is preparing to stop retaining these
 		// hashes. Any receipt it gave our current generation is therefore stale,
 		// even when we cannot grant its reciprocal request.
@@ -26969,9 +23224,6 @@ export class SharedLog<
 						requesting.size === 0
 					) {
 						return;
-					}
-					for (const requester of requesting.keys()) {
-						this.removePeerFromGidPeerHistory(requester, entry.meta.gid);
 					}
 					await Promise.all(
 						[...requesting].map(([requester, requestId]) =>
@@ -27084,9 +23336,9 @@ export class SharedLog<
 		// A first session's first Full counts too: after a local reopen, the
 		// persisted index can still hold the peer's rows, so its Full changes
 		// nothing although sends to the peer may have been cut short.
-		const isFirstSuccessorFull =
+		const isFirstFull =
 			msg instanceof FullReplicationInfoV2Message &&
-			!this._successorFullRepairSessions.has(receiveSession);
+			!this._v2Receive.hasCommittedFull(receiveSession);
 		const admission = this._v2Receive.reserve(msg, {
 			from,
 			peerSession: receiveSession,
@@ -27120,8 +23372,8 @@ export class SharedLog<
 				const exactGate = () =>
 					hostGate() && this._v2Receive.isAdmissionCurrent(admission);
 				let durableCommitted = false;
-				let committedSuccessorFull = false;
-				let repairUnchangedSuccessorFull = false;
+				let startedReplicating = false;
+				let changedRanges = false;
 				let unchangedFull = false;
 
 				try {
@@ -27131,6 +23383,7 @@ export class SharedLog<
 					) {
 						let mutationGateChecked = false;
 						let mutationGateAdmitted = false;
+						const wasReplicator = this.uniqueReplicators.has(fromHash);
 						const result = await this.addReplicationRange(
 							msg.segments.map((segment) =>
 								segment.toReplicationRangeIndexable(from),
@@ -27166,17 +23419,14 @@ export class SharedLog<
 						) {
 							return;
 						}
-						committedSuccessorFull =
-							isFirstSuccessorFull &&
-							msg instanceof FullReplicationInfoV2Message &&
-							msg.segments.length > 0;
-						repairUnchangedSuccessorFull =
-							committedSuccessorFull && result.length === 0;
+						startedReplicating =
+							msg.segments.length > 0 && (isFirstFull || !wasReplicator);
+						changedRanges = result.length > 0;
 						unchangedFull =
-							!isFirstSuccessorFull &&
 							msg instanceof FullReplicationInfoV2Message &&
 							msg.segments.length > 0 &&
-							result.length === 0;
+							!isFirstFull &&
+							!changedRanges;
 					} else {
 						if (!exactGate()) {
 							return;
@@ -27250,35 +23500,15 @@ export class SharedLog<
 				if (!hostGate()) {
 					return;
 				}
-				if (committedSuccessorFull) {
-					if (!exactGate()) {
-						return;
-					}
-					this._successorFullRepairSessions.add(receiveSession);
-					if (repairUnchangedSuccessorFull) {
-						// The unchanged range rows belong to the public-key principal, but
-						// delivery evidence may belong to the superseded process. Reuse the
-						// receipt-driven authoritative repair path and bypass only those stale
-						// hints; do not synthesize public membership or range-change events.
-						// The sweep carries the bypass to the hashes it queues, so another
-						// frontier for this peer that drains first cannot drop it. A first
-						// session has no predecessor whose process could have left those
-						// hints: open() starts both the hints and the session registry
-						// empty, so its repair honours them.
-						const peers = new Set([fromHash]);
-						this.scheduleRepairSweep(
-							{
-								mode: "join-authoritative",
-								peers,
-								bypassKnownPeerHints: receiveSession.hasPredecessor,
-							},
-							lane.ownershipLifecycleController,
-						);
-						this.scheduleJoinAuthoritativeRepair(
-							peers,
-							lane.ownershipLifecycleController,
-						);
-					}
+				if (startedReplicating) {
+					this._repair?.connected(fromHash);
+				} else if (
+					changedRanges &&
+					// onReplicationChange offers to others what they lead now.
+					(this._coordinates.canUseBackboneOnlyCoordinatePersistence() ||
+						(await this.getFullReplicas()).peers.has(fromHash))
+				) {
+					this._repair?.compare(fromHash);
 				}
 				this._liveness.markReplicatorActivity(fromHash);
 				// A committed V2 announcement is applied progress: the peer answers,
@@ -27291,20 +23521,30 @@ export class SharedLog<
 		}
 	}
 
-	async calculateTotalParticipation(options?: { sum?: boolean }) {
-		if (options?.sum) {
-			const ranges = await this.replicationIndex.iterate().all();
-			let sum = 0;
-			for (const range of ranges) {
-				sum += range.value.widthNormalized;
-			}
-			return sum;
+	/** How much each replicator covers, as a share of everything. */
+	private async getParticipations(): Promise<Map<string, number>> {
+		const ranges = await this.replicationIndex
+			.iterate({}, { shape: { hash: true, width: true } })
+			.all();
+		const everything = Number(this.indexableDomain.numbers.maxValue);
+		const participations = new Map<string, number>();
+		for (const { value } of ranges) {
+			const width = Number(value.width) / everything;
+			participations.set(
+				value.hash,
+				(participations.get(value.hash) ?? 0) + width,
+			);
 		}
-		return appromixateCoverage({
-			peers: this._replicationRangeIndex,
-			numbers: this.indexableDomain.numbers,
-			samples: 25,
-		});
+		return participations;
+	}
+
+	/** How many times all replicators together cover everything, on average. */
+	async calculateTotalParticipation() {
+		let total = 0;
+		for (const width of (await this.getParticipations()).values()) {
+			total += width;
+		}
+		return total;
 	}
 
 	async calculateCoverage(properties?: {
@@ -27362,14 +23602,12 @@ export class SharedLog<
 
 	async countAssignedHeads(options?: { strict: boolean }): Promise<number> {
 		const myRanges = await this.getMyReplicationSegments();
-		const nativeCoordinateState =
-			this._nativeBackbone ?? this._nativeSharedLogState;
-		if (nativeCoordinateState && !this.hasCustomFindLeaders()) {
+		if (this._nativeBackbone && !this.hasCustomFindLeaders()) {
 			const includeAssignedToRangeBoundary =
 				options?.strict !== true &&
 				(myRanges.length === 0 ||
 					myRanges.some((range) => range.mode === ReplicationIntent.NonStrict));
-			return nativeCoordinateState.countEntryCoordinatesInRanges(myRanges, {
+			return this._nativeBackbone.countEntryCoordinatesInRanges(myRanges, {
 				includeAssignedToRangeBoundary,
 			});
 		}
@@ -27508,30 +23746,10 @@ export class SharedLog<
 			options?.replicate &&
 			typeof options.replicate !== "boolean" &&
 			options.replicate.assumeSynced;
-		const seedAssumeSyncedPeerHistory = async (entry: Entry<T>) => {
-			throwIfInactive();
-			if (!assumeSynced) {
-				return;
-			}
-
-			const minReplicas = decodeReplicas(entry).getValue(this);
-			const { leaders } = await this.planEntryLeaders(
-				entry,
-				minReplicas,
-				{
-					roleAge: 0,
-					persist: false,
-				},
-				ownershipLifecycleController,
-			);
-
-			throwIfInactive();
-			this.addPeersToGidPeerHistory(entry.meta.gid, leaders.keys());
-		};
 		const persistCoordinate = async (entry: Entry<T>) => {
 			throwIfInactive();
 			const minReplicas = decodeReplicas(entry).getValue(this);
-			const { leaders } = await this.planEntryLeaders(
+			await this.planEntryLeaders(
 				entry,
 				minReplicas,
 				{
@@ -27539,12 +23757,7 @@ export class SharedLog<
 				},
 				ownershipLifecycleController,
 			);
-
 			throwIfInactive();
-			if (assumeSynced) {
-				// make sure we dont start to initate syncing process outwards for this entry
-				this.addPeersToGidPeerHistory(entry.meta.gid, leaders.keys());
-			}
 		};
 		let entriesToPersist: Entry<T>[] = [];
 		let joinOptions = {
@@ -27587,10 +23800,6 @@ export class SharedLog<
 				// replication ranges settle.
 				this._assumeSyncedRepairSuppressedUntil =
 					Date.now() + ASSUME_SYNCED_REPAIR_SUPPRESSION_MS;
-				for (const entry of entriesToReplicate) {
-					await seedAssumeSyncedPeerHistory(entry);
-					throwIfInactive();
-				}
 			}
 
 			throwIfInactive();
@@ -28626,9 +24835,7 @@ export class SharedLog<
 					: entry;
 		if (
 			this.canPlanNativeHashGid(leaderSelectionEntry) &&
-			(this._nativeBackbone ??
-				this._nativeSharedLogState ??
-				this._nativeRangePlanner)
+			(this._nativeBackbone ?? this._nativeRangePlanner)
 		) {
 			return this.waitForLeaderSelection(
 				waitFor,
@@ -28772,17 +24979,7 @@ export class SharedLog<
 		// If we're alone (or pubsub isn't ready), a fixed maturity time is sufficient.
 		// When there are multiple replicators we want a stable threshold that doesn't
 		// depend on "now" (otherwise it can drift and turn into a flake).
-		let subscribers = 1;
-		if (!this.rpc.closed) {
-			try {
-				subscribers =
-					(await this._getTopicSubscribers(this.rpc.topic))?.length ?? 1;
-			} catch {
-				// Best-effort only; fall back to 1.
-			}
-		}
-
-		if (subscribers <= 1) {
+		if (this.rpc.closed || (await this.getReachablePeers()).size <= 1) {
 			return this.timeUntilRoleMaturity;
 		}
 
@@ -28933,10 +25130,10 @@ export class SharedLog<
 				) as NumberFromType<R>;
 			}
 		}
-		return this.indexableDomain.numbers.bytesToNumber(
-			(entry as EntryWithMetaBytes).getHashDigestBytes?.() ??
-				cidifyString(entry.hash).multihash.digest,
-		);
+		const digest = (entry as EntryWithMetaBytes).getHashDigestBytes?.();
+		return digest
+			? digestToHashNumber(this.domain.resolution, digest)
+			: getHashNumber(this.domain.resolution, entry.hash);
 	}
 
 	private async applyLeaderSelection(
@@ -29126,8 +25323,7 @@ export class SharedLog<
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			const nativeReceivePlanner =
-				this._nativeBackbone ?? this._nativeSharedLogState;
+			const nativeReceivePlanner = this._nativeBackbone;
 			const canUseNativeReceiveCoordinateBatch =
 				!!nativeReceivePlanner &&
 				itemArray.every((item) => {
@@ -29239,10 +25435,7 @@ export class SharedLog<
 									replicas: coordinates.length,
 									assignedToRangeBoundary,
 									prepared: prepared || undefined,
-									commitNative:
-										nativeReceivePlanner !== this._nativeSharedLogState,
-									commitNativeBackbone:
-										nativeReceivePlanner !== this._nativeBackbone,
+									commitNativeBackbone: false,
 								});
 							}
 							await this._coordinates.persistCoordinatesBatch(
@@ -29425,7 +25618,6 @@ export class SharedLog<
 			this._isReplicating ||
 			this.keep ||
 			this.closed ||
-			!this.syncronizer.onReceivedEntryHashes ||
 			properties.heads.length === 0 ||
 			properties.heads.some((head) => head.gidRefrences.length > 0)
 		) {
@@ -29590,7 +25782,7 @@ export class SharedLog<
 	}): Promise<boolean> {
 		const backbone = this._nativeBackbone;
 		const ownershipRevision = properties.receiveOwnershipRevision;
-		if (!backbone || !this.syncronizer.onReceivedEntryHashes) {
+		if (!backbone) {
 			return false;
 		}
 		const receivePlanStartedAt = syncProfileStart(properties.syncProfile);
@@ -29624,33 +25816,6 @@ export class SharedLog<
 			});
 		}
 
-		if (!properties.fromIsSelf) {
-			this.markEntriesKnownByPeer(
-				selection.droppedHashes,
-				properties.from.hashcode(),
-			);
-		}
-
-		const notifyStartedAt = syncProfileStart(properties.syncProfile);
-		await this.syncronizer.onReceivedEntryHashes({
-			hashes: selection.droppedHashes,
-			from: properties.from,
-		});
-		if (!this.isReceiveOwnershipSnapshotStable(ownershipRevision)) {
-			return false;
-		}
-		if (properties.syncProfile) {
-			emitSyncProfileDuration(properties.syncProfile, notifyStartedAt, {
-				name: "sharedLog.receive.notifySynchronizer",
-				component: "shared-log",
-				entries: selection.droppedHashes.length,
-				messages: 1,
-				details: {
-					hashOnly: true,
-					nativeFastDropEarly: true,
-				},
-			});
-		}
 
 		const joinPlanStartedAt = syncProfileStart(properties.syncProfile);
 		if (properties.syncProfile) {
@@ -29680,9 +25845,6 @@ export class SharedLog<
 		receiveOwnershipRevision: number;
 	}): Promise<RawReceiveHashSelection | undefined> {
 		const ownershipRevision = properties.receiveOwnershipRevision;
-		if (!this.syncronizer.onReceivedEntryHashes) {
-			return undefined;
-		}
 		const receivePlanStartedAt = syncProfileStart(properties.syncProfile);
 		const selection =
 			properties.selection ??
@@ -29697,30 +25859,6 @@ export class SharedLog<
 			return undefined;
 		}
 
-		if (!properties.fromIsSelf) {
-			this.markEntriesKnownByPeer(
-				selection.droppedHashes,
-				properties.from.hashcode(),
-			);
-		}
-		const notifyStartedAt = syncProfileStart(properties.syncProfile);
-		await this.syncronizer.onReceivedEntryHashes({
-			hashes: selection.droppedHashes,
-			from: properties.from,
-		});
-		if (!this.isReceiveOwnershipSnapshotStable(ownershipRevision)) {
-			return undefined;
-		}
-		emitSyncProfileDuration(properties.syncProfile, notifyStartedAt, {
-			name: "sharedLog.receive.notifySynchronizer",
-			component: "shared-log",
-			entries: selection.droppedHashes.length,
-			messages: 1,
-			details: {
-				hashOnly: true,
-				nativeSelectDropped: true,
-			},
-		});
 		emitSyncProfileDuration(properties.syncProfile, receivePlanStartedAt, {
 			name: "sharedLog.rawReceive.nativeSelect",
 			component: "shared-log",
@@ -29788,9 +25926,6 @@ export class SharedLog<
 			ownershipLifecycleController,
 		);
 
-		// Prefer `uniqueReplicators` (replicator cache) as soon as it has any data.
-		// If it is still warming up (for example, only contains self), supplement with
-		// current subscribers until we have enough candidates for this decision.
 		let peerFilter: Set<string> | undefined = undefined;
 		let selfReplicating = false;
 		if (options?.candidates) {
@@ -29798,53 +25933,20 @@ export class SharedLog<
 		} else {
 			selfReplicating =
 				this.knownSelfReplicating(selfHash) ?? (await this.isReplicating());
+			// The ranges of a peer that is neither known to replicate nor reachable
+			// are left from an earlier session.
+			const peers = new Set(this.uniqueReplicators);
+			for (const peer of await this.getReachablePeers()) peers.add(peer);
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			if (this.uniqueReplicators.size > 0) {
-				peerFilter = new Set(this.uniqueReplicators);
+			if (peers.size > 0) {
 				if (selfReplicating) {
-					peerFilter.add(selfHash);
+					peers.add(selfHash);
 				} else {
-					peerFilter.delete(selfHash);
+					peers.delete(selfHash);
 				}
-
-				try {
-					const subscribers = await this._getTopicSubscribers(this.topic);
-					if (subscribers && subscribers.length > 0) {
-						for (const subscriber of subscribers) {
-							peerFilter.add(subscriber.hashcode());
-						}
-						if (selfReplicating) {
-							peerFilter.add(selfHash);
-						} else {
-							peerFilter.delete(selfHash);
-						}
-					}
-				} catch {
-					// Best-effort only; keep current peerFilter.
-				}
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					ownershipLifecycleController,
-				);
-			} else {
-				try {
-					const subscribers =
-						(await this._getTopicSubscribers(this.topic)) ?? undefined;
-					if (subscribers && subscribers.length > 0) {
-						peerFilter = new Set(subscribers.map((key) => key.hashcode()));
-						if (selfReplicating) {
-							peerFilter.add(selfHash);
-						} else {
-							peerFilter.delete(selfHash);
-						}
-					}
-				} catch {
-					// Best-effort only; if pubsub isn't ready, do a full scan.
-				}
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					ownershipLifecycleController,
-				);
+				peerFilter = peers;
 			}
 		}
 
@@ -29884,8 +25986,7 @@ export class SharedLog<
 			selfHash: context.selfHash,
 			selfReplicating: context.selfReplicating,
 			fullReplicaFallback: !options?.candidates,
-			includeStrictFullReplica:
-				this._logProperties?.strictFullReplicaFallback !== false,
+			includeStrictFullReplica: this.includeStrictFullReplica,
 		};
 	}
 
@@ -29977,7 +26078,7 @@ export class SharedLog<
 		let fullReplicaPlan;
 		if (!options?.candidates) {
 			fullReplicaPlan = await this.findFullReplicaLeaderPlan(
-				cursors.length,
+				cursors,
 				context.roleAge,
 				peerFilter,
 			);
@@ -30057,7 +26158,7 @@ export class SharedLog<
 	}
 
 	private async findFullReplicaLeaderPlan(
-		replicas: number,
+		cursors: NumberFromType<R>[],
 		roleAge: number,
 		peerFilter?: Set<string>,
 	): Promise<
@@ -30070,12 +26171,8 @@ export class SharedLog<
 		// coordinates. Remember them so a partial fallback cannot bypass sampling.
 		const excludedStrictPeers = new Set<string>();
 		const youngPeers = new Set<string>();
-		const includeStrict =
-			this._logProperties?.strictFullReplicaFallback !== false;
-		const iterator = this.replicationIndex.iterate(
-			{},
-			{ shape: { hash: true, timestamp: true, mode: true } },
-		);
+		const includeStrict = this.includeStrictFullReplica;
+		const iterator = this.replicationIndex.iterate();
 
 		try {
 			for (;;) {
@@ -30096,8 +26193,15 @@ export class SharedLog<
 						youngPeers.add(range.hash);
 						continue;
 					}
-					leaders.set(range.hash, { intersecting: true });
-					if (leaders.size > replicas) {
+					// These lead every entry only because there are so few of them. If
+					// their ranges do not cover this one, others can lead it instead
+					// once there are more.
+					leaders.set(range.hash, {
+						intersecting:
+							leaders.get(range.hash)?.intersecting ||
+							cursors.some((cursor) => range.contains(cursor)),
+					});
+					if (leaders.size > cursors.length) {
 						return undefined;
 					}
 				}
@@ -30178,228 +26282,6 @@ export class SharedLog<
 		return this.findLeaders !== SharedLog.prototype.findLeaders;
 	}
 
-	private async planResidentRepairDispatchBatch(
-		properties: {
-			pendingModes: Set<RepairDispatchMode>;
-			pendingPeersByMode: Map<RepairDispatchMode, Set<string>>;
-			optimisticGidPeersByMode: Map<
-				RepairDispatchMode,
-				Map<string, Set<string>>
-			>;
-			fullReplicaRepairCandidates: Set<string>;
-			fullReplicaRepairCandidateCount: number;
-			selfHash: string;
-		},
-		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
-	): Promise<Map<RepairDispatchMode, Map<string, string[]>>> {
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const nativeRepairPlanner =
-			this._nativeBackbone ?? this._nativeSharedLogState;
-		const pendingPeersByMode = new Map<string, Iterable<string>>();
-		const optimisticPeersByMode = new Map<
-			string,
-			Map<string, Iterable<string>>
-		>();
-		for (const mode of properties.pendingModes) {
-			pendingPeersByMode.set(
-				mode,
-				properties.pendingPeersByMode.get(mode) ?? [],
-			);
-			const optimisticByGid = properties.optimisticGidPeersByMode.get(mode);
-			if (optimisticByGid) {
-				const optimisticEntries = new Map<string, Iterable<string>>();
-				for (const [gid, peers] of optimisticByGid) {
-					optimisticEntries.set(gid, peers);
-				}
-				optimisticPeersByMode.set(mode, optimisticEntries);
-			}
-		}
-
-		const context = await this.createLeaderSelectionContext(
-			{ roleAge: 0 },
-			ownershipLifecycleController,
-		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const nativePlan =
-			nativeRepairPlanner!.planRepairDispatchForResidentEntries(
-				{
-					pendingModes: properties.pendingModes,
-					pendingPeersByMode,
-					optimisticPeersByMode,
-					fullReplicaRepairCandidates: properties.fullReplicaRepairCandidates,
-					fullReplicaRepairCandidateCount:
-						properties.fullReplicaRepairCandidateCount,
-					selfHash: properties.selfHash,
-				},
-				this.createNativeLeaderOptions(context),
-			);
-
-		const plan = new Map<RepairDispatchMode, Map<string, string[]>>();
-		for (const [mode, targets] of nativePlan) {
-			plan.set(mode as RepairDispatchMode, targets);
-		}
-		return plan;
-	}
-
-	private async planRepairDispatchBatch(
-		properties: {
-			entries: EntryReplicated<R>[];
-			requestedReplicasBatch: number[];
-			pendingModes: Set<RepairDispatchMode>;
-			pendingPeersByMode: Map<RepairDispatchMode, Set<string>>;
-			optimisticGidPeersByMode: Map<
-				RepairDispatchMode,
-				Map<string, Set<string>>
-			>;
-			fullReplicaRepairCandidates: Set<string>;
-			fullReplicaRepairCandidateCount: number;
-			selfHash: string;
-		},
-		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
-	): Promise<Map<RepairDispatchMode, Map<string, string[]>>> {
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const add = (
-			plan: Map<RepairDispatchMode, Map<string, string[]>>,
-			mode: RepairDispatchMode,
-			target: string,
-			hash: string,
-		) => {
-			let targets = plan.get(mode);
-			if (!targets) {
-				targets = new Map();
-				plan.set(mode, targets);
-			}
-			let hashes = targets.get(target);
-			if (!hashes) {
-				hashes = [];
-				targets.set(target, hashes);
-			}
-			if (!hashes.includes(hash)) {
-				hashes.push(hash);
-			}
-		};
-
-		const nativeRepairPlanner =
-			this._nativeBackbone ?? this._nativeSharedLogState;
-		if (nativeRepairPlanner && !this.hasCustomFindLeaders()) {
-			const pendingPeersByMode = new Map<string, Iterable<string>>();
-			const optimisticPeersByMode = new Map<
-				string,
-				Map<string, Iterable<string>>
-			>();
-			for (const mode of properties.pendingModes) {
-				pendingPeersByMode.set(
-					mode,
-					properties.pendingPeersByMode.get(mode) ?? [],
-				);
-				const optimisticByGid = properties.optimisticGidPeersByMode.get(mode);
-				if (optimisticByGid) {
-					const optimisticEntries = new Map<string, Iterable<string>>();
-					for (const [gid, peers] of optimisticByGid) {
-						optimisticEntries.set(gid, peers);
-					}
-					optimisticPeersByMode.set(mode, optimisticEntries);
-				}
-			}
-
-			const context = await this.createLeaderSelectionContext(
-				{ roleAge: 0 },
-				ownershipLifecycleController,
-			);
-			this.throwIfReplicationOwnershipLifecycleInactive(
-				ownershipLifecycleController,
-			);
-			const nativePlan = nativeRepairPlanner.planRepairDispatchForEntries(
-				{
-					entries: properties.entries.map((entry, i) => ({
-						hash: entry.hash,
-						gid: entry.gid,
-						requestedReplicas: properties.requestedReplicasBatch[i]!,
-						coordinates: entry.coordinates,
-					})),
-					pendingModes: properties.pendingModes,
-					pendingPeersByMode,
-					optimisticPeersByMode,
-					fullReplicaRepairCandidates: properties.fullReplicaRepairCandidates,
-					fullReplicaRepairCandidateCount:
-						properties.fullReplicaRepairCandidateCount,
-					selfHash: properties.selfHash,
-				},
-				this.createNativeLeaderOptions(context),
-			);
-
-			const plan = new Map<RepairDispatchMode, Map<string, string[]>>();
-			for (const [mode, targets] of nativePlan) {
-				plan.set(mode as RepairDispatchMode, targets);
-			}
-			return plan;
-		}
-
-		const currentPeersBatch = await this.findEntryReplicatedLeaderBatch(
-			properties.entries,
-			{ roleAge: 0 },
-			ownershipLifecycleController,
-		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const plan = new Map<RepairDispatchMode, Map<string, string[]>>();
-		for (let i = 0; i < properties.entries.length; i++) {
-			const entry = properties.entries[i]!;
-			const currentPeers = currentPeersBatch[i]!;
-			const requestedReplicas = properties.requestedReplicasBatch[i]!;
-			const knownPeers = this._gidPeersHistory.get(entry.gid);
-
-			if (properties.pendingModes.has("churn")) {
-				for (const [currentPeer] of currentPeers) {
-					if (currentPeer !== properties.selfHash) {
-						add(plan, "churn", currentPeer, entry.hash);
-					}
-				}
-			}
-
-			for (const mode of properties.pendingModes) {
-				const modePeers = properties.pendingPeersByMode.get(mode);
-				if (!modePeers || modePeers.size === 0) {
-					continue;
-				}
-				const optimisticPeers = properties.optimisticGidPeersByMode
-					.get(mode)
-					?.get(entry.gid);
-				const broadRepairCandidatePlanning =
-					this.usesBroadRepairCandidatePlanning(mode);
-				for (const peer of modePeers) {
-					if (
-						!broadRepairCandidatePlanning &&
-						this.isEntryKnownByPeer(entry.hash, peer)
-					) {
-						continue;
-					}
-					const wasOptimisticallyAssigned = optimisticPeers?.has(peer) === true;
-					const isCoveredByFullReplicaRepair =
-						mode === "join-authoritative" &&
-						properties.fullReplicaRepairCandidates.has(peer) &&
-						requestedReplicas >= properties.fullReplicaRepairCandidateCount;
-					const shouldQueue =
-						mode === "join-authoritative"
-							? currentPeers.has(peer) || isCoveredByFullReplicaRepair
-							: wasOptimisticallyAssigned ||
-								(currentPeers.has(peer) && !knownPeers?.has(peer));
-					if (shouldQueue) {
-						add(plan, mode, peer, entry.hash);
-					}
-				}
-			}
-		}
-		return plan;
-	}
-
 	private async _findLeadersFromHashGid(
 		gid: string,
 		replicas: number,
@@ -30455,11 +26337,7 @@ export class SharedLog<
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		if (
-			!this._nativeBackbone &&
-			!this._nativeSharedLogState &&
-			!this._nativeRangePlanner
-		) {
+		if (!this._nativeBackbone && !this._nativeRangePlanner) {
 			return undefined;
 		}
 
@@ -30472,13 +26350,6 @@ export class SharedLog<
 		);
 		if (this._nativeBackbone) {
 			return this._nativeBackbone.planLeadersForGid(
-				gid,
-				replicas,
-				this.createNativeLeaderOptions(context, options),
-			).leaders;
-		}
-		if (this._nativeSharedLogState) {
-			return this._nativeSharedLogState.planLeadersForGid(
 				gid,
 				replicas,
 				this.createNativeLeaderOptions(context, options),
@@ -30511,10 +26382,7 @@ export class SharedLog<
 		  }
 		| undefined
 	> {
-		const planner =
-			this._nativeBackbone ??
-			this._nativeSharedLogState ??
-			this._nativeRangePlanner;
+		const planner = this._nativeBackbone ?? this._nativeRangePlanner;
 		if (!planner) {
 			return undefined;
 		}
@@ -30548,7 +26416,7 @@ export class SharedLog<
 		  }
 		| undefined
 	> {
-		const planner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const planner = this._nativeBackbone;
 		if (!planner) {
 			return undefined;
 		}
@@ -31510,10 +27378,6 @@ export class SharedLog<
 		// yield; a late queue completion must never enter the new session.
 		this._v2Receive.clearPeer(peerHash);
 		this._v2Send.clearPeer(peerHash);
-		// Inventory confirmations are scoped to the replaced session and are never
-		// read again. A newer subscription can arrive without an unsubscribe, so
-		// drop them here rather than wait for the peer to leave.
-		this.forgetEntryInventoryConfirmations(peerHash);
 		const capabilityTransportSession =
 			this._peerSyncCapabilitySessions.get(peerHash);
 		const canInheritCapability =
@@ -31606,9 +27470,7 @@ export class SharedLog<
 			// unreachable, and its own barrier `finally` still clears it.
 			this._openingSyncCapabilitiesByPeer.delete(peerHash);
 			this._peerSessions.blockReplicationInfo(peerHash);
-			const disconnectedWarmupSession =
-				this.joinWarmup._warmupSessionsByTarget.get(peerHash) ?? null;
-			this.joinWarmup.cancelJoinWarmupTarget(peerHash);
+			this._repair?.forget(peerHash);
 
 			let removed = false;
 			try {
@@ -31616,7 +27478,6 @@ export class SharedLog<
 				// Proactively evict its ranges so leader selection doesn't keep stale owners.
 				removed = await this.removeReplicator(publicKey, {
 					cleanupIfSubscriptionSuperseded: true,
-					expectedWarmupSession: disconnectedWarmupSession,
 					noEvent: true,
 					onRemoved: ({ wasReplicator }) => {
 						if (wasReplicator) {
@@ -31755,24 +27616,12 @@ export class SharedLog<
 				this.throwIfReplicationOwnershipLifecycleInactive(
 					ownershipLifecycleController,
 				);
-				const allConfirmed = this._nativeBackbone.planRequestPruneAllConfirmed(
-					hashes,
-					to,
-					{
-						...this.createNativeLeaderOptions(context),
-						omitPeerHistoryGids:
-							this._gidPeersHistory.size === 0 &&
-							this._nativeSharedLogState == null,
-					},
-				);
-				if (allConfirmed?.peerHistoryGids.length) {
-					this.removePeerFromGidPeerHistoryBatch(
-						to,
-						allConfirmed.peerHistoryGids,
-						{ skipNativeBackbone: true },
-					);
-				}
-				if (allConfirmed?.allConfirmed) {
+				if (
+					this._nativeBackbone.leadsAll(
+						hashes,
+						this.createNativeLeaderOptions(context),
+					)
+				) {
 					presentHashes = hashes;
 					localLeaderHashes = new Set(hashes);
 				}
@@ -31786,7 +27635,6 @@ export class SharedLog<
 				);
 				localLeaderHashes = await this.revalidateCheckedPruneGrantLocalLeaders(
 					presentHashes,
-					to,
 					ownershipLifecycleController,
 				);
 			}
@@ -31967,7 +27815,6 @@ export class SharedLog<
 				this.throwIfReplicationOwnershipLifecycleInactive(
 					ownershipLifecycleController,
 				);
-				this.deleteGidPeerHistory(x.entry.meta.gid);
 				this._checkedPrune.removeRequestSent(x.entry.hash);
 				this._checkedPrune.clearConfirmedReplicators(x.entry.hash);
 				return this.trackAdmittedPruneRemove(
@@ -32179,7 +28026,6 @@ export class SharedLog<
 											return false;
 										}
 
-										this.deleteGidPeerHistory(entry.meta.gid);
 										throwIfCheckedPruneLifecycleInactive();
 										if (
 											!checkedPruneCoordinator.markRemoving(entry.hash, pending)
@@ -32519,14 +28365,12 @@ export class SharedLog<
 		return nonPrunable;
 	}
 
-	async rebalanceAll(options?: { clearCache?: boolean }) {
-		if (options?.clearCache) {
-			this._gidPeersHistory = new Map();
-			this.resetGidPeerHistoryCleanupState();
-			this._nativeSharedLogState?.clearGidPeers();
-			this._nativeBackbone?.clearGidPeers();
+	async rebalanceAll() {
+		for (const peer of await this.getReplicators()) {
+			if (peer !== this.node.identity.publicKey.hashcode()) {
+				this._repair?.compare(peer);
+			}
 		}
-
 		const timestamp = BigInt(+new Date());
 		return this.onReplicationChange(
 			(await this.getAllReplicationSegments()).map((x) => {
@@ -32570,112 +28414,44 @@ export class SharedLog<
 			: [changeOrChanges as ReplicationChanges<ReplicationRangeIndexable<R>>];
 		const changes = batchedChanges.flat();
 		const selfHash = this.node.identity.publicKey.hashcode();
-		const warmupSessions = new Map<string, WarmupSession>();
-		for (const change of changes) {
-			if (change.type === "added" && change.range.hash !== selfHash) {
-				warmupSessions.set(
-					change.range.hash,
-					this.joinWarmup.ensureWarmupSession(change.range.hash),
-				);
-			}
-		}
-
 		await this.log.trim();
 		if (!isOwnershipLifecycleCurrent()) {
 			return false;
 		}
 
-		// On removed ranges (peer leaves / shrink), gid-level history can hide
-		// per-entry gaps. Force a fresh delivery pass for reassigned entries.
 		const forceFreshDelivery = changes.some(
 			(change) => change.type === "removed",
 		);
-		const gidPeersHistorySnapshot = new Map<string, Set<string> | undefined>();
-		const dedupeCutoff = Date.now() - RECENT_REPAIR_DISPATCH_TTL_MS;
-		for (const [target, hashes] of this._recentRepairDispatch) {
-			if (!isOwnershipLifecycleCurrent()) {
-				return false;
-			}
-			for (const [hash, ts] of hashes) {
-				if (ts <= dedupeCutoff) {
-					hashes.delete(hash);
-				}
-			}
-			if (hashes.size === 0) {
-				this._recentRepairDispatch.delete(target);
-			}
-		}
-
 		const changed = false;
-		const addedPeers = new Set<string>();
-		const authoritativeRepairPeers = new Set<string>();
-		const warmupPeers = new Set<string>();
-		const churnRepairPeers = new Set<string>();
-		const hasSelfWarmupChange = changes.some(
-			(change) =>
-				change.range.hash === selfHash &&
-				(change.type === "added" || change.type === "replaced"),
-		);
 		const hasSelfRangeRemoval = changes.some(
 			(change) =>
 				change.range.hash === selfHash &&
 				(change.type === "removed" || change.type === "replaced"),
 		);
-		for (const change of changes) {
-			if (!isOwnershipLifecycleCurrent()) {
-				return false;
-			}
-			if (
-				change.range.hash !== selfHash &&
-				(change.type === "removed" || change.type === "replaced")
-			) {
-				this.removePeerFromEntryKnownPeers(change.range.hash);
-			}
-			if (change.type === "added" || change.type === "replaced") {
-				const hash = change.range.hash;
-				if (hash !== selfHash) {
-					// Existing peers can widen/shift ranges after the initial join. If we
-					// only rescan on first-seen "added", late authoritative range updates can
-					// leave historical backfill permanently partial under load.
-					authoritativeRepairPeers.add(hash);
-					// Range updates can reassign entries to an existing peer shortly after it
-					// already received a subset. Avoid suppressing legitimate follow-up repair.
-					this._recentRepairDispatch.delete(hash);
-				}
-			}
-			if (change.type === "added") {
-				const hash = change.range.hash;
-				if (hash !== selfHash) {
-					addedPeers.add(hash);
-					warmupPeers.add(hash);
-				}
-			}
+		const replicators = await this.getReplicators();
+		for (const { range } of changes) {
+			if (!replicators.has(range.hash)) this._repair?.stop(range.hash);
 		}
-		const hasAdaptiveStorageLimit =
-			this._isAdaptiveReplicating &&
-			this.replicationController?.maxMemoryLimit != null;
-		const useJoinWarmupFastPath =
-			!forceFreshDelivery &&
-			warmupPeers.size > 0 &&
-			!hasSelfWarmupChange &&
-			!hasAdaptiveStorageLimit;
-		const immediateRebalanceChanges = useJoinWarmupFastPath
-			? changes.filter(
-					(change) =>
-						!(
-							change.range.hash === selfHash &&
-							(change.type === "added" || change.type === "replaced")
-						),
-				)
-			: changes;
-		const isCurrentJoinWarmupTarget = (target: string) =>
-			isOwnershipLifecycleCurrent() &&
-			warmupPeers.has(target) &&
-			this.joinWarmup._warmupSessionsByTarget.get(target) ===
-				warmupSessions.get(target);
-		const areJoinWarmupGenerationsCurrent = () =>
-			isOwnershipLifecycleCurrent() &&
-			[...warmupPeers].every(isCurrentJoinWarmupTarget);
+		// Peers that should hold every entry are not offered those that are scanned
+		// below. But whoever left could have been sending entries to them.
+		const fullReplicas = await this.getFullReplicas();
+		let comparedPeers = fullReplicas.peers;
+		let compare = forceFreshDelivery;
+		if (this._coordinates.canUseBackboneOnlyCoordinatePersistence()) {
+			// The index that is scanned does not have the entries.
+			comparedPeers = replicators;
+			compare = changes.some((change) => change.type !== "added");
+		}
+		comparedPeers.delete(selfHash);
+		if (compare) {
+			for (const peer of comparedPeers) this._repair?.compare(peer);
+		}
+
+		// A peer whose range does not cover an entry can lead it. Any change can
+		// then give it another leader, so these are marked and always scanned.
+		const uncovered: CoordinatePersistBatchItem<R>[] = [];
+		const markUncovered = () =>
+			this._coordinates.persistHeads(uncovered.splice(0));
 
 		const profile = this._logProperties?.sync?.profile;
 		const profileStartedAt = syncProfileStart(profile);
@@ -32683,209 +28459,29 @@ export class SharedLog<
 			? {
 					examinedEntries: 0,
 					repairCandidates: 0,
-					repairBatches: 0,
 					pruneScan: false,
 					outcome: "stale",
 				}
 			: undefined;
 		try {
-			const uncheckedDeliver: Map<
-				string,
-				Map<string, EntryReplicated<any>>
-			> = new Map();
-			const flushUncheckedDeliverTarget = (target: string) => {
-				if (!isOwnershipLifecycleCurrent()) {
-					return;
+			if (fullReplicas.allCoverAll) {
+				// Every peer leads every entry, so none has to be moved or removed.
+				for (const hash of this._checkedPrune.hashes()) {
+					throwIfOwnershipLifecycleInactive();
+					await this.cancelCheckedPruneForLocalLeader(hash);
 				}
-				const entries = uncheckedDeliver.get(target);
-				if (!entries || entries.size === 0) {
-					return;
-				}
-				const isWarmupTarget = warmupPeers.has(target);
-				if (isWarmupTarget && !isCurrentJoinWarmupTarget(target)) {
-					uncheckedDeliver.delete(target);
-					return;
-				}
-				const mode: RepairDispatchMode = forceFreshDelivery
-					? "churn"
-					: isWarmupTarget
-						? "join-warmup"
-						: "join-authoritative";
-				if (profileCounts) {
-					profileCounts.repairCandidates += entries.size;
-					profileCounts.repairBatches += 1;
-				}
-				this.dispatchMaybeMissingEntries(
-					target,
-					entries,
-					{
-						bypassRecentDedupe: isWarmupTarget || forceFreshDelivery,
-						bypassKnownPeerHints:
-							forceFreshDelivery ||
-							(mode === "join-authoritative" && addedPeers.has(target)),
-						mode,
-						retryScheduleMs:
-							mode === "join-warmup"
-								? JOIN_WARMUP_RETRY_SCHEDULE_MS
-								: mode === "join-authoritative"
-									? [0]
-									: undefined,
-					},
-					ownershipLifecycleController,
-				);
-				uncheckedDeliver.delete(target);
-			};
-			const queueUncheckedDeliver = (
-				target: string,
-				entry: EntryReplicated<any>,
-			) => {
-				if (!isOwnershipLifecycleCurrent()) {
-					return;
-				}
-				if (warmupPeers.has(target) && !isCurrentJoinWarmupTarget(target)) {
-					return;
-				}
-				churnRepairPeers.add(target);
-				let set = uncheckedDeliver.get(target);
-				if (!set) {
-					set = new Map();
-					uncheckedDeliver.set(target, set);
-				}
-				if (set.has(entry.hash)) {
-					return;
-				}
-				set.set(entry.hash, entry);
-				if (set.size >= this.repairSweepTargetBufferSize) {
-					flushUncheckedDeliverTarget(target);
-				}
-			};
-
-			if (immediateRebalanceChanges.length > 0) {
+			} else if (changes.length > 0) {
 				for await (const entryReplicated of toRebalance<R>(
-					immediateRebalanceChanges,
+					changes,
 					this.entryCoordinatesIndex,
 					this.recentlyRebalanced,
-					{
-						forceFresh: forceFreshDelivery || useJoinWarmupFastPath,
-					},
+					{ forceFresh: forceFreshDelivery },
 				)) {
 					if (profileCounts) profileCounts.examinedEntries += 1;
-					if (
-						!isOwnershipLifecycleCurrent() ||
-						(useJoinWarmupFastPath && !areJoinWarmupGenerationsCurrent())
-					) {
+					if (!isOwnershipLifecycleCurrent()) {
 						break;
 					}
 
-					if (useJoinWarmupFastPath) {
-						let oldPeersSet: Set<string> | undefined;
-						const gid = entryReplicated.gid;
-						oldPeersSet = gidPeersHistorySnapshot.get(gid);
-						if (!gidPeersHistorySnapshot.has(gid)) {
-							const existing = this._gidPeersHistory.get(gid);
-							oldPeersSet = existing ? new Set(existing) : undefined;
-							gidPeersHistorySnapshot.set(gid, oldPeersSet);
-						}
-
-						for (const target of warmupPeers) {
-							queueUncheckedDeliver(target, entryReplicated);
-						}
-
-						const candidatePeers = new Set<string>([selfHash]);
-						for (const target of warmupPeers) {
-							if (isCurrentJoinWarmupTarget(target)) {
-								candidatePeers.add(target);
-							}
-						}
-						if (oldPeersSet) {
-							for (const oldPeer of oldPeersSet) {
-								candidatePeers.add(oldPeer);
-							}
-						}
-
-						const currentPeers = await this.findLeaders(
-							entryReplicated.coordinates,
-							entryReplicated,
-							{
-								roleAge: 0,
-								candidates: candidatePeers,
-								persist: false,
-							},
-						);
-						if (!isOwnershipLifecycleCurrent()) {
-							return false;
-						}
-						if (!areJoinWarmupGenerationsCurrent()) {
-							continue;
-						}
-
-						if (oldPeersSet) {
-							for (const oldPeer of oldPeersSet) {
-								if (!currentPeers.has(oldPeer)) {
-									this._checkedPrune.removeRequestSent(
-										entryReplicated.hash,
-										oldPeer,
-									);
-								}
-							}
-						}
-
-						for (const [peer] of currentPeers) {
-							if (isCurrentJoinWarmupTarget(peer)) {
-								this.markRepairSweepOptimisticPeer(
-									entryReplicated.gid,
-									peer,
-									warmupSessions.get(peer)!,
-								);
-							}
-						}
-
-						const authoritativePeers = [...currentPeers.keys()].filter(
-							(peer) =>
-								!isCurrentJoinWarmupTarget(peer) &&
-								!this.hasPendingRepairSweepOptimisticPeer(
-									entryReplicated.gid,
-									peer,
-								),
-						);
-						this.addPeersToGidPeerHistory(
-							entryReplicated.gid,
-							authoritativePeers,
-							true,
-						);
-
-						if (!currentPeers.has(selfHash)) {
-							throwIfOwnershipLifecycleInactive();
-							await this.pruneDebouncedFnAddIfNotKeeping(
-								{
-									key: entryReplicated.hash,
-									value: { entry: entryReplicated, leaders: currentPeers },
-								},
-								ownershipLifecycleController,
-							);
-							if (!isOwnershipLifecycleCurrent()) {
-								return false;
-							}
-						} else {
-							throwIfOwnershipLifecycleInactive();
-							await this.cancelCheckedPruneForLocalLeader(entryReplicated.hash);
-							if (!isOwnershipLifecycleCurrent()) {
-								return false;
-							}
-						}
-						continue;
-					}
-
-					let oldPeersSet: Set<string> | undefined;
-					const gid = entryReplicated.gid;
-					oldPeersSet = gidPeersHistorySnapshot.get(gid);
-					if (!gidPeersHistorySnapshot.has(gid)) {
-						const existing = this._gidPeersHistory.get(gid);
-						oldPeersSet = existing ? new Set(existing) : undefined;
-						gidPeersHistorySnapshot.set(gid, oldPeersSet);
-					}
-
-					let isLeader = false;
 					const currentPeers = await this.findLeaders(
 						entryReplicated.coordinates,
 						entryReplicated,
@@ -32900,53 +28496,41 @@ export class SharedLog<
 						return false;
 					}
 
-					for (const [currentPeer] of currentPeers) {
-						if (currentPeer === this.node.identity.publicKey.hashcode()) {
-							isLeader = true;
-							continue;
-						}
-
-						if (!oldPeersSet?.has(currentPeer)) {
-							queueUncheckedDeliver(currentPeer, entryReplicated);
-						}
-					}
-
-					if (oldPeersSet) {
-						for (const oldPeer of oldPeersSet) {
-							if (!currentPeers.has(oldPeer)) {
-								this._checkedPrune.removeRequestSent(
-									entryReplicated.hash,
-									oldPeer,
-								);
-							}
+					if (
+						!entryReplicated.assignedToRangeBoundary &&
+						Array.from(currentPeers.values()).some((x) => !x.intersecting)
+					) {
+						uncovered.push({
+							entry: entryReplicated,
+							coordinates: entryReplicated.coordinates,
+							leaders: currentPeers,
+							replicas: entryReplicated.coordinates.length,
+						});
+						if (uncovered.length === MARK_UNCOVERED_BATCH_SIZE) {
+							await markUncovered();
 						}
 					}
 
-					for (const [peer] of currentPeers) {
-						if (isCurrentJoinWarmupTarget(peer)) {
-							this.markRepairSweepOptimisticPeer(
-								entryReplicated.gid,
-								peer,
-								warmupSessions.get(peer)!,
-							);
+					for (const peer of currentPeers.keys()) {
+						if (peer !== selfHash && !comparedPeers.has(peer)) {
+							this._repair?.offer(peer, [this.toHeldEntry(entryReplicated)]);
+							if (profileCounts) profileCounts.repairCandidates += 1;
 						}
 					}
 
-					const authoritativePeers = [...currentPeers.keys()].filter(
-						(peer) =>
-							!addedPeers.has(peer) &&
-							!this.hasPendingRepairSweepOptimisticPeer(
-								entryReplicated.gid,
-								peer,
-							),
+					this._repair?.withdraw(
+						entryReplicated.hash,
+						(peer) => !currentPeers.has(peer),
 					);
-					this.addPeersToGidPeerHistory(
-						entryReplicated.gid,
-						authoritativePeers,
-						true,
-					);
+					for (const peer of this._checkedPrune.getContactedReplicators(
+						entryReplicated.hash,
+					) ?? []) {
+						if (!currentPeers.has(peer)) {
+							this._checkedPrune.removeRequestSent(entryReplicated.hash, peer);
+						}
+					}
 
-					if (!isLeader) {
+					if (!currentPeers.has(selfHash)) {
 						throwIfOwnershipLifecycleInactive();
 						await this.pruneDebouncedFnAddIfNotKeeping(
 							{
@@ -32968,66 +28552,7 @@ export class SharedLog<
 				}
 			}
 
-			if (forceFreshDelivery) {
-				throwIfOwnershipLifecycleInactive();
-				// Pure leave/shrink churn can have zero `addedPeers`, but the peers that
-				// received redistributed entries still need a follow-up repair pass if the
-				// immediate maybe-sync misses one entry.
-				this.scheduleRepairSweep(
-					{
-						mode: "churn",
-						peers: churnRepairPeers,
-					},
-					ownershipLifecycleController,
-				);
-			} else if (useJoinWarmupFastPath) {
-				throwIfOwnershipLifecycleInactive();
-				// Pure join warmup uses the cheap immediate maybe-missing dispatch above,
-				// then defers the authoritative sweep so it does not compete with the
-				// write burst itself.
-				const peers = new Set(addedPeers);
-				const repairTimers = this._repairRetryTimers;
-				const timer = setTimeout(() => {
-					repairTimers.delete(timer);
-					if (!isOwnershipLifecycleCurrent()) {
-						return;
-					}
-					this.scheduleRepairSweep(
-						{
-							mode: "join-warmup",
-							peers,
-							warmupSessions,
-						},
-						ownershipLifecycleController,
-					);
-				}, 250);
-				timer.unref?.();
-				repairTimers.add(timer);
-			} else if (authoritativeRepairPeers.size > 0) {
-				throwIfOwnershipLifecycleInactive();
-				this.scheduleRepairSweep(
-					{
-						mode: "join-authoritative",
-						peers: authoritativeRepairPeers,
-					},
-					ownershipLifecycleController,
-				);
-			}
-
-			if (!forceFreshDelivery && authoritativeRepairPeers.size > 0) {
-				throwIfOwnershipLifecycleInactive();
-				this.scheduleJoinAuthoritativeRepair(
-					authoritativeRepairPeers,
-					ownershipLifecycleController,
-				);
-			}
-
-			for (const target of [...uncheckedDeliver.keys()]) {
-				if (!isOwnershipLifecycleCurrent()) {
-					return false;
-				}
-				flushUncheckedDeliverTarget(target);
-			}
+			await markUncovered();
 
 			const localSegmentsAfterChange =
 				hasSelfRangeRemoval && !this._isAdaptiveReplicating
@@ -33052,7 +28577,7 @@ export class SharedLog<
 							change.type === "replaced",
 					));
 
-			if (shouldRunLocalPruneScan) {
+			if (shouldRunLocalPruneScan && !fullReplicas.allCoverAll) {
 				if (profileCounts) profileCounts.pruneScan = true;
 				throwIfOwnershipLifecycleInactive();
 				// Adaptive range changes and fixed zero-width updates can make already-indexed
@@ -33097,10 +28622,8 @@ export class SharedLog<
 						phase: "range-change",
 						outcome: profileCounts.outcome,
 						changes: changes.length,
-						repairBatches: profileCounts.repairBatches,
 						pruneScan: profileCounts.pruneScan,
 						forceFreshDelivery,
-						joinWarmupFastPath: useJoinWarmupFastPath,
 					},
 				});
 			}
@@ -33120,8 +28643,7 @@ export class SharedLog<
 		const fromHash = evt.detail.from.hashcode();
 		const subscriptionEpoch = this._peerSessions.rotate(fromHash, "departing");
 		this._peerSessions.blockReplicationInfo(fromHash);
-		this._recentRepairDispatch.delete(fromHash);
-		this.invalidateSharedLogTopicSubscribersCache();
+		this.invalidateReachablePeers();
 
 		return this.handleSubscriptionChange(
 			evt.detail.from,
@@ -33144,7 +28666,7 @@ export class SharedLog<
 		const fromHash = evt.detail.from.hashcode();
 		const subscriptionEpoch = this._peerSessions.rotate(fromHash, "opening");
 		this._peerSessions.blockReplicationInfo(fromHash);
-		this.invalidateSharedLogTopicSubscribersCache();
+		this.invalidateReachablePeers();
 		// Invalidate the local reachability snapshot before waking block reads;
 		// their forced resolver runs synchronously from the reachable event.
 		this.remoteBlocks.onReachable(evt.detail.from);
@@ -33224,7 +28746,6 @@ export class SharedLog<
 					return false;
 				}
 
-				const peers = this.replicationIndex;
 				const usedMemory = await this.getMemoryUsage();
 				if (!isCurrent()) return false;
 				if (profileDetails) {
@@ -33259,18 +28780,17 @@ export class SharedLog<
 					if (!isCurrent()) return false;
 				}
 
-				const peersSize = (await peers.getSize()) || 1;
+				const participations = await this.getParticipations();
 				if (!isCurrent()) return false;
-				const totalParticipation = await this.calculateTotalParticipation();
-				if (!isCurrent()) return false;
+				participations.delete(dynamicRange.hash);
+				const others = [...participations.values()];
 
 				const cpuUsage = this.cpuUsage?.value();
 				const stepStartedAt = syncProfileStart(profile);
 				const newFactor = this.replicationController.step({
+					width: dynamicRange.widthNormalized,
+					others,
 					memoryUsage: usedMemory,
-					currentFactor: dynamicRange.widthNormalized,
-					totalFactor: totalParticipation, // TODO use this._totalParticipation when flakiness is fixed
-					peerCount: peersSize,
 					cpuUsage,
 				});
 				if (profileDetails) {
@@ -33278,8 +28798,11 @@ export class SharedLog<
 					profileDetails.stepMs = syncProfileStart(profile) - stepStartedAt;
 					profileDetails.currentFactor = dynamicRange.widthNormalized;
 					profileDetails.proposedFactor = newFactor;
-					profileDetails.totalFactor = totalParticipation;
-					profileDetails.controllerPeerCount = peersSize;
+					profileDetails.totalFactor = others.reduce(
+						(total, width) => total + width,
+						dynamicRange.widthNormalized,
+					);
+					profileDetails.controllerPeerCount = others.length + 1;
 					profileDetails.cpuUsage = cpuUsage;
 				}
 
@@ -33293,16 +28816,9 @@ export class SharedLog<
 						RECALCULATE_PARTICIPATION_RELATIVE_DENOMINATOR_FLOOR,
 					);
 
-				let minRelativeChange = RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE;
-				if (this.replicationController.maxMemoryLimit != null) {
-					minRelativeChange =
-						RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_MEMORY_LIMIT;
-				} else if (this.replicationController.maxCPUUsage != null) {
-					minRelativeChange =
-						RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE_WITH_CPU_LIMIT;
-				}
-
-				if (relativeDifference > minRelativeChange) {
+				if (
+					relativeDifference > RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE
+				) {
 					// TODO can not reuse old range, since it will (potentially) affect the index because of sideeffects
 					dynamicRange = new this.indexableDomain.constructorRange({
 						offset: dynamicRange.start1,
@@ -33427,37 +28943,13 @@ export class SharedLog<
 		return range;
 	}
 
-	private onEntryAdded(entry: Entry<any>) {
-		const ih = this._pendingIHave.get(entry.hash);
-
-		if (ih) {
-			ih.clear();
-			this.runPendingIHaveCallback(ih, entry);
-		}
-
-		this.syncronizer.onEntryAdded(entry);
-	}
-
-	private onEntryAddedHash(hash: string, materializeEntry?: () => Entry<any>) {
-		const ih = this._pendingIHave.get(hash);
-		if (ih) {
-			if (!materializeEntry) {
-				throw new Error("Missing entry materializer for pending IHave");
-			}
-			const entry = materializeEntry();
-			ih.clear();
-			this.runPendingIHaveCallback(ih, entry);
-			this.syncronizer.onEntryAdded(entry);
-			return;
-		}
-		if (this.syncronizer.onEntryAddedHash) {
-			this.syncronizer.onEntryAddedHash(hash);
-			return;
-		}
-		if (!materializeEntry) {
-			throw new Error("Missing entry materializer for synchronizer update");
-		}
-		this.syncronizer.onEntryAdded(materializeEntry());
+	/** Runs what waits for this entry. */
+	private onEntryAdded(hash: string, getEntry: () => Entry<any>) {
+		const pending = this._pendingIHave.get(hash);
+		if (!pending) return;
+		const entry = getEntry();
+		pending.clear();
+		this.runPendingIHaveCallback(pending, entry);
 	}
 
 	private resetPendingIHaveTimeout(pending: PendingIHave<T>): void {
@@ -33509,23 +29001,6 @@ export class SharedLog<
 		}
 		if (nextDeadline !== Number.POSITIVE_INFINITY) {
 			this.schedulePendingIHaveExpiry(nextDeadline);
-		}
-	}
-
-	onEntryRemoved(hash: string) {
-		this.syncronizer.onEntryRemoved(hash);
-	}
-
-	private onEntryRemovedHashes(hashes: string[]) {
-		if (hashes.length === 0) {
-			return;
-		}
-		if (this.syncronizer.onEntryRemovedHashes) {
-			this.syncronizer.onEntryRemovedHashes(hashes);
-			return;
-		}
-		for (const hash of hashes) {
-			this.syncronizer.onEntryRemoved(hash);
 		}
 	}
 }
