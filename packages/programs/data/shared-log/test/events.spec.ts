@@ -3504,7 +3504,6 @@ describe("events", () => {
 			const freshCheckedPrune = log._checkedPrune;
 			const freshRepair = log._repair;
 			const freshRepairTimers = log._repairRetryTimers;
-			const freshGidHistory = log._gidPeersHistory;
 
 			releaseTrim.resolve();
 			expect(await changing).to.equal(false);
@@ -3513,9 +3512,7 @@ describe("events", () => {
 			expect(log._repair).to.equal(freshRepair);
 			expect(freshRepair.peers.size).to.equal(0);
 			expect(log._repairRetryTimers).to.equal(freshRepairTimers);
-			expect(log._gidPeersHistory).to.equal(freshGidHistory);
 			expect(freshRepairTimers.size).to.equal(0);
-			expect(freshGidHistory.size).to.equal(0);
 		} finally {
 			releaseTrim.resolve();
 			trim.restore();
@@ -4392,14 +4389,11 @@ describe("events", () => {
 				expect(log._replicatorJoinEmitted.has(remoteHash)).to.be.true;
 			});
 
-			const gid = "reconnected-generation";
 			log._peerSyncCapabilities.set(remoteHash, 7);
-			log._gidPeersHistory.set(gid, new Set([remoteHash]));
 
 			expect(log._peerSyncCapabilities.get(remoteHash)).to.equal(7);
 			expect(log._liveness._replicatorLastActivityAt.has(remoteHash)).to.be
 				.true;
-			expect(log._gidPeersHistory.get(gid)?.has(remoteHash)).to.be.true;
 			expect(log._peerSessions.isReplicationInfoBlocked(remoteHash)).to.be
 				.false;
 			expect(disconnected.calledOnceWith(remoteHash)).to.be.true;
@@ -4416,7 +4410,6 @@ describe("events", () => {
 			expect(log._peerSyncCapabilities.has(remoteHash)).to.be.false;
 			expect(log._liveness._replicatorLastActivityAt.has(remoteHash)).to.be
 				.false;
-			expect(log._gidPeersHistory.has(gid)).to.be.false;
 			expect(disconnected.callCount).to.equal(2);
 			expect(disconnected.alwaysCalledWith(remoteHash)).to.be.true;
 			expect(leaves).to.deep.equal([remoteHash]);
@@ -4575,9 +4568,7 @@ describe("events", () => {
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
 		});
-		const gid = "stale-before-reconnect";
 		log._peerSyncCapabilities.set(remoteHash, 7);
-		log._gidPeersHistory.set(gid, new Set([remoteHash]));
 
 		try {
 			const unsubscribe = log._onUnsubscription({
@@ -4612,7 +4603,6 @@ describe("events", () => {
 			expect(db1.log.uniqueReplicators.has(remoteHash)).to.be.true;
 			expect(log._peerSyncCapabilities.get(remoteHash)).to.equal(1);
 			expect(log._openingSyncCapabilitiesByPeer.has(remoteHash)).to.be.false;
-			expect(log._gidPeersHistory.has(gid)).to.be.false;
 			expect(disconnected.calledOnceWith(remoteHash)).to.be.true;
 			expect(leaves).to.deep.equal([]);
 		} finally {

@@ -7,8 +7,15 @@ import os from "node:os";
 import path from "node:path";
 import { Peerbit } from "peerbit";
 import { createRustPeerbitOptions } from "peerbit/rust";
+import { RequestIPruneV2 } from "../src/exchange-heads.js";
 import { MAX_U64 } from "../src/integers.js";
-import { collectMessages, getReceivedHeads } from "./utils.js";
+import type { TransportMessage } from "../src/message.js";
+import type { SyncProfileEvent } from "../src/sync/index.js";
+import {
+	collectMessages,
+	getReceivedHeads,
+	isExchangeHeadsMessage,
+} from "./utils.js";
 import { EventStore } from "./utils/stores/index.js";
 
 class Device {
@@ -87,6 +94,15 @@ class Device {
 
 	async hashes() {
 		return (await this.store.log.log.toArray()).map(({ hash }) => hash).sort();
+	}
+
+	/** Loses some of the messages that this device gets from now on. */
+	lose(isLost: (message: TransportMessage) => boolean) {
+		const { log } = this.store;
+		const onMessage = log.onMessage;
+		log.onMessage = async (message, context) => {
+			if (!isLost(message)) return onMessage.call(log, message, context);
+		};
 	}
 }
 
@@ -250,6 +266,56 @@ describe("device recovery", function () {
 				expect(await b!.hashes()).to.be.empty;
 				await b!.store.log.replicate({ factor: 1 });
 				await expectUpToDate(a!, b!);
+			});
+
+			it("does not go through its entries when a device joins or leaves", async () => {
+				const [a, b, c] = await startAll(3, { connected: false });
+				await b!.connect(a!);
+				for (let i = 0; i < 10; i++) await write(a!, String(i));
+				await expectUpToDate(a!, b!);
+				const examined: (number | undefined)[] = [];
+				(a!.store.log as any)._logProperties.sync = {
+					profile: ({ name, entries }: SyncProfileEvent) => {
+						if (name === "sharedLog.placement.pass") examined.push(entries);
+					},
+				};
+				await c!.connect(a!);
+				await expectUpToDate(a!, b!, c!);
+				await waitForResolved(() => expect(examined).to.deep.equal([0]));
+				await c!.peer.stop();
+				await waitForResolved(() => expect(examined).to.deep.equal([0, 0]));
+			});
+
+			it("keeps what it was about to remove once it replicates again", async () => {
+				const [a, b] = await startAll(2);
+				await write(a!, "together");
+				await expectUpToDate(a!, b!);
+				// Without an answer, the entry is not removed yet.
+				b!.lose((message) => message instanceof RequestIPruneV2);
+				await a!.store.log.unreplicate();
+				const { _checkedPrune: removals } = a!.store.log as any;
+				await waitForResolved(() =>
+					expect(removals.hashes()).to.deep.equal(written),
+				);
+				await a!.store.log.replicate({ factor: 1 });
+				await waitForResolved(() => expect(removals.hashes()).to.be.empty);
+				await expectUpToDate(a!, b!);
+			});
+
+			it("stops offering entries to a device that no longer replicates", async () => {
+				const [a, b, c] = await startAll(3);
+				await write(a!, "together");
+				await expectUpToDate(a!, b!, c!);
+				c!.lose(isExchangeHeadsMessage);
+				await write(a!, "not for c");
+				await expectUpToDate(a!, b!);
+				const { peers } = (a!.store.log as any)._repair;
+				const hash = c!.peer.identity.publicKey.hashcode();
+				await waitForResolved(() =>
+					expect(peers.get(hash)?.offers.size).to.equal(1),
+				);
+				await c!.store.log.unreplicate();
+				await waitForResolved(() => expect(peers.has(hash)).to.be.false);
 			});
 
 			it("sends everything again to a device that lost its storage", async () => {

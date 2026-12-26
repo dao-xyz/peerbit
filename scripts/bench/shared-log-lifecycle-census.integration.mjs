@@ -89,8 +89,6 @@ test("round-trips a trimmed real Peerbit store in fresh processes", async () => 
 				measurement.state.expectedDocumentsFingerprint,
 			);
 		}
-		assert.equal(row.history.seed.state.gidHistoryRows, 4);
-		assert.equal(row.history.reopen.state.gidHistoryRows, 0);
 		assert.equal(row.history.reopen.state.probe.lowerShallow, false);
 		assert.equal(row.history.reopen.state.probe.durableBlock, false);
 		assert.equal(row.history.reopen.state.probe.firstDocument, null);

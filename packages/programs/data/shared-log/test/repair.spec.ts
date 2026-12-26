@@ -415,7 +415,7 @@ describe("repair", () => {
 		a.repair.offer("b", [toHeld(hash)]);
 		await clock.tickAsync(100);
 		expect(a.sentTo("b")).to.deep.equal([hash]);
-		a.repair.withdraw("b", hash);
+		a.repair.withdraw(hash, (peer) => peer === "b");
 		await clock.tickAsync(600_000);
 		expect(a.sentTo("b")).to.deep.equal([hash]);
 	});

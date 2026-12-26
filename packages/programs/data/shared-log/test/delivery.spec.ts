@@ -997,7 +997,7 @@ describe("append delivery options", () => {
 		);
 	}
 
-	it("settles towards the current replicators, not gid peer history", async () => {
+	it("settles towards the current replicators", async () => {
 		session = await TestSession.connected(3);
 
 		const store = new EventStore<string, any>();

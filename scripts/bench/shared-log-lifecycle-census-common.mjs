@@ -299,7 +299,7 @@ export const optionalSize = (value) =>
 		? (value.size ?? value.length)
 		: null;
 
-export const mapEdges = (value) => {
+const mapEdges = (value) => {
 	if (!(value instanceof Map)) return null;
 	let count = 0;
 	for (const nested of value.values()) count += collectionSize(nested);
@@ -311,12 +311,10 @@ export const collectLifecycleDebt = (
 	backbone,
 	includeLiveRepair = false,
 ) => {
-	const cleanup = log._gidPeerHistoryCleanupState;
 	const writeThrough = log.remoteBlocks?.localStore;
 	const active = (owner, key) =>
 		owner != null && key in owner ? Number(Boolean(owner[key])) : null;
 	const values = {
-		pendingGidCleanup: cleanup?.pending.size ?? null,
 		pendingIHave: optionalSize(log._pendingIHave),
 		pendingIHaveCallbacks: optionalSize(log._pendingIHaveCallbacks),
 		pendingMaturityOwners: optionalSize(log.pendingMaturity),
@@ -367,28 +365,16 @@ export const collectLifecycleDebt = (
 
 export const waitForLifecycleQuiescence = async (
 	log,
-	{ cleanup = true, storage = true, label = "lifecycle cleanup" } = {},
+	{ label = "lifecycle cleanup" } = {},
 ) => {
 	const started = performance.now();
 	for (let attempt = 0; attempt < 100; attempt++) {
-		const cleanupState = cleanup ? log._gidPeerHistoryCleanupState : undefined;
-		await cleanupState?.tail;
-		if (storage) {
-			await log._coordinates?.flushNativeBackboneCoordinateJournal?.();
-			await log.log.blocks.waitForDurableWrites?.();
-		}
-		const writeThrough = storage ? log.remoteBlocks?.localStore : undefined;
-		if (writeThrough?.nativeDeleteCleanupRunning) {
-			await writeThrough.nativeDeleteCleanupRunning;
-		}
+		await log._coordinates?.flushNativeBackboneCoordinateJournal?.();
+		await log.log.blocks.waitForDurableWrites?.();
+		const writeThrough = log.remoteBlocks?.localStore;
+		await writeThrough?.nativeDeleteCleanupRunning;
 		await new Promise((resolve) => setImmediate(resolve));
-		if (
-			(!cleanupState ||
-				(cleanupState.pending.size === 0 && cleanupState.draining === false)) &&
-			!writeThrough?.nativeDeleteCleanupRunning
-		) {
-			return elapsed(started);
-		}
+		if (!writeThrough?.nativeDeleteCleanupRunning) return elapsed(started);
 	}
 	throw new Error(`${label} did not quiesce`);
 };

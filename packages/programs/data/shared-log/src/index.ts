@@ -1104,7 +1104,6 @@ type PreparedPayloadCommitOnlyResult<T, R extends "u32" | "u64"> = {
 	entry: Entry<T>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendCommit: PreparedLocalAppendCommit<R>;
 };
 
@@ -1623,8 +1622,6 @@ const ADAPTIVE_REBALANCE_MIN_IDLE_AFTER_LOCAL_APPEND_MS = 10_000;
 // raw exchange message size the receive path is tuned for.
 const LIVE_RAW_GOSSIP_MAX_ENTRIES = 256;
 const LIVE_RAW_GOSSIP_MAX_BYTES = 128 * 1024;
-const GID_PEER_HISTORY_CLEANUP_BATCH_SIZE = 256;
-const GID_PEER_HISTORY_CLEANUP_PENDING_CAPACITY = 4096;
 
 type LiveRawGossipBatch = {
 	to: string[];
@@ -2098,7 +2095,6 @@ type TrustedLowerLogNativePreparedCommit = {
 	hashDigestBytes?: Uint8Array;
 	trimmedEntries?: unknown[];
 	trimmedEntryHashes?: string[];
-	trimmedEntryGids?: string[];
 	nativeBlocksDeleted?: boolean;
 	nativeDeleteCleanupToken?: unknown;
 	nativeCommitOwnershipToken?: unknown;
@@ -2111,7 +2107,6 @@ type TrustedLowerLogPreparedAppendResult<T> = {
 	entry: Entry<T>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	change: Change<T>;
 	appendFacts: PreparedAppendFacts;
 };
@@ -2122,7 +2117,6 @@ type TrustedLowerLogCommitOnlyAppendResult<T> = {
 	shallowEntry: ShallowEntry;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendFacts: PreparedAppendFacts;
 	documentTrimmedHeadsProcessed?: boolean;
 	documentPreviousContext?: PreparedLocalAppendCommit<"u32">["documentPreviousContext"];
@@ -2134,7 +2128,6 @@ type TrustedLowerLogCommitOnlyAppendBatchResult<T> = {
 	materializeEntries: Array<() => Entry<T>>;
 	removed: ShallowOrFullEntry<T>[];
 	removedHashes?: string[];
-	removedGids?: string[];
 	appendFacts: PreparedAppendFacts[];
 	documentTrimmedHeadsProcessed?: boolean[];
 	nativeCommittedAppendFinalizer?: TrustedLowerLogNativeCommitFinalizer;
@@ -2430,71 +2423,6 @@ export class SharedLog<
 	private _replicatorJoinEmitted!: Set<string>;
 
 	/* private _totalParticipation!: number; */
-
-	// gid -> set of publicKeyHashes known to hold that gid's entries.
-	//
-	// This is a suppression memo, not a source of truth. A present row lets the
-	// rebalance and repair paths skip re-sending an entry to a peer that already
-	// has it. Every read is `?.has(peer)` guarded, and a MISSING row always
-	// means "assume nothing is known", which produces strictly MORE work --
-	// redundant unchecked delivery in the rebalance loop, redundant queueing in
-	// the repair planner -- and never a wrong prune, a wrong quorum, or data
-	// loss. Losing a row costs bandwidth; keeping a stale row costs a little
-	// memory. That asymmetry is what the rest of this note turns on.
-	//
-	// GROWTH SHAPE. Rows are released by `deleteGidPeerHistory` on the two prune
-	// paths, by `removePeerFromGidPeerHistory` once a gid's last peer drops (the
-	// routine disconnect outcome), by `rebalanceAll({ clearCache: true })`, and
-	// wholesale on close/reset. Trim now carries compact distinct removed-gid
-	// facts beside its hash-only result. After the lower mutation commits, a
-	// coalesced cleanup checks authoritative local-head liveness and drops a row
-	// only when no sibling remains. A gid names a graph, not an entry: an
-	// entry with `meta.next` inherits `min(next.meta.gid)` (see
-	// packages/log/src/entry-v0.ts), so document updates fold into the gid of
-	// the first put and the row count tracks distinct chain roots -- distinct
-	// document ids -- rather than entry count. Insert-only workloads mint a
-	// fresh gid per append and so do grow one row per entry. Merge-shadowed gids
-	// are a separate, smaller source that still needs a fast-path-compatible
-	// post-commit metadata seam. Registering the lower log's `onGidRemoved` hook
-	// here would disable native prepared, commit-only, and batch append paths, so
-	// this bounded slice deliberately addresses trim only.
-	//
-	// WHY TRIM DOES NOT SIMPLY CALL `deleteGidPeerHistory` AS WELL. Both prune
-	// callers delete a whole row from a single entry's gid, and under the
-	// default hash domain that is correct by construction: the coordinate is a
-	// pure function of the gid (replication-domain-hash.ts sha256s
-	// `entry.meta.gid`), so identical gid => identical coordinates => identical
-	// leader set => every local sibling of that gid is prune-eligible in the
-	// same batch. The gid really is finished locally. Trim offers no such
-	// guarantee. It walks oldest-first against a length/bytelength/age bound and
-	// stops the instant the bound is met (packages/log/src/trim.ts); its only
-	// use of gid is memoizing the caller's `canTrim` verdict, never grouping
-	// deletes. So trim routinely removes the OLDEST entry of a gid while newer
-	// siblings -- same gid, same coordinates, still local, still replicated --
-	// remain. Copying the prune call onto trim would therefore delete a LIVE row
-	// on the common path, paying for the freed memory in repeated re-delivery of
-	// entries that are still here. That trade is not worth it.
-	//
-	// Cleanup work is coalesced, checked in bounded batches, and capped at 4096
-	// pending gids. Saturation forgets the overflowing suppression row
-	// immediately. That bounded fallback can cause redundant delivery for a live
-	// sibling, but missing history is deliberately correctness-safe as described
-	// above; it cannot affect ownership, quorum, or retained data.
-	//
-	// Existing, deliberate imprecision: under the time domain the coordinate is
-	// `meta.clock.timestamp.wallTime` (replication-domain-time.ts) and is
-	// gid-independent, so siblings of one gid can carry different leader sets
-	// and prune's whole-row delete is already over-eager there. The cost is the
-	// same bounded extra traffic, never a wrong prune.
-	_gidPeersHistory!: Map<string, Set<string>>;
-	private _gidPeerHistoryCleanupState!: {
-		history: Map<string, Set<string>>;
-		tail: Promise<void>;
-		pending: Set<string>;
-		draining: boolean;
-		highWater: number;
-		wake?: () => void;
-	};
 
 	private _onSubscriptionFn!: (arg: any) => any;
 	private _onUnsubscriptionFn!: (arg: any) => any;
@@ -3763,7 +3691,7 @@ export class SharedLog<
 
 	private async rollbackFailedNativeBackboneTransaction(properties: {
 		committedHashes: string[];
-		trimmedEntries?: Parameters<NativePeerbitBackbone["graph"]["putBatch"]>[0];
+		trimmedHashes?: string[];
 		coordinateEntries?: NativeBackboneCoordinateRollback<R>;
 		documents?: NativeBackboneDocumentRollback[];
 		unmirroredBlockCompensation?: boolean;
@@ -3794,12 +3722,8 @@ export class SharedLog<
 				properties.coordinateEntries,
 			);
 		}
-		if (properties.restoreGraphFromIndex) {
+		if (properties.restoreGraphFromIndex || properties.trimmedHashes?.length) {
 			await this.log.entryIndex.restoreNativeGraphFromIndex();
-		} else {
-			if (properties.trimmedEntries?.length) {
-				backbone.graph.putBatch(properties.trimmedEntries);
-			}
 		}
 		for (const document of properties.documents ?? []) {
 			this.restoreNativeBackboneDocument(document);
@@ -3819,12 +3743,12 @@ export class SharedLog<
 			) {
 				await properties.durableWrapper.rollbackUnmirroredNativeCommits(
 					properties.committedHashes,
-					properties.trimmedEntries?.map((entry) => entry.hash),
+					properties.trimmedHashes,
 				);
 			} else if (properties.durableWrapper?.rollbackFailedNativeCommits) {
 				await properties.durableWrapper.rollbackFailedNativeCommits(
 					properties.committedHashes,
-					properties.trimmedEntries?.map((entry) => entry.hash),
+					properties.trimmedHashes,
 				);
 			} else {
 				await backbone.blocks.rmMany(properties.committedHashes);
@@ -4228,8 +4152,6 @@ export class SharedLog<
 		this._activeReceiveHandlersByPeer = new Map();
 		this._receiveHandlerDrainByPeer = new Map();
 		this._openingSyncCapabilitiesByPeer = new Map();
-		this._gidPeersHistory = new Map();
-		this.resetGidPeerHistoryCleanupState();
 		this._repairRetryTimers = new Set();
 		this._expectedConfirmations = new ExpectedConfirmations();
 		this._reachablePeers = undefined;
@@ -9429,7 +9351,6 @@ export class SharedLog<
 				replicationOwnershipLifecycleController,
 			);
 			await blockAndDrainPeerReceives();
-			this.removePeerFromGidPeerHistory(keyHash);
 			this.cleanupPeerDisconnectTracking(
 				keyHash,
 				replicationOwnershipLifecycleController,
@@ -10662,64 +10583,36 @@ export class SharedLog<
 		}
 	}
 
-	private removePeerFromGidPeerHistory(publicKeyHash: string, gid?: string) {
-		if (gid) {
-			const gidMap = this._gidPeersHistory.get(gid);
-			if (gidMap) {
-				gidMap.delete(publicKeyHash);
-
-				if (gidMap.size === 0) {
-					this._gidPeersHistory.delete(gid);
-				}
-			}
-		} else {
-			for (const key of this._gidPeersHistory.keys()) {
-				this.removePeerFromGidPeerHistory(publicKeyHash, key);
-			}
-		}
-	}
-
-	private deleteGidPeerHistory(gid: string) {
-		this._gidPeersHistory.delete(gid);
-	}
-
-	addPeersToGidPeerHistory(
-		gid: string,
-		publicKeys: Iterable<string>,
-		reset?: boolean,
-	) {
-		let set = this._gidPeersHistory.get(gid);
-		if (!set) {
-			set = new Set();
-			this._gidPeersHistory.set(gid, set);
-		} else {
-			if (reset) {
-				set.clear();
-			}
-		}
-
-		for (const key of publicKeys) {
-			set.add(key);
-		}
-		return set;
-	}
-
 	/** Whether peers can lead entries outside of their ranges if these are strict. */
 	private get includeStrictFullReplica(): boolean {
 		return this._logProperties?.strictFullReplicaFallback !== false;
 	}
 
-	/** Those that should hold every entry. */
-	private async getFullReplicas(): Promise<Set<string>> {
-		if (this.hasCustomFindLeaders()) return new Set();
+	/**
+	 * The peers that should hold every entry, and whether each replicator has a
+	 * range that covers them all, this peer included.
+	 */
+	private async getFullReplicas(): Promise<{
+		peers: Set<string>;
+		allCoverAll: boolean;
+	}> {
+		if (this.hasCustomFindLeaders()) {
+			return { peers: new Set(), allCoverAll: false };
+		}
 		const ranges = await this.getRangeSummaries();
-		const peers = new Set(ranges.map(({ hash }) => hash));
-		return peers.size <= this.replicas.min.getValue(this) &&
-			!ranges.some(({ isStrict }) => isStrict)
-			? peers
-			: new Set(
-					ranges.filter(({ coversAll }) => coversAll).map(({ hash }) => hash),
-				);
+		const replicators = new Set(ranges.map(({ hash }) => hash));
+		const covering = new Set(
+			ranges.filter(({ coversAll }) => coversAll).map(({ hash }) => hash),
+		);
+		const allLead =
+			replicators.size <= this.replicas.min.getValue(this) &&
+			!ranges.some(({ isStrict }) => isStrict);
+		return {
+			peers: allLead ? replicators : covering,
+			allCoverAll:
+				covering.size === replicators.size &&
+				covering.has(this.node.identity.publicKey.hashcode()),
+		};
 	}
 
 	private async getRangeSummaries() {
@@ -11041,7 +10934,7 @@ export class SharedLog<
 					})
 				).map((row) => this.toHeldEntry(row)),
 			heldFor: async (peer, from, to) => {
-				if ((await this.getFullReplicas()).has(peer)) {
+				if ((await this.getFullReplicas()).peers.has(peer)) {
 					const rows = await this._coordinates.rowsByHashNumber(from, to, {
 						shape: keyShape,
 					});
@@ -11281,7 +11174,6 @@ export class SharedLog<
 
 	private async revalidateCheckedPruneGrantLocalLeaders(
 		hashes: string[],
-		prunePeer: string,
 		ownershipLifecycleController: AbortController,
 	) {
 		this.throwIfReplicationOwnershipLifecycleInactive(
@@ -11304,7 +11196,6 @@ export class SharedLog<
 				if (!entry) {
 					continue;
 				}
-				this.removePeerFromGidPeerHistory(prunePeer, entry.gid);
 				nativeItems.push({
 					hash: hashes[index]!,
 					gid: entry.gid,
@@ -11345,7 +11236,6 @@ export class SharedLog<
 			if (!indexedEntry) {
 				continue;
 			}
-			this.removePeerFromGidPeerHistory(prunePeer, indexedEntry.value.meta.gid);
 			const plan = await this.planEntryLeaders(
 				indexedEntry.value,
 				decodeReplicas(indexedEntry.value).getValue(this),
@@ -12393,7 +12283,6 @@ export class SharedLog<
 		entry: Entry<T>;
 		removed: ShallowOrFullEntry<T>[];
 		removedHashes?: string[];
-		removedGids?: string[];
 		appendCommit: PreparedLocalAppendCommit<R>;
 	}> {
 		this.throwIfNativeDurableCommitFailed();
@@ -12468,7 +12357,6 @@ export class SharedLog<
 				entry: result.entry,
 				removed: result.removed,
 				removedHashes: result.removedHashes,
-				removedGids: result.removedGids,
 				appendCommit: nativePreparedCommit,
 			};
 		}
@@ -12515,7 +12403,6 @@ export class SharedLog<
 			entry: result.entry,
 			removed: result.removed,
 			removedHashes: result.removedHashes,
-			removedGids: result.removedGids,
 			appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 				result.appendFacts,
 				nativeAppendPlan,
@@ -12586,7 +12473,6 @@ export class SharedLog<
 			materializeEntry?: () => Entry<T>;
 			removed: ShallowOrFullEntry<T>[];
 			removedHashes?: string[];
-			removedGids?: string[];
 			change?: Change<T>;
 			appendFacts: PreparedAppendFacts;
 		},
@@ -12637,7 +12523,6 @@ export class SharedLog<
 				() => this.materializePreparedAppendResultEntry(result),
 				{
 					removedHashes: result.removedHashes,
-					removedGids: result.removedGids,
 					ownershipLifecycleController,
 				},
 			);
@@ -12974,9 +12859,7 @@ export class SharedLog<
 		let lowerPublicationRollback:
 			| {
 					committedHashes: string[];
-					trimmedEntries?: Parameters<
-						NativePeerbitBackbone["graph"]["putBatch"]
-					>[0];
+					trimmedHashes: string[];
 					coordinateEntries?: NativeBackboneCoordinateRollback<R>;
 					documents?: NativeBackboneDocumentRollback[];
 					durableWrapper?: {
@@ -13031,7 +12914,7 @@ export class SharedLog<
 						lowerPublicationRollback.lowerPublicationStarted;
 					await this.rollbackFailedNativeBackboneTransaction({
 						committedHashes: lowerPublicationRollback.committedHashes,
-						trimmedEntries: lowerPublicationRollback.trimmedEntries,
+						trimmedHashes: lowerPublicationRollback.trimmedHashes,
 						coordinateEntries: lowerPublicationRollback.coordinateEntries,
 						documents: lowerPublicationRollback.documents,
 						durableWrapper: lowerPublicationStarted
@@ -13121,12 +13004,7 @@ export class SharedLog<
 					if (prepared) {
 						const preparedHash = prepared.cid ?? prepared.hash;
 						const preparedNext = prepared.next ?? next;
-						const nativeTrimmedHashes =
-							prepared.trimmedEntryHashes ??
-							(
-								prepared.trimmedEntries as Array<{ hash?: string }> | undefined
-							)?.flatMap((entry) => (entry.hash ? [entry.hash] : [])) ??
-							[];
+						const nativeTrimmedHashes = prepared.trimmedEntryHashes ?? [];
 						const coordinateRollback =
 							this._coordinates.snapshotResidentCoordinateEntries(
 								[
@@ -13138,7 +13016,7 @@ export class SharedLog<
 							);
 						lowerPublicationRollback = {
 							committedHashes: preparedHash ? [preparedHash] : [],
-							trimmedEntries: prepared.trimmedEntries,
+							trimmedHashes: nativeTrimmedHashes,
 							coordinateEntries: coordinateRollback,
 							documents: nativeDocumentRollback
 								? [nativeDocumentRollback]
@@ -13172,7 +13050,7 @@ export class SharedLog<
 							try {
 								await this.rollbackFailedNativeBackboneTransaction({
 									committedHashes: committedCids,
-									trimmedEntries: prepared.trimmedEntries,
+									trimmedHashes: nativeTrimmedHashes,
 									coordinateEntries: coordinateRollback,
 									documents: nativeDocumentRollback
 										? [nativeDocumentRollback]
@@ -13413,7 +13291,6 @@ export class SharedLog<
 						},
 						removed: prepared.removed,
 						removedHashes: prepared.removedHashes,
-						removedGids: prepared.removedGids,
 						appendCommit,
 					};
 				};
@@ -13455,7 +13332,6 @@ export class SharedLog<
 						prepared.materializeEntry,
 						{
 							removedHashes: prepared.removedHashes,
-							removedGids: prepared.removedGids,
 						},
 					);
 				},
@@ -13681,11 +13557,6 @@ export class SharedLog<
 					const nativeTrimmedHashes =
 						backboneAppend.trimmedHashes ??
 						backboneAppend.trimmed.map((entry) => entry.hash);
-					const nativeTrimmedGids =
-						backboneAppend.trimmedGids ??
-						(backboneAppend.trimmed.length > 0
-							? backboneAppend.trimmed.map((entry) => entry.gid)
-							: undefined);
 					const committedHash =
 						backboneAppend.entry.cid ?? backboneAppend.entry.hash;
 					const committedNext = backboneAppend.entry.next ?? next;
@@ -13716,7 +13587,7 @@ export class SharedLog<
 						try {
 							await this.rollbackFailedNativeBackboneTransaction({
 								committedHashes: committedCids,
-								trimmedEntries: backboneAppend?.trimmed,
+								trimmedHashes: nativeTrimmedHashes,
 								coordinateEntries: nativeCoordinateRollback,
 								documents: nativeDocumentRollback
 									? [nativeDocumentRollback]
@@ -13770,9 +13641,6 @@ export class SharedLog<
 							: backboneAppend.trimmed,
 						trimmedEntryHashes: useTrimmedHashesOnly
 							? backboneAppend.trimmedHashes
-							: undefined,
-						trimmedEntryGids: useTrimmedHashesOnly
-							? nativeTrimmedGids
 							: undefined,
 						nativeBlocksDeleted: commitBlocksInBackbone,
 						nativeDeleteCleanupToken,
@@ -13988,7 +13856,6 @@ export class SharedLog<
 							},
 							removed: prepared.removed,
 							removedHashes: prepared.removedHashes,
-							removedGids: prepared.removedGids,
 							appendCommit,
 						};
 					};
@@ -14127,7 +13994,6 @@ export class SharedLog<
 								prepared.materializeEntry,
 								{
 									removedHashes: prepared.removedHashes,
-									removedGids: prepared.removedGids,
 								},
 							);
 						},
@@ -14169,7 +14035,6 @@ export class SharedLog<
 					materializeEntry: () => Entry<T>;
 					removed: ShallowOrFullEntry<T>[];
 					removedHashes?: string[];
-					removedGids?: string[];
 					appendFacts: PreparedAppendFacts;
 			  }
 			| undefined,
@@ -14192,7 +14057,6 @@ export class SharedLog<
 					result.materializeEntry,
 					{
 						removedHashes: result.removedHashes,
-						removedGids: result.removedGids,
 						ownershipLifecycleController,
 					},
 				);
@@ -14222,7 +14086,6 @@ export class SharedLog<
 							},
 							removed: result.removed,
 							removedHashes: result.removedHashes,
-							removedGids: result.removedGids,
 							appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 								result.appendFacts,
 							),
@@ -14236,7 +14099,6 @@ export class SharedLog<
 				},
 				removed: result.removed,
 				removedHashes: result.removedHashes,
-				removedGids: result.removedGids,
 				appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 					result.appendFacts,
 				),
@@ -14257,7 +14119,6 @@ export class SharedLog<
 			materializeEntry: () => Entry<T>;
 			removed: ShallowOrFullEntry<T>[];
 			removedHashes?: string[];
-			removedGids?: string[];
 			appendFacts: PreparedAppendFacts;
 		},
 		options: SharedAppendOptions<T> | undefined,
@@ -14279,7 +14140,6 @@ export class SharedLog<
 				},
 				removed: result.removed,
 				removedHashes: result.removedHashes,
-				removedGids: result.removedGids,
 				appendCommit: nativePreparedCommit,
 			};
 		}
@@ -14294,7 +14154,6 @@ export class SharedLog<
 					result.materializeEntry,
 					{
 						removedHashes: result.removedHashes,
-						removedGids: result.removedGids,
 						ownershipLifecycleController,
 					},
 				);
@@ -14338,7 +14197,6 @@ export class SharedLog<
 			},
 			removed: result.removed,
 			removedHashes: result.removedHashes,
-			removedGids: result.removedGids,
 			appendCommit: this.createPreparedLocalAppendCommitFromFacts(
 				result.appendFacts,
 				nativeAppendPlan,
@@ -14613,9 +14471,7 @@ export class SharedLog<
 						try {
 							await this.rollbackFailedNativeBackboneTransaction({
 								committedHashes: committedCids,
-								trimmedEntries: committedAppends.flatMap(
-									(append) => append.trimmed,
-								),
+								trimmedHashes: nativeTrimmedHashes,
 								coordinateEntries: batchCoordinateRollback,
 								documents: batchDocumentRollbacks,
 								durableWrapper,
@@ -14667,11 +14523,6 @@ export class SharedLog<
 						nativeIndexMutationLockOwner:
 							nativeStrictTransaction?.lowerHashMutationLockOwner,
 						trimmedEntryHashes: append.trimmedHashes,
-						trimmedEntryGids:
-							append.trimmedGids ??
-							(append.trimmed.length > 0
-								? append.trimmed.map((entry) => entry.gid)
-								: undefined),
 						nativeBlocksDeleted: true,
 						nativeDeleteCleanupToken,
 						documentTrimmedHeadsProcessed: append.documentTrimmedHeadsProcessed,
@@ -15024,14 +14875,7 @@ export class SharedLog<
 								facts,
 								[],
 								appended.materializeEntries[i]!,
-								{
-									removedHashes: plannedCoordinateDeleteHashes,
-									removedGids:
-										backboneAppend.trimmedGids ??
-										(backboneAppend.trimmed.length > 0
-											? backboneAppend.trimmed.map((entry) => entry.gid)
-											: undefined),
-								},
+								{ removedHashes: plannedCoordinateDeleteHashes },
 							);
 							committedHashes?.push(facts.hash);
 							const appendCommit =
@@ -17440,8 +17284,6 @@ export class SharedLog<
 				],
 			})) > 0;
 
-		this._gidPeersHistory = new Map();
-		this.resetGidPeerHistoryCleanupState();
 		const replicationChangeOwnershipLifecycleController =
 			this.captureReplicationOwnershipLifecycle();
 		let replicationChangeDebounceFn!: typeof this.replicationChangeDebounceFn;
@@ -19354,9 +19196,6 @@ export class SharedLog<
 		const deferredCoordinateDeleteHashes = change.removed.map(
 			(removed) => removed.hash,
 		);
-		this.scheduleDeadGidPeerHistoryReclaim(
-			change.removed.map((removed) => removed.meta.gid),
-		);
 		// The caller persists these deletes together with its coordinate write,
 		// under one mutation owner. Do not change resident/native state early.
 		return deferredCoordinateDeleteHashes;
@@ -19379,7 +19218,6 @@ export class SharedLog<
 		materializeEntry: () => Entry<T>,
 		options?: {
 			removedHashes?: string[];
-			removedGids?: string[];
 			ownershipLifecycleController?: AbortController;
 		},
 	): string[] | undefined {
@@ -19399,11 +19237,6 @@ export class SharedLog<
 		const deferredCoordinateDeleteHashes = removedHashes
 			? normalizedHashValues(removedHashes)
 			: removed.map((entry) => entry.hash);
-		this.scheduleDeadGidPeerHistoryReclaim(
-			removed.length > 0
-				? removed.map((entry) => entry.meta.gid)
-				: options?.removedGids,
-		);
 		// Physical and resident deletion belongs to the caller's owned persistence.
 		return deferredCoordinateDeleteHashes;
 	}
@@ -19432,130 +19265,7 @@ export class SharedLog<
 				);
 			}
 		}
-		this.scheduleDeadGidPeerHistoryReclaim(
-			removedEntries.map((removed) => removed.meta.gid),
-		);
 		return undefined;
-	}
-
-	private async reclaimDeadGidPeerHistory(
-		gids: Iterable<string> | undefined,
-		history = this._gidPeersHistory,
-	): Promise<void> {
-		if (!gids) return;
-		const candidates = [...new Set(gids)].filter(
-			(gid) => history === this._gidPeersHistory && !!gid && history.has(gid),
-		);
-		if (candidates.length === 0) return;
-		const hasHeads = await this.hasAnyHeadForGidSets(
-			candidates.map((gid) => [gid]),
-		);
-		if (history !== this._gidPeersHistory) return;
-		for (let index = 0; index < candidates.length; index++) {
-			const gid = candidates[index]!;
-			if (!hasHeads[index] && history.has(gid)) {
-				this.deleteGidPeerHistory(gid);
-			}
-		}
-	}
-
-	private resetGidPeerHistoryCleanupState(): void {
-		this._gidPeerHistoryCleanupState = {
-			history: this._gidPeersHistory,
-			tail: Promise.resolve(),
-			pending: new Set(),
-			draining: false,
-			highWater: 0,
-		};
-	}
-
-	private scheduleDeadGidPeerHistoryReclaim(
-		gids: Iterable<string> | undefined,
-	): void {
-		if (!gids) return;
-		const state = this._gidPeerHistoryCleanupState;
-		const history = state.history;
-		for (const gid of gids) {
-			if (!gid || !history.has(gid)) continue;
-			if (state.pending.has(gid)) continue;
-			if (state.pending.size >= GID_PEER_HISTORY_CLEANUP_PENDING_CAPACITY) {
-				// History is only a suppression memo. Under sustained synchronous
-				// production, forgetting an overflow row is the bounded, safe fallback:
-				// it can cause redundant delivery but cannot affect ownership or data.
-				this.deleteGidPeerHistory(gid);
-				continue;
-			}
-			state.pending.add(gid);
-		}
-		state.highWater = Math.max(state.highWater, state.pending.size);
-		if (state.pending.size === 0) return;
-		// A macrotask gate lets sequential awaited appends coalesce; a Promise
-		// microtask runs before the caller can enqueue the next trimmed gid. The
-		// fixed early-wake threshold also amortizes latest-only (retain=1) logs,
-		// while the separate pending cap remains the absolute memory bound.
-		const wakeThreshold = GID_PEER_HISTORY_CLEANUP_BATCH_SIZE;
-		if (state.draining) {
-			if (state.pending.size >= wakeThreshold) state.wake?.();
-			return;
-		}
-		state.draining = true;
-		let wake!: () => void;
-		const batchReady = new Promise<void>((resolve) => {
-			let settled = false;
-			let cancel = () => {};
-			wake = () => {
-				if (settled) return;
-				settled = true;
-				cancel();
-				if (state.wake === wake) state.wake = undefined;
-				resolve();
-			};
-			state.wake = wake;
-			if (typeof setImmediate === "function") {
-				const handle = setImmediate(wake);
-				cancel = () => clearImmediate(handle);
-			} else {
-				const handle = setTimeout(wake, 0);
-				cancel = () => clearTimeout(handle);
-			}
-		});
-		if (state.pending.size >= wakeThreshold) wake();
-		const drain = state.tail
-			.then(async () => {
-				await batchReady;
-				while (history === this._gidPeersHistory) {
-					const batch = [...state.pending].slice(
-						0,
-						GID_PEER_HISTORY_CLEANUP_BATCH_SIZE,
-					);
-					if (batch.length === 0) break;
-					for (const gid of batch) state.pending.delete(gid);
-					try {
-						await this.reclaimDeadGidPeerHistory(batch, history);
-					} catch (error) {
-						warn(`Failed to reclaim gid peer history: ${String(error)}`);
-						if (history === this._gidPeersHistory) {
-							for (const gid of batch) this.deleteGidPeerHistory(gid);
-						}
-					}
-				}
-			})
-			.catch((error) => {
-				warn(`Failed to reclaim gid peer history: ${String(error)}`);
-			});
-		state.tail = drain.finally(() => {
-			state.draining = false;
-			if (history !== this._gidPeersHistory) {
-				state.pending.clear();
-			}
-			if (
-				history === this._gidPeersHistory &&
-				state.pending.size > 0 &&
-				state === this._gidPeerHistoryCleanupState
-			) {
-				this.scheduleDeadGidPeerHistoryReclaim([]);
-			}
-		});
 	}
 
 	private receiveSignatureVerificationResult(
@@ -20223,7 +19933,6 @@ export class SharedLog<
 			this._activeReceiveHandlersByPeer?.clear();
 			this._receiveHandlerDrainByPeer?.clear();
 			this._openingSyncCapabilitiesByPeer?.clear();
-			this._gidPeersHistory?.clear();
 			this._peerSyncCapabilities?.clear();
 			this._peerSyncCapabilitySessions?.clear();
 			this._peerSyncCapabilityTimestamps?.clear();
@@ -21904,7 +21613,6 @@ export class SharedLog<
 						(!this.keep || canUseAllKeptNativeJoinPlan);
 					if (canUseNativeSynchronousJoinPlan) {
 						usedNativeSynchronousJoinPlan = true;
-						const contextFromHashes = [contextFromHash];
 						if (canUseAllKeptNativeJoinPlan) {
 							usedNativeAllKeptJoinPlan = true;
 							const toMerge: EntryWithRefs<any>[] = [];
@@ -21918,9 +21626,6 @@ export class SharedLog<
 									group.isLeader !== true &&
 									isRepairHint &&
 									(group.fromIsLeader ?? false);
-								if (group.fromIsLeader) {
-									this.addPeersToGidPeerHistory(group.gid, contextFromHashes);
-								}
 								for (const entry of group.entries) {
 									const hash = getExchangeHeadHash(entry);
 									cleanupHashes.push(hash);
@@ -21975,9 +21680,6 @@ export class SharedLog<
 										toMerge.push(entry);
 										toPersist.push(getReceiveHeadShallowOrEntry(entry));
 									}
-									if (fromIsLeader) {
-										this.addPeersToGidPeerHistory(group.gid, [contextFromHash]);
-									}
 									if (
 										group.maxReplicasFromNewEntries < group.maxReplicasFromHead
 									) {
@@ -22001,7 +21703,6 @@ export class SharedLog<
 							groupIndex++
 						) {
 							const {
-								gid,
 								entries,
 								latestEntry,
 								maxReplicasFromHead,
@@ -22103,9 +21804,6 @@ export class SharedLog<
 										}
 										this._checkedPrune.removeRequestSent(hash);
 										this._checkedPrune.clearConfirmedReplicators(hash);
-									}
-									if (fromIsLeader) {
-										this.addPeersToGidPeerHistory(gid, [contextFromHash]);
 									}
 
 									if (maxReplicasFromNewEntries < maxReplicasFromHead) {
@@ -23527,9 +23225,6 @@ export class SharedLog<
 					) {
 						return;
 					}
-					for (const requester of requesting.keys()) {
-						this.removePeerFromGidPeerHistory(requester, entry.meta.gid);
-					}
 					await Promise.all(
 						[...requesting].map(([requester, requestId]) =>
 							this.admitAndSendCheckedPruneGrants(requester, [
@@ -23811,7 +23506,7 @@ export class SharedLog<
 					changedRanges &&
 					// onReplicationChange offers to others what they lead now.
 					(this._coordinates.canUseBackboneOnlyCoordinatePersistence() ||
-						(await this.getFullReplicas()).has(fromHash))
+						(await this.getFullReplicas()).peers.has(fromHash))
 				) {
 					this._repair?.compare(fromHash);
 				}
@@ -24051,30 +23746,10 @@ export class SharedLog<
 			options?.replicate &&
 			typeof options.replicate !== "boolean" &&
 			options.replicate.assumeSynced;
-		const seedAssumeSyncedPeerHistory = async (entry: Entry<T>) => {
-			throwIfInactive();
-			if (!assumeSynced) {
-				return;
-			}
-
-			const minReplicas = decodeReplicas(entry).getValue(this);
-			const { leaders } = await this.planEntryLeaders(
-				entry,
-				minReplicas,
-				{
-					roleAge: 0,
-					persist: false,
-				},
-				ownershipLifecycleController,
-			);
-
-			throwIfInactive();
-			this.addPeersToGidPeerHistory(entry.meta.gid, leaders.keys());
-		};
 		const persistCoordinate = async (entry: Entry<T>) => {
 			throwIfInactive();
 			const minReplicas = decodeReplicas(entry).getValue(this);
-			const { leaders } = await this.planEntryLeaders(
+			await this.planEntryLeaders(
 				entry,
 				minReplicas,
 				{
@@ -24082,12 +23757,7 @@ export class SharedLog<
 				},
 				ownershipLifecycleController,
 			);
-
 			throwIfInactive();
-			if (assumeSynced) {
-				// make sure we dont start to initate syncing process outwards for this entry
-				this.addPeersToGidPeerHistory(entry.meta.gid, leaders.keys());
-			}
 		};
 		let entriesToPersist: Entry<T>[] = [];
 		let joinOptions = {
@@ -24130,10 +23800,6 @@ export class SharedLog<
 				// replication ranges settle.
 				this._assumeSyncedRepairSuppressedUntil =
 					Date.now() + ASSUME_SYNCED_REPAIR_SUPPRESSION_MS;
-				for (const entry of entriesToReplicate) {
-					await seedAssumeSyncedPeerHistory(entry);
-					throwIfInactive();
-				}
 			}
 
 			throwIfInactive();
@@ -27950,17 +27616,12 @@ export class SharedLog<
 				this.throwIfReplicationOwnershipLifecycleInactive(
 					ownershipLifecycleController,
 				);
-				const allConfirmed = this._nativeBackbone.planRequestPruneAllConfirmed(
-					hashes,
-					{
-						...this.createNativeLeaderOptions(context),
-						omitGids: this._gidPeersHistory.size === 0,
-					},
-				);
-				if (allConfirmed) {
-					for (const gid of allConfirmed.gids) {
-						this.removePeerFromGidPeerHistory(to, gid);
-					}
+				if (
+					this._nativeBackbone.leadsAll(
+						hashes,
+						this.createNativeLeaderOptions(context),
+					)
+				) {
 					presentHashes = hashes;
 					localLeaderHashes = new Set(hashes);
 				}
@@ -27974,7 +27635,6 @@ export class SharedLog<
 				);
 				localLeaderHashes = await this.revalidateCheckedPruneGrantLocalLeaders(
 					presentHashes,
-					to,
 					ownershipLifecycleController,
 				);
 			}
@@ -28155,7 +27815,6 @@ export class SharedLog<
 				this.throwIfReplicationOwnershipLifecycleInactive(
 					ownershipLifecycleController,
 				);
-				this.deleteGidPeerHistory(x.entry.meta.gid);
 				this._checkedPrune.removeRequestSent(x.entry.hash);
 				this._checkedPrune.clearConfirmedReplicators(x.entry.hash);
 				return this.trackAdmittedPruneRemove(
@@ -28367,7 +28026,6 @@ export class SharedLog<
 											return false;
 										}
 
-										this.deleteGidPeerHistory(entry.meta.gid);
 										throwIfCheckedPruneLifecycleInactive();
 										if (
 											!checkedPruneCoordinator.markRemoving(entry.hash, pending)
@@ -28707,12 +28365,7 @@ export class SharedLog<
 		return nonPrunable;
 	}
 
-	async rebalanceAll(options?: { clearCache?: boolean }) {
-		if (options?.clearCache) {
-			this._gidPeersHistory = new Map();
-			this.resetGidPeerHistoryCleanupState();
-		}
-
+	async rebalanceAll() {
 		for (const peer of await this.getReplicators()) {
 			if (peer !== this.node.identity.publicKey.hashcode()) {
 				this._repair?.compare(peer);
@@ -28766,25 +28419,27 @@ export class SharedLog<
 			return false;
 		}
 
-		// On removed ranges (peer leaves / shrink), gid-level history can hide
-		// per-entry gaps. Offer reassigned entries to every peer that leads them.
 		const forceFreshDelivery = changes.some(
 			(change) => change.type === "removed",
 		);
-		const gidPeersHistorySnapshot = new Map<string, Set<string> | undefined>();
 		const changed = false;
 		const hasSelfRangeRemoval = changes.some(
 			(change) =>
 				change.range.hash === selfHash &&
 				(change.type === "removed" || change.type === "replaced"),
 		);
+		const replicators = await this.getReplicators();
+		for (const { range } of changes) {
+			if (!replicators.has(range.hash)) this._repair?.stop(range.hash);
+		}
 		// Peers that should hold every entry are not offered those that are scanned
 		// below. But whoever left could have been sending entries to them.
-		let comparedPeers = await this.getFullReplicas();
+		const fullReplicas = await this.getFullReplicas();
+		let comparedPeers = fullReplicas.peers;
 		let compare = forceFreshDelivery;
 		if (this._coordinates.canUseBackboneOnlyCoordinatePersistence()) {
 			// The index that is scanned does not have the entries.
-			comparedPeers = await this.getReplicators();
+			comparedPeers = replicators;
 			compare = changes.some((change) => change.type !== "added");
 		}
 		comparedPeers.delete(selfHash);
@@ -28809,7 +28464,13 @@ export class SharedLog<
 				}
 			: undefined;
 		try {
-			if (changes.length > 0) {
+			if (fullReplicas.allCoverAll) {
+				// Every peer leads every entry, so none has to be moved or removed.
+				for (const hash of this._checkedPrune.hashes()) {
+					throwIfOwnershipLifecycleInactive();
+					await this.cancelCheckedPruneForLocalLeader(hash);
+				}
+			} else if (changes.length > 0) {
 				for await (const entryReplicated of toRebalance<R>(
 					changes,
 					this.entryCoordinatesIndex,
@@ -28819,15 +28480,6 @@ export class SharedLog<
 					if (profileCounts) profileCounts.examinedEntries += 1;
 					if (!isOwnershipLifecycleCurrent()) {
 						break;
-					}
-
-					let oldPeersSet: Set<string> | undefined;
-					const gid = entryReplicated.gid;
-					oldPeersSet = gidPeersHistorySnapshot.get(gid);
-					if (!gidPeersHistorySnapshot.has(gid)) {
-						const existing = this._gidPeersHistory.get(gid);
-						oldPeersSet = existing ? new Set(existing) : undefined;
-						gidPeersHistorySnapshot.set(gid, oldPeersSet);
 					}
 
 					const currentPeers = await this.findLeaders(
@@ -28860,29 +28512,23 @@ export class SharedLog<
 					}
 
 					for (const peer of currentPeers.keys()) {
-						if (
-							peer !== selfHash &&
-							!comparedPeers.has(peer) &&
-							(forceFreshDelivery || !oldPeersSet?.has(peer))
-						) {
+						if (peer !== selfHash && !comparedPeers.has(peer)) {
 							this._repair?.offer(peer, [this.toHeldEntry(entryReplicated)]);
 							if (profileCounts) profileCounts.repairCandidates += 1;
 						}
 					}
 
-					if (oldPeersSet) {
-						for (const oldPeer of oldPeersSet) {
-							if (!currentPeers.has(oldPeer)) {
-								this._checkedPrune.removeRequestSent(
-									entryReplicated.hash,
-									oldPeer,
-								);
-								this._repair?.withdraw(oldPeer, entryReplicated.hash);
-							}
+					this._repair?.withdraw(
+						entryReplicated.hash,
+						(peer) => !currentPeers.has(peer),
+					);
+					for (const peer of this._checkedPrune.getContactedReplicators(
+						entryReplicated.hash,
+					) ?? []) {
+						if (!currentPeers.has(peer)) {
+							this._checkedPrune.removeRequestSent(entryReplicated.hash, peer);
 						}
 					}
-
-					this.addPeersToGidPeerHistory(gid, currentPeers.keys(), true);
 
 					if (!currentPeers.has(selfHash)) {
 						throwIfOwnershipLifecycleInactive();
@@ -28931,7 +28577,7 @@ export class SharedLog<
 							change.type === "replaced",
 					));
 
-			if (shouldRunLocalPruneScan) {
+			if (shouldRunLocalPruneScan && !fullReplicas.allCoverAll) {
 				if (profileCounts) profileCounts.pruneScan = true;
 				throwIfOwnershipLifecycleInactive();
 				// Adaptive range changes and fixed zero-width updates can make already-indexed

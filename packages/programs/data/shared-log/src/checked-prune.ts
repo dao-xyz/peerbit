@@ -472,6 +472,11 @@ export class CheckedPruneCoordinator<T, R extends "u32" | "u64"> {
 		return this.responseReplicatorSet.get(hash);
 	}
 
+	/** The entries that are about to be removed, or were tried to be. */
+	hashes(): string[] {
+		return [...this.sessions.keys()];
+	}
+
 	getContactedReplicators(hash: string) {
 		return this.requestIPruneSent.get(hash);
 	}

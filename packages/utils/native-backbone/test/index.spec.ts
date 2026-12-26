@@ -64,16 +64,6 @@ const prepareGraphCommit = (
 	return prepared;
 };
 
-const hideGraphCapability = (
-	backbone: NativeBackboneTestInstance,
-	name: string,
-): void => {
-	const native = (
-		backbone.graph as unknown as { native: Record<string, unknown> }
-	).native;
-	Object.defineProperty(native, name, { value: undefined });
-};
-
 const concatBytes = (chunks: Uint8Array[]) => {
 	const total = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
 	const out = new Uint8Array(total);
@@ -1174,13 +1164,11 @@ describe("native peerbit backbone", () => {
 		expect(first.entry.bytes).equal(undefined);
 		expect(first.entry.next).to.deep.equal([]);
 		expect(first.entry.hashDigestBytes).equal(undefined);
-		expect(first.trimmedGids).equal(undefined);
 		expect(first.documentTrimmedHeadsProcessed).equal(undefined);
 		expect(second.entry.bytes).equal(undefined);
 		expect(second.entry.next).to.deep.equal([]);
 		expect(second.trimmed).to.deep.equal([]);
 		expect(second.trimmedHashes).to.deep.equal([first.entry.hash]);
-		expect(second.trimmedGids).to.deep.equal(["gid-doc-index-compact"]);
 		expect(second.documentTrimmedHeadsProcessed).equal(true);
 		expect(backbone.hasLogEntry(first.entry.hash)).equal(false);
 		expect(backbone.hasBlock(first.entry.hash)).equal(false);
@@ -1195,7 +1183,7 @@ describe("native peerbit backbone", () => {
 		).to.equal("doc-compact-2");
 	});
 
-	it("keeps multi-victim inline trim hashes and gids in parallel order", async () => {
+	it("returns the hashes of several trimmed entries in order", async () => {
 		const backbone = await createNativePeerbitBackbone({
 			clockId: publicKey,
 			privateKey,
@@ -1238,10 +1226,6 @@ describe("native peerbit backbone", () => {
 			firstVictim.hash,
 			secondVictim.hash,
 		]);
-		expect(updated.trimmedEntryGids).to.deep.equal([
-			"gid-inline-victim-a",
-			"gid-inline-victim-b",
-		]);
 		expect(updated.documentTrimmedHeadsProcessed).to.equal(true);
 		expect(backbone.documentValueBytes("doc-inline-victim-a")).to.equal(
 			undefined,
@@ -1252,7 +1236,7 @@ describe("native peerbit backbone", () => {
 		expect(backbone.documentValueBytes("doc-inline-appended")).to.exist;
 	});
 
-	it("returns the victim gid from cached plain-payload document trim refs", async () => {
+	it("returns the hash of a trimmed entry from a cached projection", async () => {
 		const backbone = await createNativePeerbitBackbone({
 			clockId: publicKey,
 			privateKey,
@@ -1288,7 +1272,6 @@ describe("native peerbit backbone", () => {
 		});
 
 		expect(updated.trimmedEntryHashes).to.deep.equal([victim.hash]);
-		expect(updated.trimmedEntryGids).to.deep.equal(["gid-cached-victim"]);
 		expect(updated.documentTrimmedHeadsProcessed).to.equal(true);
 		expect(backbone.documentValueBytes("doc-cached-victim")).to.equal(
 			undefined,
@@ -1296,63 +1279,7 @@ describe("native peerbit backbone", () => {
 		expect(backbone.documentValueBytes("doc-cached-appended")).to.exist;
 	});
 
-	it("returns the victim gid from cached document trim refs without plain-payload support", async () => {
-		const backbone = await createNativePeerbitBackbone({
-			clockId: publicKey,
-			privateKey,
-			publicKey,
-		});
-		configureContextDocumentIndex(backbone);
-		hideGraphCapability(
-			backbone,
-			"prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs_plain_put_payload",
-		);
-		hideGraphCapability(
-			backbone,
-			"prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes_plain_put_payload",
-		);
-
-		const victim = prepareGraphCommit(backbone, {
-			wallTime: 25n,
-			gid: "gid-cached-standard-victim",
-			payloadData: new Uint8Array([1]),
-			documentIndex: {
-				key: "doc-cached-standard-victim",
-				valuePrefixBytes: new Uint8Array(0),
-			},
-		});
-		const updated = prepareGraphCommit(backbone, {
-			wallTime: 26n,
-			gid: "gid-cached-standard-appended",
-			payloadData: new Uint8Array([2]),
-			trimLengthTo: 1,
-			resolveTrimmedEntries: false,
-			documentIndex: {
-				key: "doc-cached-standard-appended",
-				deleteTrimmedHeads: true,
-				projection: {
-					encodedDocument: encodedDocumentWithIdScoreAndBytes(
-						"cached-standard",
-						26,
-					),
-					plan: contextOnlyProjectionPlan,
-				},
-			},
-		});
-
-		expect(updated.trimmedEntryHashes).to.deep.equal([victim.hash]);
-		expect(updated.trimmedEntryGids).to.deep.equal([
-			"gid-cached-standard-victim",
-		]);
-		expect(updated.documentTrimmedHeadsProcessed).to.equal(true);
-		expect(backbone.documentValueBytes("doc-cached-standard-victim")).to.equal(
-			undefined,
-		);
-		expect(backbone.documentValueBytes("doc-cached-standard-appended")).to
-			.exist;
-	});
-
-	it("returns an unrelated victim gid while preserving latest document context", async () => {
+	it("returns the hash of a trimmed entry and the latest document context", async () => {
 		const backbone = await createNativePeerbitBackbone({
 			clockId: publicKey,
 			privateKey,
@@ -1394,7 +1321,6 @@ describe("native peerbit backbone", () => {
 
 		expect(updated.next).to.deep.equal([previous.hash]);
 		expect(updated.trimmedEntryHashes).to.deep.equal([victim.hash]);
-		expect(updated.trimmedEntryGids).to.deep.equal(["gid-latest-victim"]);
 		expect(updated.documentPreviousContext?.head).to.equal(previous.hash);
 		expect(updated.documentTrimmedHeadsProcessed).to.equal(true);
 		expect(backbone.documentValueBytes("doc-latest-victim")).to.equal(
@@ -1403,7 +1329,7 @@ describe("native peerbit backbone", () => {
 		expect(backbone.documentValueBytes("doc-latest-target")).to.exist;
 	});
 
-	it("returns an unrelated victim gid from cached latest-context trim refs", async () => {
+	it("returns the hash of a trimmed entry and the latest context from a cached projection", async () => {
 		const backbone = await createNativePeerbitBackbone({
 			clockId: publicKey,
 			privateKey,
@@ -1451,147 +1377,12 @@ describe("native peerbit backbone", () => {
 
 		expect(updated.next).to.deep.equal([previous.hash]);
 		expect(updated.trimmedEntryHashes).to.deep.equal([victim.hash]);
-		expect(updated.trimmedEntryGids).to.deep.equal([
-			"gid-latest-cached-victim",
-		]);
 		expect(updated.documentPreviousContext?.head).to.equal(previous.hash);
 		expect(updated.documentTrimmedHeadsProcessed).to.equal(true);
 		expect(backbone.documentValueBytes("doc-latest-cached-victim")).to.equal(
 			undefined,
 		);
 		expect(backbone.documentValueBytes("doc-latest-cached-target")).to.exist;
-	});
-
-	it("preserves all five legacy hash-only document trim fallbacks", async () => {
-		const cases = [
-			{
-				name: "inline",
-				cached: false,
-				latest: false,
-				plainPutPayload: false,
-				hide: [
-					"prepare_plain_entry_commit_no_next_facts_document_index_compact_trim_refs",
-				],
-			},
-			{
-				name: "cached-plain-payload",
-				cached: true,
-				latest: false,
-				plainPutPayload: true,
-				hide: [
-					"prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs_plain_put_payload",
-				],
-			},
-			{
-				name: "cached-standard",
-				cached: true,
-				latest: false,
-				plainPutPayload: false,
-				hide: [
-					"prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs_plain_put_payload",
-					"prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_hashes_plain_put_payload",
-					"prepare_plain_entry_commit_no_next_facts_document_index_cached_plan_compact_trim_refs",
-				],
-			},
-			{
-				name: "latest-inline",
-				cached: false,
-				latest: true,
-				plainPutPayload: false,
-				hide: [
-					"prepare_plain_entry_commit_latest_facts_document_index_trim_refs",
-				],
-			},
-			{
-				name: "latest-cached",
-				cached: true,
-				latest: true,
-				plainPutPayload: false,
-				hide: [
-					"prepare_plain_entry_commit_latest_facts_document_index_cached_plan_trim_refs",
-				],
-			},
-		] as const;
-
-		for (const [index, testCase] of cases.entries()) {
-			const backbone = await createNativePeerbitBackbone({
-				clockId: publicKey,
-				privateKey,
-				publicKey,
-			});
-			configureContextDocumentIndex(backbone);
-			for (const capability of testCase.hide) {
-				hideGraphCapability(backbone, capability);
-			}
-
-			const prefix = `legacy-${testCase.name}`;
-			const wallTime = BigInt(100 + index * 10);
-			const victim = prepareGraphCommit(backbone, {
-				wallTime,
-				gid: `gid-${prefix}-victim`,
-				payloadData: new Uint8Array([1]),
-				documentIndex: {
-					key: `doc-${prefix}-victim`,
-					valuePrefixBytes: new Uint8Array(0),
-				},
-			});
-			const targetKey = `doc-${prefix}-${
-				testCase.latest ? "target" : "appended"
-			}`;
-			const previous = testCase.latest
-				? prepareGraphCommit(backbone, {
-						wallTime: wallTime + 1n,
-						gid: `gid-${prefix}-target`,
-						payloadData: new Uint8Array([2]),
-						documentIndex: {
-							key: targetKey,
-							valuePrefixBytes: new Uint8Array(0),
-						},
-					})
-				: undefined;
-			const updated = prepareGraphCommit(backbone, {
-				wallTime: wallTime + (testCase.latest ? 2n : 1n),
-				gid: `gid-${prefix}-fallback`,
-				payloadData: testCase.plainPutPayload
-					? plainPutPayload(encodedDocumentWithIdScoreAndBytes(prefix, index))
-					: new Uint8Array([3]),
-				trimLengthTo: testCase.latest ? 2 : 1,
-				resolveTrimmedEntries: false,
-				documentIndex: {
-					key: targetKey,
-					valuePrefixBytes: testCase.cached ? undefined : new Uint8Array(0),
-					deleteTrimmedHeads: true,
-					useLatestContext: testCase.latest,
-					projection: testCase.cached
-						? {
-								encodedDocument: testCase.plainPutPayload
-									? new Uint8Array(0)
-									: encodedDocumentWithIdScoreAndBytes(prefix, index),
-								plan: contextOnlyProjectionPlan,
-							}
-						: undefined,
-				},
-			});
-
-			expect(updated.trimmedEntryHashes, testCase.name).to.deep.equal([
-				victim.hash,
-			]);
-			expect(updated.trimmedEntryGids, testCase.name).to.equal(undefined);
-			expect(updated.documentTrimmedHeadsProcessed, testCase.name).to.equal(
-				true,
-			);
-			expect(
-				backbone.documentValueBytes(`doc-${prefix}-victim`),
-				testCase.name,
-			).to.equal(undefined);
-			expect(backbone.documentValueBytes(targetKey), testCase.name).to.exist;
-			if (previous) {
-				expect(updated.next, testCase.name).to.deep.equal([previous.hash]);
-				expect(updated.documentPreviousContext?.head, testCase.name).to.equal(
-					previous.hash,
-				);
-			}
-		}
 	});
 
 	it("batches compact committed no-next document index transactions", async () => {
@@ -1639,10 +1430,6 @@ describe("native peerbit backbone", () => {
 			undefined,
 		]);
 		expect(results?.map((result) => result.entry.next)).to.deep.equal([[], []]);
-		expect(results?.map((result) => result.trimmedGids)).to.deep.equal([
-			undefined,
-			undefined,
-		]);
 		expect(
 			results?.map((result) => result.documentTrimmedHeadsProcessed),
 		).to.deep.equal([undefined, undefined]);
@@ -3417,7 +3204,6 @@ describe("native peerbit backbone", () => {
 		expect(second.trimmed.map((entry) => entry.hash)).to.deep.equal([
 			first.entry.hash,
 		]);
-		expect(second.trimmedGids).to.deep.equal(["gid-storage-committed"]);
 		expect(second.trimmed[0]?.gid).equal("gid-storage-committed");
 		expect(second.trimmed[0]?.next).to.deep.equal([]);
 		expect(second.trimmed[0]?.type).equal(0);
@@ -3464,7 +3250,6 @@ describe("native peerbit backbone", () => {
 		expect(second.trimmed.map((entry) => entry.hash)).to.deep.equal([
 			first.entry.hash,
 		]);
-		expect(second.trimmedGids).to.deep.equal(["gid-storage-committed-no-next"]);
 		expect(second.trimmed[0]?.gid).equal("gid-storage-committed-no-next");
 		expect(second.trimmed[0]?.next).to.deep.equal([]);
 		expect(second.trimmed[0]?.type).equal(0);
@@ -3560,15 +3345,12 @@ describe("native peerbit backbone", () => {
 				replicas: 1,
 				selfHash: "peer-a",
 			});
-		const plan = (hashes: string[], omitGids?: boolean) =>
-			backbone.planRequestPruneAllConfirmed(hashes, {
+		const leadsAll = (hashes: string[]) =>
+			backbone.leadsAll(hashes, {
 				selfHash: "peer-a",
 				selfReplicating: true,
-				omitGids,
 			});
-		for (const omitGids of [false, true]) {
-			expect(plan([entry.hash], omitGids)).to.be.undefined;
-		}
+		expect(leadsAll([entry.hash])).to.be.false;
 		backbone.putRange({
 			id: "range-a",
 			hash: "peer-a",
@@ -3580,11 +3362,8 @@ describe("native peerbit backbone", () => {
 			width: max,
 			mode: 0,
 		});
-		expect(plan([entry.hash])).to.deep.equal({ gids: ["gid"] });
-		expect(plan([entry.hash], true)).to.deep.equal({ gids: [] });
-		for (const omitGids of [false, true]) {
-			expect(plan([entry.hash, "missing"], omitGids)).to.be.undefined;
-		}
+		expect(leadsAll([entry.hash])).to.be.true;
+		expect(leadsAll([entry.hash, "missing"])).to.be.false;
 	});
 
 	it("exposes committed no-next storage append loop counters", async () => {
@@ -3649,7 +3428,6 @@ describe("native peerbit backbone", () => {
 		);
 
 		expect(second.trimmedHashes).to.deep.equal([first.entry.hash]);
-		expect(second.trimmedGids).to.deep.equal(["gid-storage-compact-trim-old"]);
 		expect(second.trimmed).to.deep.equal([]);
 		expect(backbone.hasLogEntry(first.entry.hash)).equal(false);
 		expect(backbone.hasBlock(first.entry.hash)).equal(false);
