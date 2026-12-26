@@ -20198,7 +20198,7 @@ describe("index", () => {
 		};
 
 		const setupInitialStoresAndPrefetch = async (options?: {
-			beforePrefetch?: Promise<void>;
+			beforePrefetch?: () => Promise<void>;
 			data?: Uint8Array;
 			prefetch?:
 				| false
@@ -20234,7 +20234,7 @@ describe("index", () => {
 				);
 				store.docs.index._query.send = async (request: any) => {
 					if (request instanceof PredictedSearchRequest) {
-						await options?.beforePrefetch;
+						await options.beforePrefetch!();
 					}
 					return sendFn(request);
 				};
@@ -20271,6 +20271,7 @@ describe("index", () => {
 			});
 
 			await store2.docs.log.waitForReplicators();
+			await store.waitFor(session.peers[1].peerId);
 
 			await iterateAssert(store, store2);
 			await iterateAssert(store, store2);
@@ -20632,11 +20633,16 @@ describe("index", () => {
 		});
 
 		it("will intercept outgoing search queries with incoming prefetch results", async () => {
+			const prefetchStarted = pDefer<void>();
 			const prefetchSendDelay = pDefer<void>();
 
 			const { store, store2 } = await setupInitialStoresAndPrefetch({
-				beforePrefetch: prefetchSendDelay.promise,
+				beforePrefetch: () => {
+					prefetchStarted.resolve();
+					return prefetchSendDelay.promise;
+				},
 			});
+			await prefetchStarted.promise;
 
 			const sentData: RPCMessage[] = [];
 			store.node.services.pubsub.addEventListener("publish", (evt) => {

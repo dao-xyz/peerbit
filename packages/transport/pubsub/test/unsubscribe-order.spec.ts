@@ -37,6 +37,7 @@ const fixture = () => {
 		peers: new Map(),
 		peerKeyHashToPublicKey: new Map(),
 		lastSubscriptionMessages: new Map(),
+		subscribersOnOverlay: new WeakSet(),
 		subscriberCacheMaxEntries: 2,
 		dispatchEvent: () => true,
 	});
@@ -204,14 +205,9 @@ describe("pubsub (relayed unavailability)", () => {
 });
 
 describe("pubsub (unsubscribe ordering)", () => {
-	it("announces departure before a pending same-session reopen", async function () {
+	it("announces departure before a same-session reopen", async function () {
 		this.timeout(15_000);
 		const { session, receiver, sender } = await connectedFixture();
-		const internals = sender as any;
-		const aggregator = internals.debounceSubscribeAggregator;
-		const originalAdd = aggregator.add;
-		const resumeSubscribe = deferred();
-		let reopened: Promise<void> | undefined;
 		try {
 			const events: string[] = [];
 			for (const type of ["subscribe", "unsubscribe"] as const) {
@@ -224,25 +220,8 @@ describe("pubsub (unsubscribe ordering)", () => {
 					}
 				});
 			}
-			// Freeze only the debounce boundary, not network delivery or signing.
-			// Public subscribe() must already expose this topic as pending.
-			aggregator.add = async (...args: any[]) => {
-				await resumeSubscribe.promise;
-				return originalAdd.apply(aggregator, args);
-			};
 			await sender.unsubscribe(topic);
-			reopened = sender.subscribe(topic);
-			expect(internals.pendingSubscriptions.has(topic)).to.equal(true);
-			expect(internals.subscriptions.has(topic)).to.equal(false);
-			await waitForResolved(
-				() => expect(events).to.deep.equal(["unsubscribe"]),
-				{ timeout: 5_000, delayInterval: 10 },
-			);
-			expect(receiver.topics.get(topic)?.has(sender.publicKeyHash)).to.equal(
-				false,
-			);
-			resumeSubscribe.resolve();
-			await reopened;
+			await sender.subscribe(topic);
 			await waitForResolved(
 				() => expect(events).to.deep.equal(["unsubscribe", "subscribe"]),
 				{ timeout: 5_000, delayInterval: 10 },
@@ -251,9 +230,52 @@ describe("pubsub (unsubscribe ordering)", () => {
 				true,
 			);
 		} finally {
-			resumeSubscribe.resolve();
-			aggregator.add = originalAdd;
-			await reopened?.catch(() => {});
+			await session.stop();
+		}
+	});
+
+	it("is known to have left a topic that it left while announcing it", async function () {
+		this.timeout(15_000);
+		const { session, receiver, sender } = await connectedFixture();
+		const internals = sender as any;
+		const createMessage = internals.createMessage;
+		const signing = deferred();
+		const release = deferred();
+		try {
+			await receiver.subscribe(otherTopic);
+			const events: string[] = [];
+			for (const type of ["subscribe", "unsubscribe"] as const) {
+				receiver.addEventListener(type, ({ detail }) => {
+					if (detail.topics.includes(otherTopic)) events.push(type);
+				});
+			}
+			internals.createMessage = async (...args: any[]) => {
+				const message = await createMessage.apply(sender, args);
+				const content = internals.decodePubSubMessage(args[0]);
+				if (
+					content instanceof Subscribe &&
+					content.topics.includes(otherTopic)
+				) {
+					signing.resolve();
+					await release.promise;
+				}
+				return message;
+			};
+			const subscribed = sender.subscribe(otherTopic);
+			await signing.promise;
+			expect(await sender.unsubscribe(otherTopic)).to.equal(true);
+			release.resolve();
+			await subscribed;
+			await waitForResolved(
+				() => expect(events.at(-1)).to.equal("unsubscribe"),
+				{ timeout: 5_000, delayInterval: 10 },
+			);
+			expect(
+				receiver.topics.get(otherTopic)?.has(sender.publicKeyHash),
+			).to.equal(false);
+		} finally {
+			release.resolve();
+			internals.createMessage = createMessage;
 			await session.stop();
 		}
 	});

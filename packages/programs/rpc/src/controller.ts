@@ -147,7 +147,7 @@ export class RPC<Q, R> extends Program<RPCSetupOptions<Q, R>, RPCEvents<Q, R>> {
 		this._getRequestValueFn = createValueResolver(this._requestType);
 
 		this._keypair = await X25519Keypair.create();
-		await this.subscribe();
+		this.subscribe();
 	}
 
 	private async _close(): Promise<void> {
@@ -213,9 +213,12 @@ export class RPC<Q, R> extends Program<RPCSetupOptions<Q, R>, RPCEvents<Q, R>> {
 		return true;
 	}
 
-	private _subscribing: Promise<void> | void | undefined;
-	async subscribe(): Promise<void> {
-		await this._subscribing;
+	/**
+	 * Start to listen to the topic. Pubsub tells the network about it in the
+	 * background, so that a program opens just as fast when other peers are far
+	 * away or not there; whatever is published waits for that by itself.
+	 */
+	subscribe(): void {
 		if (this._subscribed) {
 			return;
 		}
@@ -227,10 +230,10 @@ export class RPC<Q, R> extends Program<RPCSetupOptions<Q, R>, RPCEvents<Q, R>> {
 		this.node.services.pubsub.addEventListener("data", this._onMessageBinded!);
 		this._listenerAttached = true;
 
-		this._subscribing = this.node.services.pubsub.subscribe(this.topic);
-
-		await this._subscribing;
-		logger.trace("subscribing to query topic (responses): " + this.topic);
+		// Pubsub tries again by itself.
+		Promise.resolve(this.node.services.pubsub.subscribe(this.topic)).catch(
+			(error) => logger.trace(`Failed to join topic ${this.topic}: ${error}`),
+		);
 	}
 
 	private async _onMessage(evt: CustomEvent<DataEvent>): Promise<void> {

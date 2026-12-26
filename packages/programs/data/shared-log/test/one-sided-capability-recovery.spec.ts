@@ -339,13 +339,13 @@ describe("receive admission replication-info V2 one-sided topic recovery", funct
 		// receiver's Subscribe open the sender's new session, which solicits the
 		// capability again with the rearm bit.
 		const pubsub = receiverPeer.services.pubsub as any;
-		const announce = pubsub._subscribe.bind(pubsub);
-		sinon.stub(pubsub, "_subscribe").callsFake(async (...args: any[]) => {
-			if (args[0].some(({ key }: { key: string }) => key === topic)) {
+		const announce = pubsub.announceChanges.bind(pubsub);
+		sinon.stub(pubsub, "announceChanges").callsFake(async (changes: any) => {
+			if (changes.has(topic)) {
 				await pubsub.requestSubscribers(topic, senderKey);
 				await advertDropped.promise;
 			}
-			return announce(...args);
+			return announce(changes);
 		});
 
 		const reopened = await EventStore.open<EventStore<string, any>>(
@@ -360,6 +360,7 @@ describe("receive admission replication-info V2 one-sided topic recovery", funct
 			},
 		);
 		const reopenedLog = reopened.log as any;
+		await advertDropped.promise;
 		expect(droppedAdverts).to.equal(1);
 		await waitForResolved(
 			() => {
