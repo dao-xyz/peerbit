@@ -64,10 +64,6 @@ import { AbortError, TimeoutError, delay } from "@peerbit/time";
 import { Uint8ArrayList } from "uint8arraylist";
 import { equals as bytesEqual } from "uint8arrays";
 import { toUint8Array } from "./bytes.js";
-import {
-	type DebouncedAccumulatorCounterMap,
-	debouncedAccumulatorSetCounter,
-} from "./debounced-set.js";
 import { FanoutChannel } from "./fanout-channel.js";
 import type {
 	FanoutTree,
@@ -413,10 +409,21 @@ export class TopicControlPlane
 	public topics: Map<string, Map<string, SubscriptionData>>;
 	// Remote peer -> tracked topics.
 	public peerToTopic: Map<string, Set<string>>;
-	// Local topic -> reference count.
-	public subscriptions: Map<string, { counter: number }>;
-	// Local topics requested via debounced subscribe, not yet applied in `subscriptions`.
-	private pendingSubscriptions: Set<string>;
+	// Local topic -> reference count, and when others have been told.
+	public subscriptions: Map<
+		string,
+		{ counter: number; announced: Promise<void> }
+	>;
+	/**
+	 * Topics that were subscribed to or left a moment ago and are announced
+	 * together. The value tells whether others have to hear that we left.
+	 */
+	private changes?: { topics: Map<string, boolean>; announced: Promise<void> };
+	/**
+	 * The subscribers that have been heard on the overlay of their topic. Others
+	 * have told us directly, and may still be joining it.
+	 */
+	private readonly subscribersOnOverlay = new WeakSet<SubscriptionData>();
 	/**
 	 * Per-shard batching of Subscribe{requestSubscribers} responses. When many
 	 * peers announce subscriptions in a burst (group subscribe), answering each
@@ -449,8 +456,6 @@ export class TopicControlPlane
 	// default) leaves every code path as-is.
 	private readonly nativeTopicControl?: RustTopicControl;
 
-	private debounceSubscribeAggregator!: DebouncedAccumulatorCounterMap;
-	private debounceUnsubscribeAggregator!: DebouncedAccumulatorCounterMap;
 	private readonly subscriptionDebounceDelay: number;
 
 	private readonly shardCount: number;
@@ -611,7 +616,6 @@ export class TopicControlPlane
 			props,
 		);
 		this.subscriptions = new Map();
-		this.pendingSubscriptions = new Set();
 		this.topics = new Map();
 		this.peerToTopic = new Map();
 
@@ -706,27 +710,6 @@ export class TopicControlPlane
 		);
 
 		this.subscriptionDebounceDelay = props?.subscriptionDebounceDelay ?? 50;
-		this.createSubscriptionAggregators();
-	}
-
-	private createSubscriptionAggregators(): void {
-		const lifecycleRevision = this.topicControlPlaneLifecycleRevision;
-		this.debounceSubscribeAggregator = debouncedAccumulatorSetCounter(
-			(set) => this._subscribe([...set.values()], lifecycleRevision),
-			this.subscriptionDebounceDelay,
-			(error) =>
-				logger.error(`Debounced subscribe failed: ${error?.message ?? error}`),
-		);
-		// NOTE: Unsubscribe should update local state immediately and batch only the
-		// best-effort network announcements to avoid teardown stalls (program close).
-		this.debounceUnsubscribeAggregator = debouncedAccumulatorSetCounter(
-			(set) => this._announceUnsubscribe([...set.values()], lifecycleRevision),
-			this.subscriptionDebounceDelay,
-			(error) =>
-				logger.error(
-					`Debounced unsubscribe announce failed: ${error?.message ?? error}`,
-				),
-		);
 	}
 
 	/**
@@ -787,9 +770,6 @@ export class TopicControlPlane
 		// candidates. In particular, a repeated start must not restore unsigned
 		// self while a signed-protocol peer is connected.
 		if (this.started) return;
-		// close() is terminal. Only a completed stop/start gets a fresh pair;
-		// repeated start() must preserve the active pair's queued reference counts.
-		if (this.topicControlPlaneStopping) this.createSubscriptionAggregators();
 		this.topicControlPlaneStopping = false;
 		if (
 			this.autoTopicRootCandidates &&
@@ -844,8 +824,7 @@ export class TopicControlPlane
 		this.clearAutoTopicRootCandidateUpdateSchedule();
 		this.clearSignedTopicRootCandidateState();
 		this.topicControlPlaneLifecycleRevision += 1;
-		this.debounceSubscribeAggregator.close();
-		this.debounceUnsubscribeAggregator.close();
+		this.changes = undefined;
 		this.reconcileShardOverlaysDirty = false;
 		for (const opening of this.ensureFanoutChannelInFlight.values()) {
 			opening.abortController.abort(
@@ -891,7 +870,6 @@ export class TopicControlPlane
 		this.hostOwnedShardRootsDirty = false;
 
 		this.subscriptions.clear();
-		this.pendingSubscriptions.clear();
 		for (const entry of this.pendingSubscriberResponses.values()) {
 			clearTimeout(entry.timer);
 		}
@@ -2205,24 +2183,30 @@ export class TopicControlPlane
 
 	private async reconcileShardOverlays() {
 		if (!this.started || this.topicControlPlaneStopping) return;
-		const lifecycleRevision = this.topicControlPlaneLifecycleRevision;
+		await this.joinOverlays(this.subscriptions.keys());
+	}
 
+	private groupByShard(topics: Iterable<string>) {
 		const byShard = new Map<string, string[]>();
-		for (const topic of this.subscriptions.keys()) {
+		for (const topic of topics) {
 			const shardTopic = this.getShardTopicForUserTopic(topic);
 			byShard.set(shardTopic, [...(byShard.get(shardTopic) ?? []), topic]);
 		}
+		return byShard;
+	}
 
-		// Ensure shard overlays are joined using the current root mapping (may
-		// migrate channels if roots changed), then re-announce subscriptions.
+	/**
+	 * Joins the overlays of topics we subscribe to, and tells everyone there
+	 * about them. An overlay whose root has changed is joined again.
+	 */
+	private async joinOverlays(topics: Iterable<string>) {
+		const lifecycleRevision = this.topicControlPlaneLifecycleRevision;
 		const results = await Promise.allSettled(
-			[...byShard.entries()].map(async ([shardTopic, userTopics]) => {
-				if (userTopics.length === 0) return;
+			[...this.groupByShard(topics)].map(async ([shardTopic, userTopics]) => {
 				const owners = userTopics.map(
 					(topic) => [topic, this.subscriptions.get(topic)] as const,
 				);
 				await this.ensureFanoutChannel(shardTopic, {
-					ephemeral: false,
 					isCurrent: () =>
 						owners.some(
 							([topic, owner]) =>
@@ -2300,29 +2284,8 @@ export class TopicControlPlane
 		}
 	}
 
-	private getSubscriptionOverlap(topics?: string[]) {
-		const subscriptions: string[] = [];
-		if (topics) {
-			for (const topic of topics) {
-				if (
-					this.subscriptions.get(topic) ||
-					this.pendingSubscriptions.has(topic)
-				) {
-					subscriptions.push(topic);
-				}
-			}
-			return subscriptions;
-		}
-		const seen = new Set<string>();
-		for (const [topic] of this.subscriptions) {
-			subscriptions.push(topic);
-			seen.add(topic);
-		}
-		for (const topic of this.pendingSubscriptions) {
-			if (seen.has(topic)) continue;
-			subscriptions.push(topic);
-		}
-		return subscriptions;
+	private getSubscriptionOverlap(topics: string[]) {
+		return topics.filter((topic) => this.subscriptions.has(topic));
 	}
 
 	private clearFanoutIdleClose(st: {
@@ -3516,11 +3479,6 @@ export class TopicControlPlane
 			void (async () => {
 				const msgId = await getMsgId(payload);
 				if (!isCurrent()) return;
-				const previouslySeen = this.seenCache.get(msgId);
-				if (previouslySeen) {
-					this.seenCache.add(msgId, previouslySeen + 1);
-					return;
-				}
 
 				// fanout-delivered frames bypass the inbound stream decode, so
 				// the nested envelope is verified natively here when possible
@@ -3531,10 +3489,8 @@ export class TopicControlPlane
 				if (!isCurrent()) return;
 				// Only a verified frame owned by this exact channel may consume the
 				// shared dedupe slot. A stale verifier cannot suppress its replacement's
-				// copy. Concurrent verifiers recheck here before dispatching once.
-				const seen = this.seenCache.get(msgId);
-				this.seenCache.add(msgId, seen ? seen + 1 : 1);
-				if (seen) return;
+				// copy. A copy that a neighbour sent directly counts as well.
+				if (this.countSeen(payload, msgId) > 0) return;
 				const sender = dm.header.signatures!.signatures[0]!.publicKey!;
 				await this.processShardPubSubMessage({
 					pubsubMessage,
@@ -3763,12 +3719,66 @@ export class TopicControlPlane
 		);
 	}
 
+	/** Resolves when others have been told, or when that has failed. */
 	async subscribe(topic: string) {
-		this.pendingSubscriptions.add(topic);
-		// `subscribe()` is debounced; start tracking immediately to avoid dropping
-		// inbound subscription traffic during the debounce window.
-		this.initializeTopic(topic);
-		return this.debounceSubscribeAggregator.add({ key: topic });
+		let subscription = this.subscriptions.get(topic);
+		if (!subscription) {
+			// We listen from now on, whatever happens to the announcement.
+			subscription = { counter: 0, announced: this.announceSoon(topic, false) };
+			this.subscriptions.set(topic, subscription);
+			this.initializeTopic(topic);
+			const shardTopic = this.getShardTopicForUserTopic(topic);
+			this.shardRefCounts.set(
+				shardTopic,
+				(this.shardRefCounts.get(shardTopic) ?? 0) + 1,
+			);
+		}
+		subscription.counter += 1;
+		return subscription.announced;
+	}
+
+	private announceSoon(topic: string, left: boolean): Promise<void> {
+		if (!this.changes) {
+			const topics = new Map<string, boolean>();
+			const announced = delay(this.subscriptionDebounceDelay)
+				.then(() => {
+					// Stopped meanwhile?
+					if (this.changes?.topics !== topics) return;
+					this.changes = undefined;
+					return this.announceChanges(topics);
+				})
+				.catch((error) =>
+					logger.error(`Failed to announce topics: ${error?.message ?? error}`),
+				);
+			this.changes = { topics, announced };
+		}
+		const { topics, announced } = this.changes;
+		topics.set(topic, left || topics.get(topic) === true);
+		return announced;
+	}
+
+	/**
+	 * Others first hear which topics we left. One that we subscribe to again is
+	 * then a new subscription for them. This can take as long as it takes to join
+	 * an overlay, later changes do not wait for it.
+	 */
+	private async announceChanges(changes: Map<string, boolean>) {
+		if (!this.started) throw new NotStartedError();
+		const lifecycleRevision = this.topicControlPlaneLifecycleRevision;
+		const left = [...changes.keys()].filter((topic) => changes.get(topic));
+		const joined = this.getSubscriptionOverlap([...changes.keys()]);
+
+		// Neighbours can use different root policies. Discover them independently
+		// of shard joins, without adopting or overriding either peer's root policy.
+		void this.announceDirectSubscriptions(joined, undefined, left);
+		await this.leaveOverlays(left);
+		try {
+			await this.joinOverlays(joined);
+		} catch (error) {
+			if (this.isTopicControlPlaneActive(lifecycleRevision))
+				this.scheduleReconcileShardOverlays();
+			throw error;
+		}
 	}
 
 	private async announceShardSubscriptions(
@@ -3776,167 +3786,55 @@ export class TopicControlPlane
 		lifecycleRevision: number,
 	) {
 		const st = this.fanoutChannels.get(shardTopic);
-		if (!st) return;
-		let topics = [...this.subscriptions.entries()].filter(
-			([topic]) => this.getShardTopicForUserTopic(topic) === shardTopic,
+		const topics = [...this.subscriptions.keys()].filter(
+			(topic) => this.getShardTopicForUserTopic(topic) === shardTopic,
 		);
-		while (
-			topics.length > 0 &&
-			this.isFanoutChannelCurrent(shardTopic, st.channel, lifecycleRevision)
-		) {
-			const embedded = await this.createMessage(
-				this.encodePubSubMessage(
-					new Subscribe({
-						topics: topics.map(([topic]) => topic),
-						requestSubscribers: true,
-					}),
-				),
-				{
-					mode: new AnyWhere(),
-					priority: 1,
-					skipRecipientValidation: true,
-				} as any,
-			);
-			if (
-				!this.isFanoutChannelCurrent(shardTopic, st.channel, lifecycleRevision)
-			)
-				return;
-			const current = topics.filter(
-				([topic, sub]) => this.subscriptions.get(topic) === sub,
-			);
-			if (current.length !== topics.length) {
-				// Never announce a subscription removed while signing. This retry
-				// only shrinks the original batch, so churn cannot extend it forever.
-				topics = current;
-				continue;
-			}
-			await st.channel.publish(toUint8Array(embedded.bytes()));
-			if (
-				this.isFanoutChannelCurrent(shardTopic, st.channel, lifecycleRevision)
-			) {
-				this.touchFanoutChannel(shardTopic, st.channel, lifecycleRevision);
-			}
-			return;
+		if (!st || topics.length === 0) return;
+		const isCurrent = () =>
+			this.isFanoutChannelCurrent(shardTopic, st.channel, lifecycleRevision);
+		if (!isCurrent()) return;
+		const embedded = await this.createMessage(
+			this.encodePubSubMessage(
+				new Subscribe({ topics, requestSubscribers: true }),
+			),
+			{
+				mode: new AnyWhere(),
+				priority: 1,
+				skipRecipientValidation: true,
+			} as any,
+		);
+		if (!isCurrent()) return;
+		await st.channel.publish(toUint8Array(embedded.bytes()));
+		if (isCurrent()) {
+			this.touchFanoutChannel(shardTopic, st.channel, lifecycleRevision);
 		}
 	}
 
 	private async announceDirectSubscriptions(
 		topics: string[],
 		peers = [...this.peers.values()],
-		subscribed = true,
+		left: string[] = [],
 	) {
-		const revision = this.topicControlPlaneLifecycleRevision;
-		const signal = this.topicRootResolutionAbortController.signal;
-		const subscriptions = new Map(
-			topics.map((topic) => [topic, this.subscriptions.get(topic)]),
-		);
-		const isCurrentTopic = (topic: string) =>
-			subscribed
-				? subscriptions.get(topic) != null &&
-					this.subscriptions.get(topic) === subscriptions.get(topic)
-				: !this.subscriptions.has(topic);
 		await Promise.all(
 			peers
+				.filter((peer) => peer.isWritable)
 				.map(async (peer) => {
-					const isCurrent = () =>
-						this.isTopicControlPlaneActive(revision) &&
-						this.peers.get(peer.publicKey.hashcode()) === peer &&
-						peer.isWritable;
-					let currentTopics = topics.filter(isCurrentTopic);
-					while (isCurrent() && currentTopics.length > 0) {
-						const embedded = await this.createMessage(
-							this.encodePubSubMessage(
-								subscribed
-									? new Subscribe({
-											topics: currentTopics,
-											requestSubscribers: true,
-										})
-									: new Unsubscribe({ topics: currentTopics }),
-							),
-							{
-								mode: new SilentDelivery({
-									to: [peer.publicKey.hashcode()],
-									redundancy: 1,
-								}),
-								priority: 1,
-								skipRecipientValidation: true,
-							} as any,
+					if (left.length > 0) {
+						await this.sendDirectControlMessage(
+							peer,
+							new Unsubscribe({ topics: left }),
 						);
-						if (!isCurrent()) return;
-						const remaining = currentTopics.filter(isCurrentTopic);
-						if (remaining.length !== currentTopics.length) {
-							currentTopics = remaining;
-							continue;
-						}
-						await this.publishMessage(
-							this.publicKey,
-							embedded,
-							[peer],
-							undefined,
-							signal,
+					}
+					const joined = this.getSubscriptionOverlap(topics);
+					if (joined.length > 0) {
+						await this.sendDirectControlMessage(
+							peer,
+							new Subscribe({ topics: joined, requestSubscribers: true }),
 						);
-						return;
 					}
 				})
 				.map((task) => task.catch(logErrorIfStarted)),
 		);
-	}
-
-	private async _subscribe(
-		topics: { key: string; counter: number }[],
-		lifecycleRevision = this.topicControlPlaneLifecycleRevision,
-	) {
-		if (!this.started) throw new NotStartedError();
-		if (!this.isTopicControlPlaneActive(lifecycleRevision)) return;
-		if (topics.length === 0) return;
-
-		const byShard = new Map<string, string[]>();
-		for (const { key: topic, counter } of topics) {
-			let prev = this.subscriptions.get(topic);
-			if (prev) {
-				prev.counter += counter;
-				this.pendingSubscriptions.delete(topic);
-				continue;
-			}
-			this.subscriptions.set(topic, { counter });
-			this.initializeTopic(topic);
-			this.pendingSubscriptions.delete(topic);
-
-			const shardTopic = this.getShardTopicForUserTopic(topic);
-			byShard.set(shardTopic, [...(byShard.get(shardTopic) ?? []), topic]);
-			this.shardRefCounts.set(
-				shardTopic,
-				(this.shardRefCounts.get(shardTopic) ?? 0) + 1,
-			);
-		}
-
-		// Neighbours can use different root policies. Discover them independently
-		// of shard joins, without adopting or overriding either peer's root policy.
-		void this.announceDirectSubscriptions([...byShard.values()].flat()).catch(
-			logErrorIfStarted,
-		);
-
-		const results = await Promise.allSettled(
-			[...byShard.keys()].map(async (shardTopic) => {
-				const owners = byShard
-					.get(shardTopic)!
-					.map((topic) => [topic, this.subscriptions.get(topic)] as const);
-				await this.ensureFanoutChannel(shardTopic, {
-					isCurrent: () =>
-						owners.some(
-							([topic, owner]) =>
-								owner && this.subscriptions.get(topic) === owner,
-						),
-				});
-				await this.announceShardSubscriptions(shardTopic, lifecycleRevision);
-			}),
-		);
-		const failure = results.find((result) => result.status === "rejected");
-		if (failure?.status === "rejected") {
-			if (this.isTopicControlPlaneActive(lifecycleRevision))
-				this.scheduleReconcileShardOverlays();
-			throw failure.reason;
-		}
 	}
 
 	async unsubscribe(
@@ -3946,16 +3844,6 @@ export class TopicControlPlane
 			data?: Uint8Array;
 		},
 	) {
-		this.pendingSubscriptions.delete(topic);
-
-		if (this.debounceSubscribeAggregator.has(topic)) {
-			this.debounceSubscribeAggregator.delete(topic);
-			if (!this.subscriptions.has(topic)) {
-				this.untrackTopic(topic);
-			}
-			return false;
-		}
-
 		const sub = this.subscriptions.get(topic);
 		if (!sub) return false;
 
@@ -3966,13 +3854,11 @@ export class TopicControlPlane
 		}
 		if (sub.counter > 0) return true;
 
-		// Remove local subscription immediately so `publish()`/delivery paths observe
-		// the change without waiting for batched control-plane announces.
 		this.subscriptions.delete(topic);
 		this.untrackTopic(topic);
 
-		// Update shard refcount immediately. The debounced announcer will close the
-		// channel if this was the last local subscription for that shard.
+		// The announcement closes the channel if this was the last local
+		// subscription for that shard.
 		const shardTopic = this.getShardTopicForUserTopic(topic);
 		const next = (this.shardRefCounts.get(shardTopic) ?? 0) - 1;
 		if (next <= 0) {
@@ -3988,93 +3874,45 @@ export class TopicControlPlane
 		}
 
 		// Best-effort: do not block callers on network I/O (can hang under teardown).
-		void this.debounceUnsubscribeAggregator
-			.add({ key: topic })
-			.catch(logErrorIfStarted);
+		void this.announceSoon(topic, true);
 		return true;
 	}
 
-	private async _announceUnsubscribe(
-		topics: { key: string; counter: number }[],
-		lifecycleRevision = this.topicControlPlaneLifecycleRevision,
-	) {
-		if (!this.started) throw new NotStartedError();
-		if (!this.isTopicControlPlaneActive(lifecycleRevision)) return;
-
-		const byShard = new Map<string, string[]>();
-		for (const { key: topic } of topics) {
-			// A pending reopen must not erase the previous departure: its Subscribe
-			// shares the transport session and would otherwise only refresh the cache.
-			if (this.subscriptions.has(topic)) continue;
-			const shardTopic = this.getShardTopicForUserTopic(topic);
-			byShard.set(shardTopic, [...(byShard.get(shardTopic) ?? []), topic]);
-		}
-
-		void this.announceDirectSubscriptions(
-			[...byShard.values()].flat(),
-			undefined,
-			false,
-		).catch(logErrorIfStarted);
+	/** Tells everyone that we left, and closes the overlays we do not need. */
+	private async leaveOverlays(topics: string[]) {
+		const lifecycleRevision = this.topicControlPlaneLifecycleRevision;
 		await Promise.all(
-			[...byShard.entries()].map(async ([shardTopic, userTopics]) => {
-				if (userTopics.length === 0) return;
+			[...this.groupByShard(topics)].map(async ([shardTopic, userTopics]) => {
 				const st = this.fanoutChannels.get(shardTopic);
 				if (!st) return;
-
-				// Announce first.
+				const isCurrent = () =>
+					this.isFanoutChannelCurrent(
+						shardTopic,
+						st.channel,
+						lifecycleRevision,
+					);
 				try {
-					const msg = new Unsubscribe({ topics: userTopics });
 					const embedded = await this.createMessage(
-						this.encodePubSubMessage(msg),
+						this.encodePubSubMessage(new Unsubscribe({ topics: userTopics })),
 						{
 							mode: new AnyWhere(),
 							priority: 1,
 							skipRecipientValidation: true,
 						} as any,
 					);
-					if (
-						this.isFanoutChannelCurrent(
-							shardTopic,
-							st.channel,
-							lifecycleRevision,
-						)
-					) {
-						// Best-effort: do not let a stuck proxy publish stall teardown.
-						void st.channel
-							.publish(toUint8Array(embedded.bytes()))
-							.catch(() => {});
-						if (
-							this.isFanoutChannelCurrent(
-								shardTopic,
-								st.channel,
-								lifecycleRevision,
-							)
-						)
-							this.touchFanoutChannel(
-								shardTopic,
-								st.channel,
-								lifecycleRevision,
-							);
+					if (!isCurrent()) return;
+					// Best-effort: do not let a stuck proxy publish stall teardown.
+					void st.channel
+						.publish(toUint8Array(embedded.bytes()))
+						.catch(() => {});
+					if (isCurrent()) {
+						this.touchFanoutChannel(shardTopic, st.channel, lifecycleRevision);
 					}
 				} catch {
 					// best-effort
 				}
-
-				// Close shard overlay if no local topics remain.
-				if (
-					this.isFanoutChannelCurrent(
-						shardTopic,
-						st.channel,
-						lifecycleRevision,
-					) &&
-					(this.shardRefCounts.get(shardTopic) ?? 0) <= 0
-				) {
-					try {
-						// Shutdown should be bounded and not depend on network I/O.
-						await this.closeFanoutChannel(shardTopic);
-					} catch {
-						// best-effort
-					}
+				if (isCurrent() && (this.shardRefCounts.get(shardTopic) ?? 0) <= 0) {
+					void this.closeFanoutChannel(shardTopic).catch(() => {});
 				}
 			}),
 		);
@@ -4243,51 +4081,49 @@ export class TopicControlPlane
 		);
 		for (const t of topicsAll) this.initializeTopic(t);
 
-		const byShard = new Map<string, string[]>();
-		for (const t of topicsAll) {
-			const shardTopic = this.getShardTopicForUserTopic(t);
-			byShard.set(shardTopic, [...(byShard.get(shardTopic) ?? []), t]);
-		}
-
 		await Promise.all(
-			[...byShard.entries()].map(async ([shardTopic, userTopics]) => {
-				const msg = new GetSubscribers({ topics: userTopics });
-				const directPeer = to ? this.peers.get(to.hashcode()) : undefined;
-				if (directPeer) {
-					await this.sendDirectControlMessage(directPeer, msg);
-					return;
-				}
-
-				const persistent = (this.shardRefCounts.get(shardTopic) ?? 0) > 0;
-				await this.ensureFanoutChannel(shardTopic, { ephemeral: !persistent });
-
-				const embedded = await this.createMessage(
-					this.encodePubSubMessage(msg),
-					{
-						mode: new AnyWhere(),
-						priority: 1,
-						skipRecipientValidation: true,
-					} as any,
-				);
-				const payload = toUint8Array(embedded.bytes());
-
-				const st = this.fanoutChannels.get(shardTopic);
-				if (!st)
-					throw new Error(`Fanout channel missing for shard: ${shardTopic}`);
-
-				if (to) {
-					try {
-						await st.channel.unicastToAck(to.hashcode(), payload, {
-							timeoutMs: 5_000,
-						});
-					} catch {
-						await st.channel.publishMaybe(payload);
+			[...this.groupByShard(topicsAll)].map(
+				async ([shardTopic, userTopics]) => {
+					const msg = new GetSubscribers({ topics: userTopics });
+					const directPeer = to ? this.peers.get(to.hashcode()) : undefined;
+					if (directPeer) {
+						await this.sendDirectControlMessage(directPeer, msg);
+						return;
 					}
-				} else {
-					await st.channel.publish(payload);
-				}
-				this.touchFanoutChannel(shardTopic, st.channel, lifecycleRevision);
-			}),
+
+					const persistent = (this.shardRefCounts.get(shardTopic) ?? 0) > 0;
+					await this.ensureFanoutChannel(shardTopic, {
+						ephemeral: !persistent,
+					});
+
+					const embedded = await this.createMessage(
+						this.encodePubSubMessage(msg),
+						{
+							mode: new AnyWhere(),
+							priority: 1,
+							skipRecipientValidation: true,
+						} as any,
+					);
+					const payload = toUint8Array(embedded.bytes());
+
+					const st = this.fanoutChannels.get(shardTopic);
+					if (!st)
+						throw new Error(`Fanout channel missing for shard: ${shardTopic}`);
+
+					if (to) {
+						try {
+							await st.channel.unicastToAck(to.hashcode(), payload, {
+								timeoutMs: 5_000,
+							});
+						} catch {
+							await st.channel.publishMaybe(payload);
+						}
+					} else {
+						await st.channel.publish(payload);
+					}
+					this.touchFanoutChannel(shardTopic, st.channel, lifecycleRevision);
+				},
+			),
 		);
 	}
 
@@ -4367,15 +4203,17 @@ export class TopicControlPlane
 		}
 
 		const msg = new PubSubData({ topics: topicsAll, data, strict: false });
-		const embedded = await this.createMessage(this.encodePubSubMessage(msg), {
-			mode: new AnyWhere(),
-			priority: options?.priority,
-			responsePriority: options?.responsePriority,
-			expiresAt: options?.expiresAt,
-			id: options?.id,
-			extraSigners: options?.extraSigners,
-			skipRecipientValidation: true,
-		} as any);
+		const createMessage = (mode: AnyWhere | SilentDelivery, id = options?.id) =>
+			this.createMessage(this.encodePubSubMessage(msg), {
+				mode,
+				priority: options?.priority,
+				responsePriority: options?.responsePriority,
+				expiresAt: options?.expiresAt,
+				id,
+				extraSigners: options?.extraSigners,
+				skipRecipientValidation: true,
+			} as any);
+		const embedded = await createMessage(new AnyWhere());
 
 		this.dispatchEvent(
 			new CustomEvent("publish", {
@@ -4387,13 +4225,32 @@ export class TopicControlPlane
 			}),
 		);
 
-		const byShard = new Map<string, string[]>();
-		for (const t of topicsAll) {
-			const shardTopic = this.getShardTopicForUserTopic(t);
-			byShard.set(shardTopic, [...(byShard.get(shardTopic) ?? []), t]);
+		// A neighbour that has not been heard on the overlay gets the message
+		// directly. It drops the second copy if it is there after all.
+		for (const [hash, peer] of this.peers) {
+			const outside = topicsAll.some((topic) => {
+				const subscriber = this.topics.get(topic)?.get(hash);
+				return subscriber && !this.subscribersOnOverlay.has(subscriber);
+			});
+			if (!outside) continue;
+			void createMessage(
+				new SilentDelivery({ to: [hash], redundancy: 1 }),
+				embedded.id,
+			)
+				.then((copy) =>
+					this.publishMessage(
+						this.publicKey,
+						copy,
+						[peer],
+						undefined,
+						options?.signal,
+					),
+				)
+				.catch(logErrorIfStarted);
 		}
 
-		for (const shardTopic of byShard.keys()) {
+		const shardTopics = [...this.groupByShard(topicsAll).keys()];
+		for (const shardTopic of shardTopics) {
 			const persistent = (this.shardRefCounts.get(shardTopic) ?? 0) > 0;
 			await this.ensureFanoutChannel(shardTopic, {
 				ephemeral: !persistent,
@@ -4403,7 +4260,7 @@ export class TopicControlPlane
 
 		const payload = toUint8Array(embedded.bytes());
 		await Promise.all(
-			[...byShard.keys()].map(async (shardTopic) => {
+			shardTopics.map(async (shardTopic) => {
 				if (options?.signal?.aborted) {
 					throw new AbortError("Publish was aborted");
 				}
@@ -4420,7 +4277,7 @@ export class TopicControlPlane
 			this.fanoutPublishIdleCloseMs == 0 ||
 			this.fanoutPublishMaxEphemeralChannels == 0
 		) {
-			for (const shardTopic of byShard.keys()) {
+			for (const shardTopic of shardTopics) {
 				const st = this.fanoutChannels.get(shardTopic);
 				if (st?.ephemeral) await this.closeFanoutChannel(shardTopic);
 			}
@@ -4984,57 +4841,7 @@ export class TopicControlPlane
 		}
 
 		if (pubsubMessage instanceof Subscribe) {
-			const sender = from;
-			const senderKey = sender.hashcode();
-			const relevantTopics = pubsubMessage.topics.filter((t) =>
-				this.isTrackedTopic(t),
-			);
-
-			if (
-				relevantTopics.length > 0 &&
-				this.subscriptionMessageIsLatest(message, pubsubMessage, relevantTopics)
-			) {
-				const changed: string[] = [];
-				for (const topic of relevantTopics) {
-					const peers = this.topics.get(topic);
-					if (!peers) continue;
-					this.initializePeer(sender);
-
-					const existing = peers.get(senderKey);
-					if (this.subscribeShouldReplace(existing, message.header.session)) {
-						peers.delete(senderKey);
-						peers.set(
-							senderKey,
-							new SubscriptionData({
-								session: message.header.session,
-								timestamp: message.header.timestamp,
-								publicKey: sender,
-							}),
-						);
-						changed.push(topic);
-					} else {
-						peers.delete(senderKey);
-						peers.set(senderKey, existing!);
-					}
-
-					if (!existing) {
-						this.peerToTopic.get(senderKey)!.add(topic);
-					}
-					this.pruneTopicSubscribers(topic);
-				}
-
-				if (changed.length > 0) {
-					this.dispatchEvent(
-						new CustomEvent<SubscriptionEvent>("subscribe", {
-							detail: new SubscriptionEvent(
-								sender,
-								changed,
-								message.header.session,
-							),
-						}),
-					);
-				}
-			}
+			this.processSubscribeMessage(message, pubsubMessage, from);
 
 			if (pubsubMessage.requestSubscribers) {
 				const overlap = this.getSubscriptionOverlap(pubsubMessage.topics);
@@ -5078,6 +4885,50 @@ export class TopicControlPlane
 				}),
 			);
 			return;
+		}
+	}
+
+	private processSubscribeMessage(
+		message: DataMessage,
+		subscribe: Subscribe,
+		from: PublicSignKey,
+	) {
+		const senderKey = from.hashcode();
+		const relevantTopics = subscribe.topics.filter((topic) =>
+			this.isTrackedTopic(topic),
+		);
+		if (
+			!relevantTopics.length ||
+			!this.subscriptionMessageIsLatest(message, subscribe, relevantTopics)
+		)
+			return;
+		const changed: string[] = [];
+		for (const topic of relevantTopics) {
+			const peers = this.topics.get(topic);
+			if (!peers) continue;
+			this.initializePeer(from);
+
+			let subscriber = peers.get(senderKey);
+			if (!subscriber) this.peerToTopic.get(senderKey)!.add(topic);
+			if (this.subscribeShouldReplace(subscriber, message.header.session)) {
+				subscriber = new SubscriptionData({
+					session: message.header.session,
+					timestamp: message.header.timestamp,
+					publicKey: from,
+				});
+				changed.push(topic);
+			}
+			// The most recently heard subscriber is the last one to be pruned.
+			peers.delete(senderKey);
+			peers.set(senderKey, subscriber!);
+			this.pruneTopicSubscribers(topic);
+		}
+		if (changed.length > 0) {
+			this.dispatchEvent(
+				new CustomEvent<SubscriptionEvent>("subscribe", {
+					detail: new SubscriptionEvent(from, changed, message.header.session),
+				}),
+			);
 		}
 	}
 
@@ -5143,55 +4994,12 @@ export class TopicControlPlane
 		}
 
 		if (pubsubMessage instanceof Subscribe) {
-			const sender = from;
-			const senderKey = sender.hashcode();
-			const relevantTopics = pubsubMessage.topics.filter((t) =>
-				this.isTrackedTopic(t),
-			);
-
-			if (
-				relevantTopics.length > 0 &&
-				this.subscriptionMessageIsLatest(message, pubsubMessage, relevantTopics)
-			) {
-				const changed: string[] = [];
-				for (const topic of relevantTopics) {
-					const peers = this.topics.get(topic);
-					if (!peers) continue;
-					this.initializePeer(sender);
-
-					const existing = peers.get(senderKey);
-					if (this.subscribeShouldReplace(existing, message.header.session)) {
-						peers.delete(senderKey);
-						peers.set(
-							senderKey,
-							new SubscriptionData({
-								session: message.header.session,
-								timestamp: message.header.timestamp,
-								publicKey: sender,
-							}),
-						);
-						changed.push(topic);
-					} else {
-						peers.delete(senderKey);
-						peers.set(senderKey, existing!);
-					}
-
-					if (!existing) {
-						this.peerToTopic.get(senderKey)!.add(topic);
-					}
-					this.pruneTopicSubscribers(topic);
-				}
-
-				if (changed.length > 0) {
-					this.dispatchEvent(
-						new CustomEvent<SubscriptionEvent>("subscribe", {
-							detail: new SubscriptionEvent(
-								sender,
-								changed,
-								message.header.session,
-							),
-						}),
-					);
+			const senderKey = from.hashcode();
+			this.processSubscribeMessage(message, pubsubMessage, from);
+			for (const topic of pubsubMessage.topics) {
+				const subscriber = this.topics.get(topic)?.get(senderKey);
+				if (subscriber?.session === message.header.session) {
+					this.subscribersOnOverlay.add(subscriber);
 				}
 			}
 
@@ -5355,8 +5163,8 @@ export class TopicControlPlane
 		}
 
 		if (pubsubMessage instanceof PubSubData) {
-			const wantsTopic = pubsubMessage.topics.some(
-				(t) => this.subscriptions.has(t) || this.pendingSubscriptions.has(t),
+			const wantsTopic = pubsubMessage.topics.some((t) =>
+				this.subscriptions.has(t),
 			);
 			isForMe = pubsubMessage.strict ? isForMe && wantsTopic : wantsTopic;
 		}

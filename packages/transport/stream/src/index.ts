@@ -3048,13 +3048,22 @@ export abstract class DirectStream<
 		) => Promise<string> = getMsgId,
 		seenKeyKind: 0 | 1 = 0,
 	) {
+		const msgId = this.rustSeenCache ? "" : await getIdFn(message);
+		return this.countSeen(message, msgId, seenKeyKind);
+	}
+
+	/** Counts a message as seen, and returns how often it was seen before. */
+	protected countSeen(
+		message: Uint8Array | Uint8ArrayList,
+		msgId: string,
+		seenKeyKind: 0 | 1 = 0,
+	): number {
 		if (this.rustSeenCache) {
 			return this.rustSeenCache.modify(
 				message instanceof Uint8Array ? message : message.subarray(),
 				seenKeyKind,
 			);
 		}
-		const msgId = await getIdFn(message);
 		const seen = this.seenCache.get(msgId);
 		this.seenCache.add(msgId, seen ? seen + 1 : 1);
 		return seen || 0;

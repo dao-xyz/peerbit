@@ -621,7 +621,6 @@ describe("pubsub relay root recovery", function () {
 		const state = f.subject;
 		Object.assign(state, {
 			subscriptions: new Map(),
-			pendingSubscriptions: new Set(),
 			shardRefCounts: new Map(),
 			fanoutChannels: new Map(),
 			ensureFanoutChannelInFlight: new Map(),
@@ -631,8 +630,7 @@ describe("pubsub relay root recovery", function () {
 			announceDirectSubscriptions: sinon.stub().resolves(),
 			announceShardSubscriptions: sinon.stub().resolves(),
 			scheduleReconcileShardOverlays: sinon.stub(),
-			debounceSubscribeAggregator: { has: () => false },
-			debounceUnsubscribeAggregator: { add: sinon.stub().resolves() },
+			subscriptionDebounceDelay: 0,
 			ensureFanoutChannelOnce: async (
 				_topic: string,
 				options: any,
@@ -650,15 +648,19 @@ describe("pubsub relay root recovery", function () {
 		});
 		const oldWrite = pDefer<void>();
 		state.publishMessage.returns(oldWrite.promise);
-		const first = state
-			._subscribe([{ key: "user-topic", counter: 1 }])
-			.catch((error: unknown) => error);
+		const announce = sinon.spy(state, "announceChanges");
+		void state.subscribe("user-topic");
 		await clock.tickAsync(0);
+		const first = (announce.firstCall.returnValue as Promise<void>).catch(
+			(error: unknown) => error,
+		);
 		const old = state.relayRootProbeCohort;
 		await state.unsubscribe("user-topic", { force: true });
 		expect(old.controller.signal.aborted).to.equal(true);
 		state.publishMessage.resolves();
-		await state._subscribe([{ key: "user-topic", counter: 1 }]);
+		const reopened = state.subscribe("user-topic");
+		await clock.tickAsync(0);
+		await reopened;
 		expect(await first).to.be.instanceOf(AbortError);
 		oldWrite.reject(new DeliveryError("late old miss"));
 		await clock.tickAsync(0);

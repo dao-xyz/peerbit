@@ -705,7 +705,12 @@ testSetups.forEach((setup) => {
 
 						await waitForResolved(() => expect(db1.log.log.length).to.be.eq(1));
 						await waitForResolved(() => expect(db2.log.log.length).to.be.eq(1));
-						await waitForResolved(() => expect(db3.log.log.length).to.be.eq(1));
+						// db2 has nothing yet when it hears of db3, so db3 gets the entry
+						// from db1, after four trips over the slow connection.
+						await waitForResolved(
+							() => expect(db3.log.log.length).to.be.eq(1),
+							{ timeout: 30_000 },
+						);
 					});
 
 					it("replicates database of large entries", async () => {
