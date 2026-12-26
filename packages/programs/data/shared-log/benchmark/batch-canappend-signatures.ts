@@ -11,7 +11,6 @@ import {
 import { TransportMessage } from "../src/message.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
 import type { SyncProfileEvent } from "../src/sync/index.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import {
 	EventStore,
 	type Operation,
@@ -121,8 +120,7 @@ const kindCountsEqual = (left: KindCounts, right: KindCounts) =>
 const setup = {
 	domain: createReplicationDomainHash("u32"),
 	type: "u32" as const,
-	syncronizer: SimpleSyncronizer,
-	name: "u32-simple-batch-canappend-signatures-benchmark",
+	name: "batch-canappend-signatures-benchmark",
 };
 
 const parseArgs = (argv: string[]): Args => {

@@ -232,7 +232,6 @@ describe("coordinate persistence bounded SQLite deletes", () => {
 			if (++calls === 2) throw failure;
 			return del(options);
 		});
-		const completed = sinon.spy(shared.coordinateToHash, "add");
 		const entry = entries.at(-1)!;
 		const error = await coordinator
 			.persistCoordinate({
@@ -248,10 +247,6 @@ describe("coordinate persistence bounded SQLite deletes", () => {
 			);
 		expect(error).to.equal(failure);
 		expect(calls).to.equal(2);
-		expect(
-			completed.called,
-			"failed delete cannot complete the replacement cache",
-		).to.equal(false);
 		const owner = await store.log.log.entryIndex.acquireHashMutationLocks([
 			entry.hash,
 		]);

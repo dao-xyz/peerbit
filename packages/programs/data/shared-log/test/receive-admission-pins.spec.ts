@@ -29,24 +29,19 @@ import sinon from "sinon";
 import { NativeDurableCommitError } from "../src/errors.js";
 import {
 	RequestIPruneV2,
-	ResponseIPruneV2,
 	StashBackedRawExchangeHeadsMessage,
 	SyncCapabilitiesMessage,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
 import { AddedReplicationInfoV2Message } from "../src/replication.js";
-import {
-	ConfirmEntriesMessage,
-	RequestMaybeSync,
-	SimpleSyncronizer,
-} from "../src/sync/simple.js";
+import { ConfirmEntriesMessage } from "../src/sync/messages.js";
+import { NO_ANSWER, OfferEntries } from "../src/sync/repair.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 const setup = {
 	domain: createReplicationDomainHash("u32"),
 	type: "u32" as const,
-	syncronizer: SimpleSyncronizer,
-	name: "u32-simple-receive-admission-pins",
+	name: "receive-admission-pins",
 };
 
 describe("receive admission replication-info recovery epoch", () => {
@@ -479,18 +474,13 @@ describe("receive admission opening-barrier windows", () => {
 			const scheduleRequests = sinon
 				.stub(sharedLog, "scheduleReplicationInfoRequests")
 				.callsFake(() => {});
-			const parkMessage = new RequestMaybeSync({ hashes: [] });
-			const originalSynchronizerOnMessage =
-				sharedLog.syncronizer.onMessage.bind(sharedLog.syncronizer);
-			const synchronizer = sinon
-				.stub(sharedLog.syncronizer, "onMessage")
-				.callsFake(async (message: unknown, context: unknown) => {
-					if (message === parkMessage) {
-						parkEntered.resolve();
-						await releasePark.promise;
-						return true;
-					}
-					return originalSynchronizerOnMessage(message, context);
+			const parkMessage = new OfferEntries({ keys: BigUint64Array.of() });
+			const answer = sinon
+				.stub(sharedLog._repair, "answer")
+				.callsFake(async () => {
+					parkEntered.resolve();
+					await releasePark.promise;
+					return NO_ANSWER;
 				});
 
 			try {
@@ -551,7 +541,7 @@ describe("receive admission opening-barrier windows", () => {
 						(value): value is Promise<void> => value != null,
 					),
 				);
-				synchronizer.restore();
+				answer.restore();
 				scheduleRequests.restore();
 			}
 		} finally {
@@ -561,16 +551,10 @@ describe("receive admission opening-barrier windows", () => {
 	});
 });
 
-// Stage-4.5 PR-2 pinning tests (P5-P7). These pin the dispatcher facts that
+// Stage-4.5 PR-2 pinning tests (P6-P7). These pin the dispatcher facts that
 // must survive the extraction of the five cold control-plane branches out of
 // `onMessage` (both checked-prune protocol arms and the three
 // replication-info arms):
-//
-// P5. DISPATCH PRECEDENCE: the control-plane arms declared ahead of the
-//     synchronizer delegation (checked prune, ConfirmEntries,
-//     SyncCapabilities) never reach `syncronizer.onMessage`, and the arms
-//     declared behind it (RequestReplicationInfoMessage) run only when the
-//     synchronizer declines.
 //
 // P6. LEASE ONE-SHOT: a replication-info announcement releases its receive
 //     lease BEFORE joining the per-peer apply lane (a stalled lane does not
@@ -581,73 +565,6 @@ describe("receive admission opening-barrier windows", () => {
 //     classifier (AccessError/BorshError/AbortError swallowed while
 //     NativeDurableCommitError propagates), and the wire-stash release in
 //     the finally runs exactly once, before the poison recheck.
-
-describe("receive admission control-plane dispatch precedence", () => {
-	it("handles prune, confirm and capability messages ahead of the synchronizer", async () => {
-		const session = await TestSession.disconnected(2);
-		try {
-			const store = new EventStore<string, any>();
-			const source = await session.peers[0].open(store.clone(), {
-				args: { replicate: false, setup },
-			});
-			const target = await session.peers[1].open(store.clone(), {
-				args: { replicate: false, setup },
-			});
-			const sharedLog = target.log as any;
-			const sourceKey = source.node.identity.publicKey;
-			const sourceHash = sourceKey.hashcode();
-			sharedLog._peerSessions.rotate(sourceHash, "opening");
-
-			const synchronizer = sinon.spy(sharedLog.syncronizer, "onMessage");
-			const removeKnown = sinon.spy(sharedLog, "removeEntriesKnownByPeer");
-			const admit = sinon
-				.stub(sharedLog, "admitAndSendCheckedPruneGrants")
-				.resolves({ missing: [], admitted: [] });
-			const pendingDelete = sinon.spy(
-				sharedLog._checkedPrune,
-				"getPendingDelete",
-			);
-			const markKnown = sinon.spy(sharedLog, "markEntriesKnownByPeer");
-			try {
-				const pruneRequest = new RequestIPruneV2({
-					requests: [{ hash: "hash-a", requestId: new Uint8Array(32) }],
-				});
-				await target.log.onMessage(pruneRequest, { from: sourceKey } as any);
-				expect(removeKnown.calledOnce).to.be.true;
-				expect(admit.calledOnce).to.be.true;
-
-				const pruneResponse = new ResponseIPruneV2({
-					requests: [{ hash: "hash-a", requestId: new Uint8Array(32) }],
-				});
-				await target.log.onMessage(pruneResponse, { from: sourceKey } as any);
-				expect(pendingDelete.calledOnce).to.be.true;
-
-				const confirm = new ConfirmEntriesMessage({ hashes: ["hash-a"] });
-				await target.log.onMessage(confirm, { from: sourceKey } as any);
-				expect(markKnown.calledOnce).to.be.true;
-
-				const capabilities = new SyncCapabilitiesMessage({ capabilities: 3 });
-				await target.log.onMessage(capabilities, { from: sourceKey } as any);
-				expect(sharedLog._peerSyncCapabilities.get(sourceHash)).to.equal(3);
-
-				// None of the pre-delegation arms consulted the synchronizer.
-				const seen = synchronizer.getCalls().map((call) => call.args[0]);
-				expect(seen).to.not.include(pruneRequest);
-				expect(seen).to.not.include(pruneResponse);
-				expect(seen).to.not.include(confirm);
-				expect(seen).to.not.include(capabilities);
-			} finally {
-				synchronizer.restore();
-				removeKnown.restore();
-				admit.restore();
-				pendingDelete.restore();
-				markKnown.restore();
-			}
-		} finally {
-			await session.stop();
-		}
-	});
-});
 
 describe("receive admission control-plane lease one-shot", () => {
 	it("releases the receive lease before the apply lane and never twice", async () => {
@@ -825,19 +742,19 @@ describe("receive admission receive error envelope", () => {
 				admit.restore();
 
 				// BorshError from the confirm arm is swallowed.
-				const markKnown = sinon
-					.stub(sharedLog, "markEntriesKnownByPeer")
+				const confirm = sinon
+					.stub(sharedLog._expectedConfirmations, "confirm")
 					.throws(new BorshError("pinned"));
 				await target.log.onMessage(
 					new ConfirmEntriesMessage({ hashes: ["hash-a"] }),
 					{ from: sourceKey } as any,
 				);
-				expect(markKnown.calledOnce).to.be.true;
-				markKnown.restore();
+				expect(confirm.calledOnce).to.be.true;
+				confirm.restore();
 
 				// NativeDurableCommitError is the one class the envelope rethrows.
-				const removeKnown = sinon
-					.stub(sharedLog, "removeEntriesKnownByPeer")
+				const removeSent = sinon
+					.stub(sharedLog._checkedPrune, "removeRequestsSent")
 					.throws(new NativeDurableCommitError(new Error("pinned")));
 				await expect(
 					target.log.onMessage(
@@ -847,8 +764,8 @@ describe("receive admission receive error envelope", () => {
 						{ from: sourceKey } as any,
 					),
 				).to.be.rejectedWith(NativeDurableCommitError);
-				expect(removeKnown.calledOnce).to.be.true;
-				removeKnown.restore();
+				expect(removeSent.calledOnce).to.be.true;
+				removeSent.restore();
 			} finally {
 				send.restore();
 			}

@@ -1692,9 +1692,6 @@ importers:
       '@dao-xyz/borsh':
         specifier: ^6.0.0
         version: 6.0.1
-      '@libp2p/crypto':
-        specifier: ^5.1.24
-        version: 5.1.24
       '@peerbit/any-store':
         specifier: workspace:*
         version: link:../../../utils/any-store/any-store
@@ -1716,9 +1713,6 @@ importers:
       '@peerbit/indexer-interface':
         specifier: workspace:*
         version: link:../../../utils/indexer/interface
-      '@peerbit/indexer-sqlite3':
-        specifier: workspace:*
-        version: link:../../../utils/indexer/sqlite3
       '@peerbit/log':
         specifier: workspace:*
         version: link:../../../log
@@ -1734,9 +1728,6 @@ importers:
       '@peerbit/pubsub-interface':
         specifier: workspace:*
         version: link:../../../transport/pubsub-interface
-      '@peerbit/riblt':
-        specifier: workspace:*
-        version: link:../../../utils/rateless-iblt
       '@peerbit/rpc':
         specifier: workspace:*
         version: link:../../rpc
@@ -1746,49 +1737,46 @@ importers:
       '@peerbit/time':
         specifier: workspace:*
         version: link:../../../utils/time
-      json-stringify-deterministic:
-        specifier: ^1.0.7
-        version: 1.0.12
       p-defer:
         specifier: ^4.0.0
         version: 4.0.1
-      p-each-series:
-        specifier: ^3.0.0
-        version: 3.0.0
       p-queue:
         specifier: ^8.0.1
         version: 8.1.1
-      pidusage:
-        specifier: ^4.0.1
-        version: 4.0.1
-      pino:
-        specifier: ^9.4.0
-        version: 9.14.0
       uint8arrays:
         specifier: ^5.1.0
         version: 5.1.1
     devDependencies:
+      '@libp2p/crypto':
+        specifier: ^5.1.24
+        version: 5.1.24
       '@peerbit/any-store-rust':
         specifier: workspace:*
         version: link:../../../utils/any-store/rust
       '@peerbit/indexer-rust':
         specifier: workspace:*
         version: link:../../../utils/indexer/rust
-      '@peerbit/indexer-simple':
+      '@peerbit/indexer-sqlite3':
         specifier: workspace:*
-        version: link:../../../utils/indexer/simple
+        version: link:../../../utils/indexer/sqlite3
       '@peerbit/test-utils':
         specifier: workspace:*
         version: link:../../../clients/test-utils
-      '@types/libsodium-wrappers':
-        specifier: ^0.7.14
-        version: 0.7.14
       '@types/pidusage':
         specifier: ^2.0.5
         version: 2.0.5
+      json-stringify-deterministic:
+        specifier: ^1.0.7
+        version: 1.0.12
+      p-each-series:
+        specifier: ^3.0.0
+        version: 3.0.0
       peerbit:
         specifier: workspace:*
         version: link:../../../clients/peerbit
+      pidusage:
+        specifier: ^4.0.1
+        version: 4.0.1
       uuid:
         specifier: ^11.1.1
         version: 11.1.1

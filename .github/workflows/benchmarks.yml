@@ -12,8 +12,7 @@ permissions: {}
 jobs:
   bench:
     runs-on: ubuntu-22.04
-    # The slowest configured sweep can spend up to 120 seconds per batch size;
-    # two hours leaves ample install/build headroom without the default six-hour exposure.
+    # Two installs, two builds and two passes of every selected suite.
     timeout-minutes: 120
     permissions:
       contents: read
@@ -134,10 +133,8 @@ jobs:
             core.setOutput('head_repo', headRepo);
             core.setOutput('same_repo', sameRepo ? 'true' : 'false');
 
-            const touchedSharedLog = filenames.some(
-              (p) =>
-                p.startsWith('packages/programs/data/shared-log/') ||
-                p.startsWith('packages/utils/rateless-iblt/'),
+            const touchedSharedLog = filenames.some((p) =>
+              p.startsWith('packages/programs/data/shared-log/'),
             );
             const touchedIngestStack = filenames.some(
               (p) =>
@@ -268,19 +265,8 @@ jobs:
         env:
           NODE_OPTIONS: --no-warnings
           BENCH_JSON: "1"
-          RIBLT_SIZES: "1000,10000,50000"
-          RIBLT_WARMUP: "2"
-          RIBLT_ITERATIONS: "10"
-          SWEEP_BATCH_SIZES: "256,512,1024,4096,16384,65536"
-          SWEEP_ENTRY_COUNT: "20000"
-          SWEEP_WARMUP_RUNS: "0"
-          SWEEP_RUNS: "1"
-          SWEEP_TIMEOUT: "120000"
         run: |
           mkdir -p "$GITHUB_WORKSPACE/bench-results/base"
-          node --loader ts-node/esm ./benchmark/rateless-iblt-startsync-cache.ts > "$GITHUB_WORKSPACE/bench-results/base/rateless-iblt-startsync-cache.json"
-          node --loader ts-node/esm ./benchmark/rateless-iblt-sender-startsync.ts > "$GITHUB_WORKSPACE/bench-results/base/rateless-iblt-sender-startsync.json"
-          node --loader ts-node/esm ./benchmark/sync-batch-sweep.ts > "$GITHUB_WORKSPACE/bench-results/base/sync-batch-sweep.json"
           node --loader ts-node/esm ./benchmark/pid-convergence.ts > "$GITHUB_WORKSPACE/bench-results/base/pid-convergence.json"
 
       - name: Run document benchmarks (base)
@@ -364,19 +350,8 @@ jobs:
         env:
           NODE_OPTIONS: --no-warnings
           BENCH_JSON: "1"
-          RIBLT_SIZES: "1000,10000,50000"
-          RIBLT_WARMUP: "2"
-          RIBLT_ITERATIONS: "10"
-          SWEEP_BATCH_SIZES: "256,512,1024,4096,16384,65536"
-          SWEEP_ENTRY_COUNT: "20000"
-          SWEEP_WARMUP_RUNS: "0"
-          SWEEP_RUNS: "1"
-          SWEEP_TIMEOUT: "120000"
         run: |
           mkdir -p "$GITHUB_WORKSPACE/bench-results/head"
-          node --loader ts-node/esm ./benchmark/rateless-iblt-startsync-cache.ts > "$GITHUB_WORKSPACE/bench-results/head/rateless-iblt-startsync-cache.json"
-          node --loader ts-node/esm ./benchmark/rateless-iblt-sender-startsync.ts > "$GITHUB_WORKSPACE/bench-results/head/rateless-iblt-sender-startsync.json"
-          node --loader ts-node/esm ./benchmark/sync-batch-sweep.ts > "$GITHUB_WORKSPACE/bench-results/head/sync-batch-sweep.json"
           node --loader ts-node/esm ./benchmark/pid-convergence.ts > "$GITHUB_WORKSPACE/bench-results/head/pid-convergence.json"
 
       - name: Run document benchmarks (head)
@@ -495,18 +470,6 @@ jobs:
             // derives from it. A typo here turns tasks UNKNOWN rather than
             // silently blessing them, which is the safe failure direction.
             const suites = [
-              {
-                file: 'rateless-iblt-startsync-cache.json',
-                title: 'shared-log: StartSync local decoder cache',
-              },
-              {
-                file: 'rateless-iblt-sender-startsync.json',
-                title: 'shared-log: sender StartSync setup (onMaybeMissingEntries)',
-              },
-              {
-                file: 'sync-batch-sweep.json',
-                title: 'shared-log: sync catch-up batch sweep (including large-edge batch)',
-              },
               {
                 file: 'pid-convergence.json',
                 title: 'shared-log: PID convergence (model)',

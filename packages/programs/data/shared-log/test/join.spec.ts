@@ -6,7 +6,6 @@ import { expect } from "chai";
 import pDefer from "p-defer";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
 import { createReplicationDomainTime } from "../src/replication-domain-time.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 type JoinPeerServices = TestSession["peers"][number]["services"] & {
@@ -535,7 +534,6 @@ describe("join", () => {
 				setup: {
 					domain: createReplicationDomainHash("u32"),
 					name: "u32-hash",
-					syncronizer: SimpleSyncronizer,
 					type: "u32",
 				},
 				waitForReplicatorTimeout: 1e3,
@@ -551,7 +549,6 @@ describe("join", () => {
 					setup: {
 						domain: createReplicationDomainHash("u32"),
 						name: "u32-hash",
-						syncronizer: SimpleSyncronizer,
 						type: "u32",
 					},
 					waitForReplicatorTimeout: 1e3,

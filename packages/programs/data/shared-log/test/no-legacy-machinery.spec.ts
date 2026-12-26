@@ -144,9 +144,6 @@ describe("no legacy machinery", () => {
 		log._peerSessions.unblockReplicationInfo(remoteHash);
 		log._peerSessions.markOpen(remoteHash, peerSession);
 
-		const synchronizer = sinon
-			.stub(log.syncronizer, "onMessage")
-			.resolves(false);
 		const activity = sinon.spy(log._liveness, "markReplicatorActivity");
 		const add = sinon.spy(log, "addReplicationRange");
 		const remove = sinon.spy(log, "removeReplicationRanges");
@@ -165,10 +162,9 @@ describe("no legacy machinery", () => {
 				message: { header: { session: 1n, timestamp: BigInt(index + 1) } },
 			} as any);
 		}
-		// No lease, no synchronizer work, no liveness, no mutation, no reply,
+		// No lease, no liveness, no mutation, no reply,
 		// no apply-lane row and no per-peer V2 receive state: nothing applied.
 		expect(acquireLease.notCalled).to.be.true;
-		expect(synchronizer.notCalled).to.be.true;
 		expect(activity.notCalled).to.be.true;
 		expect(add.notCalled).to.be.true;
 		expect(remove.notCalled).to.be.true;

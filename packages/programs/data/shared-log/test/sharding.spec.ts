@@ -12,23 +12,15 @@ import {
 	RequestIPruneV2,
 	ResponseIPruneV2,
 } from "../src/exchange-heads.js";
-import {
-	type ReplicationDomainHash,
-	createReplicationDomainHash,
-} from "../src/replication-domain-hash.js";
+import { type ReplicationDomainHash } from "../src/replication-domain-hash.js";
 import {
 	AbsoluteReplicas,
 	AddedReplicationInfoV2Message,
 	FullReplicationInfoV2Message,
 } from "../src/replication.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
+import { ConfirmEntriesMessage } from "../src/sync/messages.js";
 import { CompareBuckets, OfferEntries } from "../src/sync/repair.js";
 import {
-	ConfirmEntriesMessage,
-	SimpleSyncronizer,
-} from "../src/sync/simple.js";
-import {
-	type TestSetupConfig,
 	checkBounded,
 	checkIfSetupIsUsed,
 	collectMessagesFn,
@@ -37,30 +29,10 @@ import {
 	getReceivedHeads,
 	slowDownMessagesWithSeed,
 	slowDownPubSubWritesWithSeed,
+	testSetups,
 	waitForConverged,
 } from "./utils.js";
 import { EventStore } from "./utils/stores/event-store.js";
-
-export const testSetups: TestSetupConfig<any>[] = [
-	{
-		domain: createReplicationDomainHash("u32"),
-		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple",
-	},
-	/* {
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: SimpleSyncronizer,
-		name: "u64-simple",
-	}, */
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: RatelessIBLTSynchronizer,
-		name: "u64-iblt",
-	},
-];
 
 type CheckedPrunePendingDelete = {
 	requestId: Uint8Array;
@@ -198,9 +170,9 @@ testSetups.forEach((setup) => {
 			});
 
 			const sampleSize = 200; // must be < 255
-			const shardingSmallEntryCount = setup.name === "u64-iblt" ? 30 : 60;
-			const shardingMediumEntryCount = setup.name === "u64-iblt" ? 60 : 100;
-			const shardingThreePeerEntryCount = setup.name === "u64-iblt" ? 60 : 20;
+			const shardingSmallEntryCount = setup.name === "u64" ? 30 : 60;
+			const shardingMediumEntryCount = setup.name === "u64" ? 60 : 100;
+			const shardingThreePeerEntryCount = setup.name === "u64" ? 60 : 20;
 			const largeEntryCount = 1000;
 			const shardingWriteBatchSize = 1;
 
@@ -417,7 +389,6 @@ testSetups.forEach((setup) => {
 					const expected = expectedByPeer?.get(peer) ?? expectedHashes;
 					const actual = actualByPeer.get(peer) ?? new Set<string>();
 					const prunable = await db.log.getPrunable().catch(() => []);
-					const sync = log.syncronizer as any;
 					rows.push({
 						peer,
 						expected: [...expected],
@@ -440,16 +411,7 @@ testSetups.forEach((setup) => {
 								...(log._checkedPrune.retries ?? new Map()).values(),
 							].filter((state: { timer?: unknown }) => state.timer).length,
 						},
-						sync: {
-							pending: sync.pending,
-							queued: sync.syncInFlightQueue?.size,
-							inFlight: [...(sync.syncInFlight ?? new Map()).entries()].map(
-								([target, hashes]: [string, Map<string, unknown>]) => ({
-									target,
-									hashes: hashes.size,
-								}),
-							),
-						},
+						awaited: log._repair?.senders(),
 					});
 				}
 				console.error(
@@ -849,7 +811,7 @@ testSetups.forEach((setup) => {
 				expect(log._checkedPrune.requestIPruneSent.has(entry.hash)).false;
 			});
 
-			const countIdleUnderReplicatedEntries = async (
+			const countUnderReplicatedEntries = async (
 				minReplicas: number,
 				...dbs: { log: EventStore<string, ReplicationDomainHash<any>>["log"] }[]
 			) => {
@@ -862,12 +824,8 @@ testSetups.forEach((setup) => {
 						);
 					}
 				}
-				return [...replicasByHash.entries()].filter(
-					([hash, replicas]) =>
-						replicas < minReplicas &&
-						dbs.every(
-							(db) => db.log.syncronizer.syncInFlight.has(hash) === false,
-						),
+				return [...replicasByHash.values()].filter(
+					(replicas) => replicas < minReplicas,
 				).length;
 			};
 			const waitForReplicationCoverageSettled = async (
@@ -898,7 +856,7 @@ testSetups.forEach((setup) => {
 							);
 						}
 						expect(
-							await countIdleUnderReplicatedEntries(minReplicas, ...dbs),
+							await countUnderReplicatedEntries(minReplicas, ...dbs),
 						).equal(0);
 					},
 					{ timeout: 180_000, delayInterval: 500 },
@@ -1086,7 +1044,7 @@ testSetups.forEach((setup) => {
 					async () => {
 						const prunable1 = await db1.log.getPrunable();
 						const prunable2 = await db2.log.getPrunable();
-						if (setup.name === "u64-iblt") {
+						if (setup.name === "u64") {
 							expect(prunable1.length + prunable2.length).to.be.at.most(10);
 						} else {
 							expect(prunable1).length(0);
@@ -1150,8 +1108,8 @@ testSetups.forEach((setup) => {
 					// above the ideal half split after coverage has settled. Keep this
 					// as a coarse distribution check instead of an exact prune-boundary
 					// assertion.
-					setup.name === "u64-iblt" ? 0.3 : 1 / 3,
-					setup.name === "u64-iblt" ? 0.7 : 0.9,
+					setup.name === "u64" ? 0.3 : 1 / 3,
+					setup.name === "u64" ? 0.7 : 0.9,
 					db1,
 					db2,
 				);
@@ -1208,8 +1166,8 @@ testSetups.forEach((setup) => {
 				// both peers to carry a meaningful share.
 				await checkBounded(
 					entryCount,
-					setup.name === "u64-iblt" ? 0.25 : 0.3,
-					setup.name === "u64-iblt" ? 0.75 : 0.9,
+					setup.name === "u64" ? 0.25 : 0.3,
+					setup.name === "u64" ? 0.75 : 0.9,
 					db1,
 					db2,
 				);
@@ -1283,7 +1241,7 @@ testSetups.forEach((setup) => {
 				]);
 				await waitForParticipationToSettle(db1, db2, db3);
 				await waitForReplicationCoverageSettled([db1, db2, db3], 2, entryCount);
-				if (setup.name === "u64-iblt") {
+				if (setup.name === "u64") {
 					// `waitForParticipationToSettle()` and coverage checks already
 					// give the redistribution time to settle. An extra polling loop on exact
 					// participation closeness can hang in CI even when the final sharding shape is
@@ -1302,7 +1260,7 @@ testSetups.forEach((setup) => {
 				// one-entry pruning boundary.
 				await checkBounded(
 					entryCount,
-					setup.name === "u32-simple" ? 0.35 : 0.2,
+					setup.name === "u32" ? 0.35 : 0.2,
 					1,
 					db1,
 					db2,
@@ -1412,7 +1370,7 @@ testSetups.forEach((setup) => {
 				);
 
 				const entryCount =
-					setup.name === "u64-iblt"
+					setup.name === "u64"
 						? shardingSmallEntryCount
 						: shardingMediumEntryCount;
 				const appendedEntries: Array<
@@ -1493,7 +1451,7 @@ testSetups.forEach((setup) => {
 				);
 			});
 
-			(setup.name === "u32-simple" ? it : it.skip)(
+			(setup.name === "u32" ? it : it.skip)(
 				"reproduces bounded prune convergence under delayed join traffic",
 				async function () {
 					// Budget for the liveness window under active chaos (300s) plus the
@@ -1720,7 +1678,7 @@ testSetups.forEach((setup) => {
 								async () => {
 									await checkBounded(entryCount, 0.5, 0.9, db1, db2, db3);
 									expect(
-										await countIdleUnderReplicatedEntries(2, db1, db2, db3),
+										await countUnderReplicatedEntries(2, db1, db2, db3),
 									).equal(0);
 								},
 								{ timeout: 120_000, delayInterval: 500 },
@@ -1737,7 +1695,7 @@ testSetups.forEach((setup) => {
 										await delay(1_000);
 									}
 									expect(
-										await countIdleUnderReplicatedEntries(2, db1, db2, db3),
+										await countUnderReplicatedEntries(2, db1, db2, db3),
 									).equal(0);
 								},
 								{ timeout: 120_000, delayInterval: 1_000 },
@@ -1764,7 +1722,7 @@ testSetups.forEach((setup) => {
 				},
 			);
 
-			(setup.name === "u64-iblt" ? it : it.skip)(
+			(setup.name === "u64" ? it : it.skip)(
 				"survives deterministic delayed join and leave churn",
 				async () => {
 					await resetSession();
@@ -1945,7 +1903,7 @@ testSetups.forEach((setup) => {
 				},
 			);
 
-			(setup.name === "u64-iblt" ? it : it.skip)(
+			(setup.name === "u64" ? it : it.skip)(
 				"survives deterministic pubsub join and leave churn",
 				async () => {
 					await resetSession();
@@ -2352,7 +2310,7 @@ testSetups.forEach((setup) => {
 			});
 
 			it("sends redistributed entries again when they get lost after a peer left", async function () {
-				if (setup.name !== "u64-iblt") {
+				if (setup.name !== "u64") {
 					this.skip();
 				}
 
@@ -2446,7 +2404,7 @@ testSetups.forEach((setup) => {
 				// u64 sample correctness-sized so the final leave/rebalance path is what we are
 				// testing, not coverage-driven runtime.
 				const entryCount =
-					setup.name === "u64-iblt"
+					setup.name === "u64"
 						? shardingSmallEntryCount
 						: shardingMediumEntryCount;
 				const appendedEntries: Entry<any>[] = [];
@@ -3193,7 +3151,7 @@ testSetups.forEach((setup) => {
 			});
 
 			it("retries observer handoff when initial unreplicate delivery is dropped", async function () {
-				if (setup.name !== "u64-iblt") {
+				if (setup.name !== "u64") {
 					this.skip();
 				}
 				const COUNT = 10;
@@ -3391,7 +3349,7 @@ testSetups.forEach((setup) => {
 						// checked-prune timers are still converging. Keep the u64/IBLT variant
 						// active for this storage-limit objective and avoid making the full
 						// PR matrix depend on this unstable model-level assertion.
-						(setup.name === "u32-simple" ? it.skip : it)(
+						(setup.name === "u32" ? it.skip : it)(
 							"inserting half limited",
 							async () => {
 								db1 = await session.peers[0].open(
@@ -3433,7 +3391,7 @@ testSetups.forEach((setup) => {
 
 								const data = toBase64(randomBytes(5.5e2)); // about 1kb
 								const insertingHalfLimitedEntryCount =
-									setup.name === "u64-iblt" ? 500 : largeEntryCount;
+									setup.name === "u64" ? 500 : largeEntryCount;
 
 								for (let i = 0; i < insertingHalfLimitedEntryCount; i++) {
 									await db1.add(data, { meta: { next: [] } });
@@ -3507,7 +3465,7 @@ testSetups.forEach((setup) => {
 
 							const data = toBase64(randomBytes(5.5e2)); // about 1kb
 							const joiningHalfLimitedEntryCount =
-								setup.name === "u64-iblt" ? 500 : largeEntryCount;
+								setup.name === "u64" ? 500 : largeEntryCount;
 
 							for (let i = 0; i < joiningHalfLimitedEntryCount; i++) {
 								await db2.add(data, { meta: { next: [] } });
@@ -3811,7 +3769,7 @@ testSetups.forEach((setup) => {
 									).lessThan(
 										Math.max(
 											(memoryLimit / 100) * 12,
-											setup.name === "u64-iblt" ? 25_000 : 20_000,
+											setup.name === "u64" ? 25_000 : 20_000,
 										),
 									);
 								},

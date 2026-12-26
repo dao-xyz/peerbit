@@ -124,11 +124,8 @@ jobs:
 
           case "$PROFILE" in
             sync-phase)
-              node --loader ts-node/esm ./benchmark/sync-phase-profile.ts \
-                --entries 20000 \
-                --seededEntries 10000 \
-                --runs 1 \
-                --json > "$destination"
+              CATCHUP_SETUPS=u64 CATCHUP_COUNT=20000 CATCHUP_PROFILE=1 \
+                node --loader ts-node/esm ./benchmark/sync-catchup.ts > "$destination"
               ;;
             receive-prune)
               node --loader ts-node/esm ./benchmark/receive-prune.ts > "$destination"
@@ -192,7 +189,7 @@ jobs:
             const file = process.env.PROFILE_RESULT;
             const result = JSON.parse(readFileSync(file, "utf8"));
             const expectedNames = {
-              "sync-phase": "shared-log-sync-phase-profile",
+              "sync-phase": "shared-log-sync-catchup",
               "receive-prune": "shared-log-receive-prune",
               "scale-lifecycle-trim": "shared-log-lifecycle-census",
               "scale-cut-lifecycle": "shared-log-cut-lifecycle-census",
@@ -207,7 +204,8 @@ jobs:
             if (result.name !== expectedName) {
               throw new Error(`${file} has profile name '${result.name}', expected '${expectedName}'`);
             }
-            const rows = result.runs ?? result.aggregateRows ?? result.rows;
+            const rows =
+              result.runs ?? result.aggregateRows ?? result.rows ?? result.tasks;
             if (!Array.isArray(rows) || rows.length === 0) {
               throw new Error(`${file} carries no measured profile rows`);
             }

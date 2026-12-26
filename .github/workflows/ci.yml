@@ -415,7 +415,7 @@ jobs:
           packages/transport/pubsub/dist/test/stale-root-cold-join.spec.js
           packages/transport/pubsub/dist/test/fanout-tree-bootstrap-dials.spec.js
           packages/clients/peerbit/dist/test/blocks-provider-directory.spec.js
-      - name: Test synchronizer teardown without retries or forced exit
+      - name: Test receive teardown without retries or forced exit
         timeout-minutes: 3
         env:
           AEGIR_RUNNER: node
@@ -425,15 +425,9 @@ jobs:
           --no-config --no-package --require chai-extend/chai-global.js
           --timeout 60000 --retries 0 --no-exit
           packages/programs/data/shared-log/dist/test/lifecycle.spec.js
-          packages/programs/data/shared-log/dist/test/receive-drain-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-parent-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-admission.spec.js
           packages/log/dist/test/join-cancellation.spec.js
-          packages/programs/data/shared-log/dist/test/sync-memory-pins.spec.js
-          packages/programs/data/shared-log/dist/test/rateless-iblt.spec.js
-          packages/programs/data/shared-log/dist/test/rateless-iblt-cache.spec.js
-          packages/programs/data/shared-log/dist/test/sync-session.spec.js
-          packages/programs/data/shared-log/dist/test/sync-chunking.spec.js
 
   test_push:
     if: github.event_name == 'push'
@@ -983,7 +977,6 @@ jobs:
           --timeout 60000 --retries 0 --no-exit
           packages/programs/data/shared-log/dist/test/one-sided-capability-recovery.spec.js
           packages/programs/data/shared-log/dist/test/receive-parent-cancellation.spec.js
-          packages/programs/data/shared-log/dist/test/receive-drain-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-coordinate-cancellation.spec.js
           packages/programs/data/shared-log/dist/test/receive-coordinate-notifications.spec.js
           packages/programs/data/shared-log/dist/test/receive-coordinate-reopen.spec.js

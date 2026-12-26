@@ -20,18 +20,14 @@ import {
 	AddedReplicationInfoV2Message,
 	FullReplicationInfoV2Message,
 } from "../src/replication.js";
-import {
-	ConfirmEntriesMessage,
-	RequestMaybeSync,
-	SimpleSyncronizer,
-} from "../src/sync/simple.js";
+import { ConfirmEntriesMessage } from "../src/sync/messages.js";
+import { NO_ANSWER, OfferEntries } from "../src/sync/repair.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 const setup = {
 	domain: createReplicationDomainHash("u32"),
 	type: "u32" as const,
-	syncronizer: SimpleSyncronizer,
-	name: "u32-simple-receive-admission",
+	name: "receive-admission",
 };
 
 const exchange = (entry: Entry<any>, gidRefrences: string[] = []) =>
@@ -67,18 +63,15 @@ describe("receive admission", () => {
 			const sharedLog = target.log as any;
 			const sourceKey = source.node.identity.publicKey;
 			const sourceHash = sourceKey.hashcode();
-			const originalDisconnected =
-				sharedLog.syncronizer.onPeerDisconnected.bind(sharedLog.syncronizer);
-			const disconnected = sinon
-				.stub(sharedLog.syncronizer, "onPeerDisconnected")
+			const originalDrain = sharedLog.drainPeerReceiveHandlers.bind(sharedLog);
+			const drain = sinon
+				.stub(sharedLog, "drainPeerReceiveHandlers")
 				.callsFake(async (...args: unknown[]) => {
-					const peerHash = args[0] as string;
-					if (peerHash === sourceHash) {
-						cleanupEntered.resolve();
-						await releaseCleanup.promise;
-					}
-					return originalDisconnected(peerHash);
+					cleanupEntered.resolve();
+					await releaseCleanup.promise;
+					return originalDrain(args[0]);
 				});
+			const confirm = sinon.spy(sharedLog._expectedConfirmations, "confirm");
 
 			try {
 				const unsubscribe = sharedLog._onUnsubscription({
@@ -96,9 +89,7 @@ describe("receive admission", () => {
 					} as any),
 				]);
 
-				expect(sharedLog._entryKnownPeers.has("late-confirm")).to.be.false;
-				expect(sharedLog._entryKnownPeerObservedAt.has("late-confirm")).to.be
-					.false;
+				expect(confirm.called).to.be.false;
 				expect(sharedLog._peerSyncCapabilities.has(sourceHash)).to.be.false;
 				expect(sharedLog._liveness._replicatorLastActivityAt.has(sourceHash)).to
 					.be.false;
@@ -111,7 +102,7 @@ describe("receive admission", () => {
 					.to.be.false;
 			} finally {
 				releaseCleanup.resolve();
-				disconnected.restore();
+				drain.restore();
 			}
 		} finally {
 			releaseCleanup.resolve();
@@ -178,10 +169,7 @@ describe("receive admission", () => {
 			const scheduleRequests = sinon
 				.stub(sharedLog, "scheduleReplicationInfoRequests")
 				.callsFake(() => {});
-			const synchronizerOnMessage = sinon.spy(
-				sharedLog.syncronizer,
-				"onMessage",
-			);
+			const answer = sinon.spy(sharedLog._repair, "answer");
 
 			try {
 				const subscription = sharedLog._onSubscription({
@@ -190,16 +178,17 @@ describe("receive admission", () => {
 				expect(sharedLog._peerSessions.isReplicationInfoBlocked(sourceHash)).to.be
 					.true;
 
-				await target.log.onMessage(new RequestMaybeSync({ hashes: [] }), {
-					from: sourceKey,
-				} as any);
+				await target.log.onMessage(
+					new OfferEntries({ keys: BigUint64Array.of() }),
+					{ from: sourceKey } as any,
+				);
 				await subscription;
 
-				expect(synchronizerOnMessage.calledOnce).to.be.true;
+				expect(answer.calledOnce).to.be.true;
 				expect(sharedLog._peerSessions.isReplicationInfoBlocked(sourceHash)).to.be
 					.false;
 			} finally {
-				synchronizerOnMessage.restore();
+				answer.restore();
 				scheduleRequests.restore();
 			}
 		} finally {
@@ -389,8 +378,8 @@ describe("receive admission", () => {
 				.stub(sharedLog, "scheduleReplicationInfoRequests")
 				.callsFake(() => {});
 			let receiveCount = 0;
-			const synchronizerOnMessage = sinon
-				.stub(sharedLog.syncronizer, "onMessage")
+			const answer = sinon
+				.stub(sharedLog._repair, "answer")
 				.callsFake(async () => {
 					receiveCount += 1;
 					if (receiveCount === 1) {
@@ -400,12 +389,12 @@ describe("receive admission", () => {
 						currentReceiveEntered.resolve();
 						await releaseCurrentReceive.promise;
 					}
-					return true;
+					return NO_ANSWER;
 				});
 
 			try {
 				oldReceive = target.log.onMessage(
-					new RequestMaybeSync({ hashes: [] }),
+					new OfferEntries({ keys: BigUint64Array.of() }),
 					{ from: sourceKey } as any,
 				);
 				await oldReceiveEntered.promise;
@@ -425,7 +414,7 @@ describe("receive admission", () => {
 
 				let currentReceiveSettled = false;
 				currentReceive = target.log
-					.onMessage(new RequestMaybeSync({ hashes: [] }), {
+					.onMessage(new OfferEntries({ keys: BigUint64Array.of() }), {
 						from: sourceKey,
 					} as any)
 					.then(() => {
@@ -456,7 +445,7 @@ describe("receive admission", () => {
 						(value): value is Promise<void> => value != null,
 					),
 				);
-				synchronizerOnMessage.restore();
+				answer.restore();
 				scheduleRequests.restore();
 			}
 		} finally {
@@ -517,11 +506,6 @@ describe("receive admission", () => {
 				releaseHasMany.resolve();
 				await Promise.all([receive, unsubscribe]);
 
-				expect(sharedLog._entryKnownPeers.get(entry.hash)?.has(sourceHash)).to
-					.not.equal(true);
-				expect(
-					sharedLog._entryKnownPeerObservedAt.get(entry.hash)?.has(sourceHash),
-				).to.not.equal(true);
 				expect(sharedLog._liveness._replicatorLastActivityAt.has(sourceHash)).to
 					.be.false;
 				expect(sharedLog._activeReceiveHandlersByPeer.has(sourceHash)).to.be
@@ -836,9 +820,6 @@ describe("receive admission", () => {
 			const { entry } = await target.add(uuid(), { meta: { next: [] } });
 			const sharedLog = target.log as any;
 			let callbackFinished = false;
-			const synchronizerEntryAdded = sinon
-				.stub(sharedLog.syncronizer, "onEntryAdded")
-				.callsFake(() => {});
 
 			try {
 				sharedLog._pendingIHave.set(entry.hash, {
@@ -851,7 +832,7 @@ describe("receive admission", () => {
 						callbackFinished = true;
 					},
 				});
-				sharedLog.onEntryAdded(entry);
+				sharedLog.onEntryAdded(entry.hash, () => entry);
 				await callbackEntered.promise;
 				expect(sharedLog._pendingIHaveCallbacks.size).to.equal(1);
 
@@ -879,7 +860,6 @@ describe("receive admission", () => {
 				expect(sharedLog._pendingIHaveCallbacks.size).to.equal(0);
 			} finally {
 				releaseCallback.resolve();
-				synchronizerEntryAdded.restore();
 			}
 		} finally {
 			releaseCallback.resolve();
@@ -936,12 +916,9 @@ describe("receive admission", () => {
 			const sendGrants = sinon
 				.stub(sharedLog, "admitAndSendCheckedPruneGrants")
 				.resolves();
-			const synchronizerEntryAdded = sinon
-				.stub(sharedLog.syncronizer, "onEntryAdded")
-				.callsFake(() => {});
 
 			try {
-				sharedLog.onEntryAdded(entry);
+				sharedLog.onEntryAdded(entry.hash, () => entry);
 				await waitForResolved(() => expect(sendGrants.calledOnce).to.be.true);
 				expect(sendGrants.firstCall.args[0]).to.equal(secondHash);
 				expect(sendGrants.firstCall.args[1]).to.deep.equal([
@@ -952,7 +929,6 @@ describe("receive admission", () => {
 				);
 				expect(sharedLog._pendingIHaveCallbacks.size).to.equal(0);
 			} finally {
-				synchronizerEntryAdded.restore();
 				sendGrants.restore();
 			}
 		} finally {
@@ -1306,7 +1282,7 @@ describe("receive admission", () => {
 		}
 	});
 
-	it("falls back from raw hash drops when ownership changes during notification", async () => {
+	it("falls back from raw hash drops when ownership changes during planning", async () => {
 		const session = await TestSession.disconnected(1);
 		try {
 			const target = await session.peers[0].open(new EventStore<string, any>(), {
@@ -1318,10 +1294,18 @@ describe("receive admission", () => {
 			sharedLog._nativeBackbone = {
 				clearPreparedRawReceiveEntries: clearPrepared,
 			};
-			const notify = sinon
-				.stub(sharedLog.syncronizer, "onReceivedEntryHashes")
+			const plan = sinon
+				.stub(sharedLog, "planNativePreparedRawReceiveSelection")
 				.callsFake(async () => {
 					sharedLog.invalidateLeaderSelectionContextCache();
+					return {
+						retainedHashes: [],
+						droppedHashes: ["raw-hash"],
+						groupCount: 1,
+						plannedHashCount: 1,
+						usedNativeFastDropPlan: true,
+						usedLeaderSamplePlans: true,
+					};
 				});
 			const revision = sharedLog._instanceLifecycle._receiveOwnershipRevision;
 			try {
@@ -1330,20 +1314,12 @@ describe("receive admission", () => {
 					hashes: ["raw-hash"],
 					from: target.node.identity.publicKey,
 					fromIsSelf: true,
-					selection: {
-						retainedHashes: [],
-						droppedHashes: ["raw-hash"],
-						groupCount: 1,
-						plannedHashCount: 1,
-						usedNativeFastDropPlan: true,
-						usedLeaderSamplePlans: true,
-					},
 					receiveOwnershipRevision: revision,
 				});
 				expect(dropped).to.equal(false);
 				expect(clearPrepared.called).to.equal(false);
 			} finally {
-				notify.restore();
+				plan.restore();
 				sharedLog._nativeBackbone = originalBackbone;
 			}
 		} finally {

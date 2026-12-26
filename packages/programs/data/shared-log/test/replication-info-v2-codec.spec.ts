@@ -493,9 +493,6 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 		log._peerSessions.unblockReplicationInfo(remoteHash);
 		log._peerSessions.markOpen(remoteHash, peerSession);
 
-		const synchronizer = sinon
-			.stub(log.syncronizer, "onMessage")
-			.resolves(false);
 		const activity = sinon.spy(log._liveness, "markReplicatorActivity");
 		const add = sinon.spy(log, "addReplicationRange");
 		const remove = sinon.spy(log, "removeReplicationRanges");
@@ -527,7 +524,6 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 				} as any);
 			}
 
-			expect(synchronizer.notCalled).to.be.true;
 			expect(activity.notCalled).to.be.true;
 			expect(add.notCalled).to.be.true;
 			expect(remove.notCalled).to.be.true;
@@ -539,7 +535,6 @@ describe("receive admission replication-info V2 decode-only codec", () => {
 				await db.log.replicationIndex.count({ query: { hash: remoteHash } }),
 			).to.equal(0);
 		} finally {
-			synchronizer.restore();
 			activity.restore();
 			add.restore();
 			remove.restore();

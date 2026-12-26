@@ -29,7 +29,6 @@ import {
 } from "../src/exchange-heads.js";
 import { TransportMessage } from "../src/message.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import type { SyncProfileEvent } from "../src/sync/index.js";
 import { EventStore } from "../test/utils/stores/event-store.js";
 
@@ -191,8 +190,7 @@ const scenarios = parseScenarios(process.env.RECEIVE_PRUNE_SCENARIOS);
 const setup = {
 	domain: createReplicationDomainHash("u32"),
 	type: "u32" as const,
-	syncronizer: SimpleSyncronizer,
-	name: "u32-simple-receive-prune",
+	name: "receive-prune",
 };
 
 const summarizeProfileEvents = (

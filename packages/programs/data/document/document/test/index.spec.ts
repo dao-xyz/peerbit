@@ -7100,16 +7100,6 @@ describe("index", () => {
 							message: "fanout",
 						},
 						{
-							name: "syncronizer",
-							options: { syncronizer: class CustomSyncronizer {} as any },
-							message: "custom syncronizer",
-						},
-						{
-							name: "sync priority",
-							options: { sync: { priority: () => 0 } },
-							message: "custom sync priority",
-						},
-						{
 							name: "sync profile",
 							options: { sync: { profile: () => undefined } },
 							message: "custom sync profile",
@@ -7179,13 +7169,8 @@ describe("index", () => {
 							nativeBackbone: nativeBackboneDocumentIndexOptions(),
 							canPerform: policy.allowAll<Document>(),
 							sync: {
-								maxConvergentTrackedHashes: 16,
-								maxSimpleCoordinatesPerMessage: 16,
-								maxSimpleEntries: 16,
-								maxSimpleHashesPerMessage: 16,
 								rawExchangeHeads: true,
 								rawExchangeHeadsVerifySignaturesDuringPrepare: true,
-								repairSweepTargetBufferSize: 16,
 							},
 						},
 					});

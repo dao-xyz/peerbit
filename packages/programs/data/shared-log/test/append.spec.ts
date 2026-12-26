@@ -678,11 +678,7 @@ describe("append", () => {
 			indexer: (directory) => createRustIndexer(directory),
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: false,
-				nativeGraph: true,
-				nativeBackbone: { optional: false },
-			},
+			args: { replicate: false },
 		});
 		const internals = store.log as any;
 		let releaseOld!: () => void;
@@ -702,7 +698,6 @@ describe("append", () => {
 				await oldBlocked;
 				return [false];
 			});
-		const nativeDelete = sinon.spy(internals._nativeBackbone, "deleteGidPeers");
 		const getAllReplicationSegments = sinon
 			.stub(internals, "getAllReplicationSegments")
 			.resolves([]);
@@ -724,12 +719,10 @@ describe("append", () => {
 			expect([...internals._gidPeersHistory.get(gid)]).to.deep.equal([
 				"new-peer",
 			]);
-			expect(nativeDelete.calledWith(gid)).to.be.false;
 			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
 		} finally {
 			releaseOld();
 			await oldTail?.catch(() => undefined);
-			nativeDelete.restore();
 			hasHead.restore();
 			onReplicationChange.restore();
 			getAllReplicationSegments.restore();
@@ -741,11 +734,7 @@ describe("append", () => {
 			indexer: (directory) => createRustIndexer(directory),
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: false,
-				nativeGraph: true,
-				nativeBackbone: { optional: false },
-			},
+			args: { replicate: false },
 		});
 		const internals = store.log as any;
 		const gid = "failed-liveness";
@@ -753,16 +742,13 @@ describe("append", () => {
 		const hasHead = sinon
 			.stub(internals, "hasAnyHeadForGidSets")
 			.rejects(new Error("injected liveness failure"));
-		const nativeDelete = sinon.spy(internals._nativeBackbone, "deleteGidPeers");
 		try {
 			internals.scheduleDeadGidPeerHistoryReclaim([gid]);
 			await internals._gidPeerHistoryCleanupState.tail;
 
 			expect(internals._gidPeersHistory.has(gid)).to.be.false;
-			expect(nativeDelete.calledWith(gid)).to.be.true;
 			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
 		} finally {
-			nativeDelete.restore();
 			hasHead.restore();
 		}
 	});

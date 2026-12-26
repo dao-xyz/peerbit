@@ -4341,7 +4341,7 @@ describe("events", () => {
 			}
 			return originalDel(query, options);
 		}) as any);
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 		const leaves: string[] = [];
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
@@ -4486,7 +4486,7 @@ describe("events", () => {
 			log,
 			"scheduleReplicationInfoV2Recovery",
 		);
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 		const leaves: string[] = [];
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
@@ -4567,17 +4567,18 @@ describe("events", () => {
 
 		const cleanupStarted = pDefer<void>();
 		const releaseCleanup = pDefer<void>();
-		const originalDisconnect = log.syncronizer.onPeerDisconnected.bind(
-			log.syncronizer,
-		);
-		const disconnected = sinon
-			.stub(log.syncronizer, "onPeerDisconnected")
+		const originalDrain = log.drainPeerReceiveHandlers.bind(log);
+		const drain = sinon
+			.stub(log, "drainPeerReceiveHandlers")
 			.callsFake(async (...args: unknown[]) => {
-				const peerHash = args[0] as string;
-				cleanupStarted.resolve();
-				await releaseCleanup.promise;
-				return originalDisconnect(peerHash);
+				// The reconnect drains receives too, but only the removal blocks them.
+				if (log._peerSessions._receiveCleanupGateByPeer.has(remoteHash)) {
+					cleanupStarted.resolve();
+					await releaseCleanup.promise;
+				}
+				return originalDrain(args[0]);
 			});
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 		const leaves: string[] = [];
 		db1.log.events.addEventListener("replicator:leave", (event) => {
 			leaves.push(event.detail.publicKey.hashcode());
@@ -4600,8 +4601,6 @@ describe("events", () => {
 				});
 			releaseBlocker.resolve();
 			await cleanupStarted.promise;
-			expect(log._peerSessions._receiveCleanupGateByPeer.has(remoteHash)).to.be
-				.true;
 			await db1.log.onMessage(new SyncCapabilitiesMessage(), {
 				from: remoteKey,
 			} as any);
@@ -4627,6 +4626,7 @@ describe("events", () => {
 		} finally {
 			releaseBlocker.resolve();
 			releaseCleanup.resolve();
+			drain.restore();
 			disconnected.restore();
 		}
 	});

@@ -13,7 +13,6 @@ import {
 } from "../src/index.js";
 import { createNumbers } from "../src/integers.js";
 import { calculateCoverage } from "../src/ranges.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 describe("replication status", function () {
@@ -84,8 +83,7 @@ describe("replication status", function () {
 			const setup = {
 				domain: createReplicationDomainHash(resolution),
 				type: resolution,
-				syncronizer: SimpleSyncronizer,
-				name: `${resolution}-simple-status`,
+				name: `${resolution}-status`,
 			};
 			const db1 = await session.peers[0].open(new EventStore<string, any>(), {
 				args: {

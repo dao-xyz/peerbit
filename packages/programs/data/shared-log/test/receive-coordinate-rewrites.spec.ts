@@ -31,7 +31,6 @@ import {
 	EntryReplicatedU64,
 } from "../src/ranges.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 type Resolution = "u32" | "u64";
@@ -53,7 +52,6 @@ const storeArgs = (resolution: Resolution): any => ({
 	setup: {
 		domain: createReplicationDomainHash(resolution),
 		type: resolution,
-		syncronizer: SimpleSyncronizer,
 		name: "receive-coordinate-rewrites",
 	},
 });
@@ -615,7 +613,6 @@ describe("receive coordinate rewrites", function () {
 				const coordinator = coordinatorOf(target);
 				const native = shared._nativeSharedLogState;
 				try {
-					shared.coordinateToHash.clear();
 					coordinator._residentEntryCoordinatesByHash = new Map(
 						deleted.map((hash) => [hash, predecessorRow(entryOf(hash))]),
 					);
@@ -644,11 +641,6 @@ describe("receive coordinate rewrites", function () {
 						del: del
 							.getCalls()
 							.flatMap((call: any) => queryHashes(call.args[0])),
-						coordinateToHash: [...shared.coordinateToHash.map]
-							.map(([key, value]: [unknown, { value: unknown }]) =>
-								[String(key), value.value].join(" "),
-							)
-							.sort(),
 						native: (native.getEntryCoordinateHashes() as string[])
 							.sort()
 							.map((hash) => [hash, native.getEntryCoordinates(hash)]),
@@ -668,7 +660,6 @@ describe("receive coordinate rewrites", function () {
 				}
 			}
 			const [skip, write] = outcomes;
-			expect(skip.coordinateToHash).to.deep.equal(write.coordinateToHash);
 			expect(skip.native, "native").to.deep.equal(write.native);
 			// Both mirrors hold the heads the call leaves in place, and neither
 			// holds a row that it deletes and does not write again.

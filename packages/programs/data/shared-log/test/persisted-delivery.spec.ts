@@ -11,6 +11,7 @@ import {
 import { toId } from "@peerbit/indexer-interface";
 import { create as createSQLiteIndices } from "@peerbit/indexer-sqlite3";
 import {
+	type Entry,
 	EntryType,
 	LamportClock,
 	ShallowEntry,
@@ -47,6 +48,11 @@ import {
 	ReplicationInfoV2AppliedMessage,
 	RequestReplicationInfoV2AppliedMessage,
 } from "../src/replication.js";
+import type { ExpectedConfirmation } from "../src/sync/expected-confirmations.js";
+import {
+	ConfirmEntriesMessage,
+	RequestPersistedEntriesV1,
+} from "../src/sync/messages.js";
 import { PersistedReceiptBatcher } from "../src/sync/persisted-receipt-batcher.js";
 import {
 	GROUPED_ROOT_FRAME,
@@ -58,10 +64,6 @@ import {
 	PERSISTED_TRANSFER_FRAME,
 	PersistedTransferReceives,
 } from "../src/sync/persisted-transfer-receives.js";
-import {
-	ConfirmEntriesMessage,
-	RequestPersistedEntriesV1,
-} from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/index.js";
 
 describe("append delivery options — persisted receipts", function () {
@@ -244,6 +246,33 @@ describe("append delivery options — persisted receipts", function () {
 			storage.restore();
 			wait.restore();
 		}
+	});
+
+	it("waits for the chunks of a large transfer and keeps nothing of them", async () => {
+		const { writer, receiver } = await openPair(true);
+		await waitForPersistedCapability(writer, receiver);
+		const log = writer.log as any;
+		const entries: Entry<any>[] = [];
+		for (let i = 0; i < 600; i++) {
+			const { entry } = await writer.add(String(i), {
+				target: "none",
+				meta: { next: [] },
+			});
+			entries.push(entry);
+		}
+		const waits = sinon.spy(log, "waitForPersistedTransferAdmission");
+		await writer.log.deliverPersistedEntries(entries, {
+			target: "replicators",
+			delivery: { reliability: "persisted", minAcks: 1 },
+		});
+		// A slow machine can need more time for a chunk than one wait lasts.
+		expect(waits.callCount).to.be.greaterThanOrEqual(3);
+		expect(await Promise.all(waits.returnValues)).to.include(true);
+		const received = await receiver.log.log.hasMany(
+			entries.map(({ hash }) => hash),
+		);
+		expect(received.size).to.equal(entries.length);
+		expect(log._expectedConfirmations.size).to.equal(0);
 	});
 
 	it("exposes capability stages and wakes when the current session becomes capable", async () => {
@@ -4530,8 +4559,11 @@ describe("append delivery options — persisted receipts", function () {
 			expect(initialHashes).to.deep.equal(firstChunk);
 			expect(repairHashes).to.deep.equal([result.entries[256]!.hash]);
 			expect(
-				waitForAdmission.getCalls().map((call) => call.args[1]),
+				waitForAdmission
+					.getCalls()
+					.map((call) => [...(call.args[1] as ExpectedConfirmation).missing]),
 			).to.deep.equal([firstChunk, [result.entries[256]!.hash]]);
+			expect(log._expectedConfirmations.size).to.equal(0);
 			expect(
 				request.getCalls().map((call) => call.args[0].hashes),
 			).to.deep.equal([firstChunk, [result.entries[256]!.hash]]);
@@ -7773,7 +7805,7 @@ describe("append delivery options — persisted receipts", function () {
 		}
 	});
 
-	it("hashes self once and validates aligned final leaders for a persisted batch", async () => {
+	it("validates aligned final leaders for a persisted batch", async () => {
 		session = await TestSession.disconnected(1);
 		const writer = await session.peers[0].open(new EventStore<string, any>());
 		const result = await writer.addMany(
@@ -7835,10 +7867,8 @@ describe("append delivery options — persisted receipts", function () {
 					},
 				];
 			});
-		const selfHashcode = sinon.spy(writer.node.identity.publicKey, "hashcode");
 
 		try {
-			selfHashcode.resetHistory();
 			await log.deliverPersistedEntries(entries, {
 				target: "replicators",
 				delivery: {
@@ -7848,7 +7878,6 @@ describe("append delivery options — persisted receipts", function () {
 				},
 			});
 			expect(planLeaders.callCount).equal(2);
-			expect(selfHashcode.callCount).equal(1);
 			expect(events[0]).equal("plan");
 			expect(events.at(-1)).equal("plan");
 			expect(events.slice(1, -1)).to.have.members([
@@ -7856,7 +7885,6 @@ describe("append delivery options — persisted receipts", function () {
 				"receipt:second-durable-peer",
 			]);
 		} finally {
-			selfHashcode.restore();
 			request.restore();
 			send.restore();
 			waitForAdmission.restore();

@@ -19,9 +19,6 @@ import {
 } from "../src/index.js";
 import type { TransportMessage } from "../src/message.js";
 import type { ReplicationDomainConstructor } from "../src/replication-domain.js";
-import type { SynchronizerConstructor } from "../src/sync/index.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 
 export const collectMessages = (log: SharedLog<any, any>) => {
 	const messages: [TransportMessage, PublicSignKey][] = [];
@@ -510,12 +507,6 @@ export const checkReplicas = async (
 											await Promise.all(
 												dbs.map((x) => x.log.log.has(entry.hash)),
 											),
-										) +
-										", sync in flight ? " +
-										JSON.stringify(
-											dbs.map((x) =>
-												x.log.syncronizer.syncInFlight.has(entry.hash),
-											),
 										),
 								),
 						);
@@ -534,36 +525,18 @@ export const checkReplicas = async (
 export type TestSetupConfig<R extends "u32" | "u64"> = {
 	type: R;
 	domain: ReplicationDomainConstructor<ReplicationDomainHash<R>>;
-	syncronizer: SynchronizerConstructor<R>;
 	name: string;
 };
 
 export const testSetups: TestSetupConfig<any>[] = [
-	{
-		domain: createReplicationDomainHash("u32"),
-		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple",
-	},
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: SimpleSyncronizer,
-		name: "u64-simple",
-	},
-	{
-		domain: createReplicationDomainHash("u64"),
-		type: "u64",
-		syncronizer: RatelessIBLTSynchronizer,
-		name: "u64-iblt",
-	},
+	{ domain: createReplicationDomainHash("u32"), type: "u32", name: "u32" },
+	{ domain: createReplicationDomainHash("u64"), type: "u64", name: "u64" },
 ];
 export const checkIfSetupIsUsed = (
 	setup: TestSetupConfig<any>,
 	log: SharedLog<any, any, any>,
 ) => {
 	expect(log.domain.type).to.equal(setup.domain(log).type);
-	expect(log.syncronizer.constructor).to.equal(setup.syncronizer);
 };
 
 export const dbgLogs = async (log: SharedLog<any, any>[]) => {

@@ -3,9 +3,9 @@
 // Run with:
 //   cd packages/programs/data/shared-log
 //   CATCHUP_COUNT=5000 CATCHUP_TIMEOUT=60000 node --loader ts-node/esm ./benchmark/sync-catchup.ts
-//   CATCHUP_SETUPS=u32-simple-native-graph,u32-simple-raw CATCHUP_COUNT=1000 node --loader ts-node/esm ./benchmark/sync-catchup.ts
-//   CATCHUP_SETUPS=u32-simple-raw-native-backbone-coordinate-wal CATCHUP_COUNT=10000 CATCHUP_PROFILE=1 BENCH_JSON=1 node --loader ts-node/esm ./benchmark/sync-catchup.ts
-//   CATCHUP_PROFILE=1 CATCHUP_POLL_INTERVAL=10 CATCHUP_SETUPS=u32-simple-raw CATCHUP_COUNT=1000 BENCH_JSON=1 node --loader ts-node/esm ./benchmark/sync-catchup.ts
+//   CATCHUP_SETUPS=u32-native-graph,u32-raw CATCHUP_COUNT=1000 node --loader ts-node/esm ./benchmark/sync-catchup.ts
+//   CATCHUP_SETUPS=u32-raw-native-backbone-coordinate-wal CATCHUP_COUNT=10000 CATCHUP_PROFILE=1 BENCH_JSON=1 node --loader ts-node/esm ./benchmark/sync-catchup.ts
+//   CATCHUP_PROFILE=1 CATCHUP_POLL_INTERVAL=10 CATCHUP_SETUPS=u32-raw CATCHUP_COUNT=1000 BENCH_JSON=1 node --loader ts-node/esm ./benchmark/sync-catchup.ts
 //
 // Notes:
 // - This is an integration benchmark (network + sync + indexing). It is more variable than pure
@@ -26,8 +26,6 @@ import {
 	RawExchangeHeadsMessage,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { RatelessIBLTSynchronizer } from "../src/sync/rateless-iblt.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import type { SyncProfileEvent } from "../src/sync/index.js";
 import type { TestSetupConfig } from "../test/utils.js";
 import { EventStore } from "../test/utils/stores/event-store.js";
@@ -51,29 +49,25 @@ const allSetups: CatchupSetup[] = [
 	{
 		domain: createReplicationDomainHash("u32"),
 		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple",
+		name: "u32",
 	},
 	{
 		domain: createReplicationDomainHash("u32"),
 		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple-native-graph",
+		name: "u32-native-graph",
 		nativeGraph: true,
 	},
 	{
 		domain: createReplicationDomainHash("u32"),
 		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple-raw",
+		name: "u32-raw",
 		nativeGraph: true,
 		rawExchangeHeads: true,
 	},
 	{
 		domain: createReplicationDomainHash("u32"),
 		type: "u32",
-		syncronizer: SimpleSyncronizer,
-		name: "u32-simple-raw-native-backbone-coordinate-wal",
+		name: "u32-raw-native-backbone-coordinate-wal",
 		nativeGraph: true,
 		rawExchangeHeads: true,
 		nativeBackboneCoordinateWal: true,
@@ -81,15 +75,14 @@ const allSetups: CatchupSetup[] = [
 	{
 		domain: createReplicationDomainHash("u64"),
 		type: "u64",
-		syncronizer: RatelessIBLTSynchronizer,
-		name: "u64-iblt",
+		name: "u64",
 	},
 ];
 
 const selectedSetupNames = process.env.CATCHUP_SETUPS?.split(",")
 	.map((x) => x.trim())
 	.filter(Boolean);
-const defaultSetupNames = ["u32-simple", "u64-iblt"];
+const defaultSetupNames = ["u32", "u64"];
 const testSetups =
 	selectedSetupNames && selectedSetupNames.length > 0
 		? selectedSetupNames.map((name) => {

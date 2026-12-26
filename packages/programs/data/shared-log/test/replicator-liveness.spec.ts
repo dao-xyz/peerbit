@@ -234,7 +234,7 @@ describe("waitForReplicator liveness", () => {
 				}
 				return originalResolve(hash);
 			});
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 
 		try {
 			hooks.markReplicatorActivity(peerHash, Date.now() - 60_000);
@@ -305,7 +305,7 @@ describe("waitForReplicator liveness", () => {
 				}
 				return originalResolve(hash);
 			});
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 
 		try {
 			hooks.markReplicatorActivity(peerHash, Date.now() - 60_000);
@@ -369,7 +369,7 @@ describe("waitForReplicator liveness", () => {
 
 		const blockerStarted = pDefer<void>();
 		const releaseBlocker = pDefer<void>();
-		const disconnected = sinon.spy(log.syncronizer, "onPeerDisconnected");
+		const disconnected = sinon.spy(log, "cleanupPeerDisconnectTracking");
 
 		try {
 			const blocker = log.withReplicationInfoApplyQueue(peerHash, async () => {

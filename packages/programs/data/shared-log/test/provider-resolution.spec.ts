@@ -232,7 +232,6 @@ describe("join provider resolution", () => {
 			"sharedLog.open.rpcSubscriptions",
 			"sharedLog.open.providerChannel",
 			"sharedLog.open.replication",
-			"sharedLog.open.synchronizer",
 			"sharedLog.open.total",
 		]) {
 			const event = profileEvents.find((candidate) => candidate.name === name)!;

@@ -1586,12 +1586,6 @@ export class Documents<
 		if (options.fanout) {
 			unsupported.push("fanout");
 		}
-		if (options.syncronizer) {
-			unsupported.push("custom syncronizer");
-		}
-		if (options.sync?.priority) {
-			unsupported.push("custom sync priority");
-		}
 		if (options.sync?.profile) {
 			unsupported.push("custom sync profile");
 		}
@@ -2800,7 +2794,6 @@ export class Documents<
 			replicas: options?.replicas,
 			respondToIHaveTimeout: options?.respondToIHaveTimeout,
 			sync: options?.sync,
-			syncronizer: options?.syncronizer,
 			timeUntilRoleMaturity: options?.timeUntilRoleMaturity,
 			waitForReplicatorTimeout: options?.waitForReplicatorTimeout,
 			waitForPruneDelay: options?.waitForPruneDelay,

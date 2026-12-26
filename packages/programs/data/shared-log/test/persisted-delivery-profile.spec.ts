@@ -5,13 +5,13 @@ import pDefer from "p-defer";
 import sinon from "sinon";
 import { PersistedDeliveryError } from "../src/errors.js";
 import { SharedLog } from "../src/index.js";
-import { createPersistedDeliveryProfile } from "../src/sync/persisted-delivery-profile.js";
-import { PersistedTransferHints } from "../src/sync/persisted-transfer-hints.js";
-import type { SyncProfileEvent, SyncProfileFn } from "../src/sync/profile.js";
+import { ExpectedConfirmations } from "../src/sync/expected-confirmations.js";
 import {
 	ConfirmEntriesMessage,
 	RequestPersistedEntriesV1,
-} from "../src/sync/simple.js";
+} from "../src/sync/messages.js";
+import { createPersistedDeliveryProfile } from "../src/sync/persisted-delivery-profile.js";
+import type { SyncProfileEvent, SyncProfileFn } from "../src/sync/profile.js";
 import { EventStore } from "./utils/stores/index.js";
 
 const PREFIX = "sharedLog.persistedDelivery.";
@@ -52,9 +52,9 @@ describe("append delivery options — persisted profiling", function () {
 		return { log: writer.log as any, entry };
 	};
 
-	it("wakes transfer probes for matching hints but rechecks the entire chunk and session", async () => {
+	it("admits a transfer once the same session has confirmed all of it", async () => {
 		const log = new SharedLog<unknown>() as any;
-		const entry = { hash: "first" };
+		const confirmations = new ExpectedConfirmations();
 		const clock = sinon.useFakeTimers({
 			now: Date.now(),
 			toFake: ["Date", "setTimeout", "clearTimeout"],
@@ -67,67 +67,72 @@ describe("append delivery options — persisted profiling", function () {
 		const wait = (hashes: string[]): Promise<boolean> =>
 			log.waitForPersistedTransferAdmission(
 				peer,
-				hashes,
+				confirmations.expect(peer, hashes),
 				captured,
 				new AbortController().signal,
 				() => true,
 			);
 		const results: boolean[] = [];
-		const first = wait([entry.hash, "next"]).then((ok) => results.push(ok));
-		// Each matching hint wakes the probe in a microtask. Stay in this
-		// turn so background I/O cannot register unrelated fake timers.
+		const first = wait(["first", "next"]).then((ok) => results.push(ok));
 		expect(clock.countTimers()).to.equal(1);
-		log.markEntriesKnownByPeer([entry.hash], peers[1]);
-		log.markEntriesKnownByPeer(["other"], peer);
+		confirmations.confirm(peers[1]!, ["first", "next"]);
+		confirmations.confirm(peer, ["other", "first"]);
 		await Promise.resolve();
 		expect(sessionFor.callCount).to.equal(1);
-		log.markEntriesKnownByPeer([entry.hash], peer);
-		await Promise.resolve();
-		expect(sessionFor.callCount).to.equal(2);
-		log.removeEntriesKnownByPeer([entry.hash], peer);
-		log.markEntriesKnownByPeer(["next"], peer);
-		await Promise.resolve();
-		expect(sessionFor.callCount).to.equal(3);
-		expect(clock.countTimers()).to.equal(1);
 		expect(results).deep.equal([]);
-		log.markEntriesKnownByPeer([entry.hash], peer);
+		confirmations.confirm(peer, ["next"]);
 		expect(clock.countTimers()).to.equal(0);
 		await first;
 		expect(results).deep.equal([true]);
 
-		const replacement = wait(["stale"]).then((ok) => results.push(ok));
+		const replaced = wait(["stale"]).then((ok) => results.push(ok));
 		sessionFor.returns({ ...captured, peerSession: { peer } });
-		log.markEntriesKnownByPeer(["stale"], peer);
-		expect(clock.countTimers()).to.equal(0);
-		await replacement;
+		confirmations.confirm(peer, ["stale"]);
+		await replaced;
 		expect(results).deep.equal([true, false]);
 		expect(clock.countTimers()).to.equal(0);
 	});
 
-	it("bounds transfer listeners and releases them on abort, hint and fallback timeout", async () => {
+	it("releases expected confirmations on confirm, abort and timeout", async () => {
 		const clock = sinon.useFakeTimers();
-		const hints = new PersistedTransferHints(2);
+		const confirmations = new ExpectedConfirmations();
 		const controller = new AbortController();
-		const other = new AbortController();
-		const first = hints.wait("hash", "peer", controller.signal, 50);
-		const second = hints.wait("hash", "peer", other.signal, 50);
-		expect(hints.wait("x", "peer", other.signal, 50)).to.be.undefined;
-		controller.abort();
-		await first;
-		expect(clock.countTimers()).to.equal(1);
-		const third = hints.wait("x", "peer", other.signal, 50);
-		expect(third).to.exist;
-		hints.notify("hash", "peer");
-		await second;
-		expect(clock.countTimers()).to.equal(1);
-		await clock.tickAsync(50);
-		await third;
+		const { signal } = new AbortController();
+		const first = confirmations.expect("peer", ["a", "b"]);
+		const second = confirmations.expect("peer", ["b"]);
+		const other = confirmations.expect("other", ["a"]);
+		// What is confirmed before anyone waits counts.
+		confirmations.confirm("peer", ["a"]);
+		expect([...first.missing]).to.deep.equal(["b"]);
+		expect(other.missing.size).to.equal(1);
+
+		const confirmed = Promise.all([
+			first.wait(signal, 50),
+			second.wait(signal, 50),
+		]);
+		confirmations.confirm("peer", ["b"]);
+		await confirmed;
+		await first.wait(signal, 50);
 		expect(clock.countTimers()).to.equal(0);
+
+		const aborted = other.wait(controller.signal, 50);
+		controller.abort();
+		await aborted;
+		await other.wait(controller.signal, 50);
+		expect(clock.countTimers()).to.equal(0);
+
+		const late = other.wait(signal, 50);
+		await clock.tickAsync(50);
+		await late;
+		expect(other.missing.size).to.equal(1);
+
+		for (const expected of [first, second, other, other]) expected.dispose();
+		expect(confirmations.size).to.equal(0);
 	});
 
-	it("keeps the original deadline for missing hints and propagates transfer aborts", async () => {
+	it("gives up on a transfer after its deadline and propagates aborts", async () => {
 		const log = new SharedLog<unknown>() as any;
-		const entry = { hash: "first" };
+		const confirmations = new ExpectedConfirmations();
 		const clock = sinon.useFakeTimers({
 			now: Date.now(),
 			toFake: ["Date", "setTimeout", "clearTimeout"],
@@ -139,7 +144,7 @@ describe("append delivery options — persisted profiling", function () {
 		const wait = (): Promise<boolean> =>
 			log.waitForPersistedTransferAdmission(
 				peer,
-				[entry.hash, "missing"],
+				confirmations.expect(peer, ["first", "missing"]),
 				captured,
 				controller.signal,
 				() => true,
@@ -147,7 +152,7 @@ describe("append delivery options — persisted profiling", function () {
 		let result: boolean | undefined;
 		const pending = wait().then((ok) => (result = ok));
 		await clock.tickAsync(1_999);
-		log.markEntriesKnownByPeer([entry.hash], peer);
+		confirmations.confirm(peer, ["first"]);
 		await clock.tickAsync(0);
 		expect(result).to.be.undefined;
 		await clock.tickAsync(1);

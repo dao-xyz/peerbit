@@ -768,15 +768,6 @@ type NativePeerbitBackboneHandle = {
 		assignedToRangeBoundaries: Uint8Array,
 		requestedReplicas: Uint32Array,
 	) => void;
-	add_gid_peers: (gid: string, peers: string[], reset: boolean) => number;
-	remove_gid_peer: (peer: string, gid?: string) => void;
-	remove_gid_peers?: (peer: string, gids: string[]) => void;
-	delete_gid_peers: (gid: string) => boolean;
-	clear_gid_peers: () => void;
-	mark_entries_known_by_peer: (hashes: string[], peer: string) => void;
-	remove_entries_known_by_peer: (hashes: string[], peer: string) => void;
-	remove_peer_from_entry_known_peers: (peer: string) => void;
-	clear_entry_known_peers: () => void;
 	plan_entry_leaders_for_gid: (
 		gid: string,
 		replicas: number,
@@ -813,9 +804,8 @@ type NativePeerbitBackboneHandle = {
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
 	) => unknown[];
-	plan_request_prune_leader_hints?: (
+	plan_request_prune_all_confirmed: (
 		hashes: string[],
-		skipHashes: string[],
 		roleAgeMs: number,
 		now: string,
 		peerFilter: string[] | undefined,
@@ -824,34 +814,9 @@ type NativePeerbitBackboneHandle = {
 		includeSelf: boolean,
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_request_prune_leader_hint_columns?: (
+	) => string[] | undefined;
+	plan_request_prune_all_confirmed_no_gid_return: (
 		hashes: string[],
-		skipHashes: string[],
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_request_prune_all_confirmed?: (
-		hashes: string[],
-		prunePeer: string,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_request_prune_all_confirmed_no_gid_return?: (
-		hashes: string[],
-		prunePeer: string,
 		roleAgeMs: number,
 		now: string,
 		peerFilter: string[] | undefined,
@@ -873,41 +838,6 @@ type NativePeerbitBackboneHandle = {
 		fullReplicaFallback: boolean,
 		includeStrictFullReplica: boolean,
 	) => [unknown[], unknown[], boolean];
-	plan_repair_dispatch_for_entries: (
-		entryHashes: string[],
-		entryGids: string[],
-		entryRequestedReplicas: number[],
-		entryCoordinateBatches: string[][],
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticPeersByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
-	plan_repair_dispatch_for_resident_entries: (
-		pendingModes: string[],
-		pendingPeersByMode: string[][],
-		optimisticGidsByMode: string[][],
-		optimisticPeersByGidByMode: string[][][],
-		fullReplicaRepairCandidates: string[],
-		fullReplicaRepairCandidateCount: number,
-		roleAgeMs: number,
-		now: string,
-		peerFilter: string[] | undefined,
-		expandPeerFilter: boolean,
-		selfHash: string,
-		includeSelf: boolean,
-		fullReplicaFallback: boolean,
-		includeStrictFullReplica: boolean,
-	) => unknown[];
 	plan_local_append_for_gid_compact: (
 		entryHash: string,
 		gid: string,
@@ -2383,33 +2313,6 @@ type NativeBackboneLeaderGidBatchInput = {
 	replicas: number;
 };
 
-type NativeBackboneRequestPruneHints = {
-	entries: Map<
-		string,
-		{ hash: string; gid: string; data?: Uint8Array; replicas?: number }
-	>;
-	presentBlockHashes: Set<string>;
-	localLeaderHashes: Set<string>;
-	replicaCounts: Map<string, number>;
-	peerHistoryGids: string[];
-	peerHistoryRemovedHashes: Set<string>;
-};
-
-export type NativeBackboneRequestPruneHintColumns = {
-	gids: Array<string | undefined>;
-	data: Array<Uint8Array | undefined>;
-	presentBlockFlags: Uint8Array;
-	localLeaderFlags: Uint8Array;
-	replicaCounts: Uint32Array;
-	peerHistoryGids: string[];
-	peerHistoryRemovedFlags: Uint8Array;
-};
-
-type NativeBackboneRequestPruneAllConfirmed = {
-	allConfirmed: boolean;
-	peerHistoryGids: string[];
-};
-
 type NativeBackboneLeaderCursorBatchInput = {
 	cursors: Iterable<bigint | number | string>;
 	replicas: number;
@@ -2418,33 +2321,6 @@ type NativeBackboneLeaderCursorBatchInput = {
 type NativeBackboneEntryAssignmentPlan = NativeBackboneLeaderPlan & {
 	assignedToRangeBoundary: boolean;
 };
-
-type NativeBackboneRepairDispatchEntry = {
-	hash: string;
-	gid: string;
-	requestedReplicas: number;
-	coordinates: Iterable<bigint | number | string>;
-};
-
-type NativeBackboneRepairDispatchInput = {
-	entries: Iterable<NativeBackboneRepairDispatchEntry>;
-	pendingModes: Iterable<string>;
-	pendingPeersByMode: ReadonlyMap<string, Iterable<string>>;
-	optimisticPeersByMode?: ReadonlyMap<
-		string,
-		ReadonlyMap<string, Iterable<string>>
-	>;
-	fullReplicaRepairCandidates?: Iterable<string>;
-	fullReplicaRepairCandidateCount: number;
-	selfHash: string;
-};
-
-type NativeBackboneResidentRepairDispatchInput = Omit<
-	NativeBackboneRepairDispatchInput,
-	"entries"
->;
-
-type NativeBackboneRepairDispatchPlan = Map<string, Map<string, string[]>>;
 
 type NativeBackboneCommittedEntry = {
 	cid: string;
@@ -3792,22 +3668,6 @@ const rowsToSamples = (
 		out.set(hash, { intersecting });
 	}
 	return out;
-};
-
-const rowsToRepairDispatchPlan = (
-	rows: unknown[],
-): NativeBackboneRepairDispatchPlan => {
-	const plan: NativeBackboneRepairDispatchPlan = new Map();
-	for (const row of rows) {
-		const [mode, target, hashes] = row as [string, string, string[]];
-		let targets = plan.get(mode);
-		if (!targets) {
-			targets = new Map();
-			plan.set(mode, targets);
-		}
-		targets.set(target, hashes);
-	}
-	return plan;
 };
 
 // Coordinate plans frequently cross the wasm boundary with many decimal-string
@@ -7657,49 +7517,6 @@ export class NativePeerbitBackbone {
 		);
 	}
 
-	addGidPeers(gid: string, peers: Iterable<string>, reset = false): number {
-		return this.native.add_gid_peers(gid, iterableToArray(peers), reset);
-	}
-
-	removeGidPeer(peer: string, gid?: string): void {
-		this.native.remove_gid_peer(peer, gid);
-	}
-
-	removeGidPeers(peer: string, gids: Iterable<string>): void {
-		const gidArray = iterableToArray(gids);
-		if (this.native.remove_gid_peers) {
-			this.native.remove_gid_peers(peer, gidArray);
-			return;
-		}
-		for (const gid of gidArray) {
-			this.native.remove_gid_peer(peer, gid);
-		}
-	}
-
-	deleteGidPeers(gid: string): boolean {
-		return this.native.delete_gid_peers(gid);
-	}
-
-	clearGidPeers(): void {
-		this.native.clear_gid_peers();
-	}
-
-	markEntriesKnownByPeer(hashes: Iterable<string>, peer: string): void {
-		this.native.mark_entries_known_by_peer(iterableToArray(hashes), peer);
-	}
-
-	removeEntriesKnownByPeer(hashes: Iterable<string>, peer: string): void {
-		this.native.remove_entries_known_by_peer(iterableToArray(hashes), peer);
-	}
-
-	removePeerFromEntryKnownPeers(peer: string): void {
-		this.native.remove_peer_from_entry_known_peers(peer);
-	}
-
-	clearEntryKnownPeers(): void {
-		this.native.clear_entry_known_peers();
-	}
-
 	getGrid(
 		from: bigint | number | string,
 		count: number,
@@ -7789,122 +7606,28 @@ export class NativePeerbitBackbone {
 		);
 	}
 
-	planRequestPruneLeaderHints(
-		hashes: Iterable<string>,
-		skipHashes: Iterable<string>,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRequestPruneHints | undefined {
-		if (!this.native.plan_request_prune_leader_hints) {
-			return undefined;
-		}
-		const [
-			entryRows,
-			presentBlockHashes,
-			localLeaderHashes,
-			peerHistoryGids,
-			peerHistoryRemovedHashes,
-		] = this.native.plan_request_prune_leader_hints(
-			[...hashes],
-			[...skipHashes],
-			...findLeaderArguments(options),
-		) as [unknown[], string[], string[], string[], string[]];
-		const entries = new Map<
-			string,
-			{ hash: string; gid: string; data?: Uint8Array; replicas?: number }
-		>();
-		const replicaCounts = new Map<string, number>();
-		for (const row of entryRows) {
-			const entry = requestPruneEntryFromRow(row);
-			entries.set(entry.hash, entry);
-			if (entry.replicas != null) {
-				replicaCounts.set(entry.hash, entry.replicas);
-			}
-		}
-		return {
-			entries,
-			presentBlockHashes: new Set(presentBlockHashes),
-			localLeaderHashes: new Set(localLeaderHashes),
-			replicaCounts,
-			peerHistoryGids,
-			peerHistoryRemovedHashes: new Set(peerHistoryRemovedHashes),
-		};
-	}
-
-	planRequestPruneLeaderHintColumns(
-		hashes: Iterable<string>,
-		skipHashes: Iterable<string>,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRequestPruneHintColumns | undefined {
-		if (!this.native.plan_request_prune_leader_hint_columns) {
-			return undefined;
-		}
-		const [
-			gids,
-			data,
-			presentBlockFlags,
-			localLeaderFlags,
-			replicaCounts,
-			peerHistoryGids,
-			peerHistoryRemovedFlags,
-		] = this.native.plan_request_prune_leader_hint_columns(
-			iterableToArray(hashes),
-			iterableToArray(skipHashes),
-			...findLeaderArguments(options),
-		) as [
-			Array<string | undefined>,
-			Array<Uint8Array | undefined>,
-			Uint8Array,
-			Uint8Array,
-			Uint32Array,
-			string[],
-			Uint8Array,
-		];
-		return {
-			gids,
-			data,
-			presentBlockFlags,
-			localLeaderFlags,
-			replicaCounts,
-			peerHistoryGids,
-			peerHistoryRemovedFlags,
-		};
-	}
-
+	/**
+	 * The gids of the entries if this log holds and leads all of them, otherwise
+	 * undefined.
+	 */
 	planRequestPruneAllConfirmed(
 		hashes: Iterable<string>,
-		prunePeer: string,
-		options?: NativeBackboneFindLeaderOptions & {
-			omitPeerHistoryGids?: boolean;
-		},
-	): NativeBackboneRequestPruneAllConfirmed | undefined {
+		options?: NativeBackboneFindLeaderOptions & { omitGids?: boolean },
+	): { gids: string[] } | undefined {
 		const hashArray = iterableToArray(hashes);
-		if (
-			options?.omitPeerHistoryGids === true &&
-			this.native.plan_request_prune_all_confirmed_no_gid_return
-		) {
-			return {
-				allConfirmed:
-					this.native.plan_request_prune_all_confirmed_no_gid_return(
-						hashArray,
-						prunePeer,
-						...findLeaderArguments(options),
-					),
-				peerHistoryGids: [],
-			};
-		}
-		if (!this.native.plan_request_prune_all_confirmed) {
-			return undefined;
-		}
-		const [allConfirmed, peerHistoryGids] =
-			this.native.plan_request_prune_all_confirmed(
+		if (options?.omitGids) {
+			return this.native.plan_request_prune_all_confirmed_no_gid_return(
 				hashArray,
-				prunePeer,
 				...findLeaderArguments(options),
-			) as [boolean, string[]];
-		return {
-			allConfirmed,
-			peerHistoryGids,
-		};
+			)
+				? { gids: [] }
+				: undefined;
+		}
+		const gids = this.native.plan_request_prune_all_confirmed(
+			hashArray,
+			...findLeaderArguments(options),
+		);
+		return gids && { gids };
 	}
 
 	planEntryAssignmentForGid(
@@ -7923,79 +7646,6 @@ export class NativePeerbitBackbone {
 			leaders: rowsToSamples(leaderRows) ?? new Map(),
 			assignedToRangeBoundary,
 		};
-	}
-
-	planRepairDispatchForEntries(
-		input: NativeBackboneRepairDispatchInput,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRepairDispatchPlan {
-		const entries = [...input.entries];
-		const pendingModes = [...input.pendingModes];
-		const rows = this.native.plan_repair_dispatch_for_entries(
-			entries.map((entry) => entry.hash),
-			entries.map((entry) => entry.gid),
-			entries.map((entry) => entry.requestedReplicas),
-			entries.map((entry) => [...entry.coordinates].map(integerString)),
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			pendingModes.map((mode) => {
-				const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-				return entries.map((entry) => [
-					...(optimisticByGid?.get(entry.gid) ?? []),
-				]);
-			}),
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-		return rowsToRepairDispatchPlan(rows);
-	}
-
-	planRepairDispatchForResidentEntries(
-		input: NativeBackboneResidentRepairDispatchInput,
-		options?: NativeBackboneFindLeaderOptions,
-	): NativeBackboneRepairDispatchPlan {
-		const pendingModes = [...input.pendingModes];
-		const optimisticGidsByMode: string[][] = [];
-		const optimisticPeersByGidByMode: string[][][] = [];
-		for (const mode of pendingModes) {
-			const optimisticByGid = input.optimisticPeersByMode?.get(mode);
-			const gids: string[] = [];
-			const peersByGid: string[][] = [];
-			if (optimisticByGid) {
-				for (const [gid, peers] of optimisticByGid) {
-					gids.push(gid);
-					peersByGid.push([...peers]);
-				}
-			}
-			optimisticGidsByMode.push(gids);
-			optimisticPeersByGidByMode.push(peersByGid);
-		}
-
-		const rows = this.native.plan_repair_dispatch_for_resident_entries(
-			pendingModes,
-			pendingModes.map((mode) => [
-				...(input.pendingPeersByMode.get(mode) ?? []),
-			]),
-			optimisticGidsByMode,
-			optimisticPeersByGidByMode,
-			input.fullReplicaRepairCandidates
-				? [...input.fullReplicaRepairCandidates]
-				: [],
-			input.fullReplicaRepairCandidateCount,
-			...findLeaderArguments({
-				...options,
-				selfHash: input.selfHash,
-			}),
-		);
-		return rowsToRepairDispatchPlan(rows);
 	}
 
 	planLocalAppendForGidCompact(

@@ -103,58 +103,8 @@ const TARGETS = new Map([
 		// below started enumerating every src file, not as fence growth.
 		["_reservedAdmissionsByPeer"],
 	],
-	[
-		"packages/programs/data/shared-log/src/sync/simple.ts",
-		// These three predate this file's TARGETS entry; they entered the
-		// baseline as existing inventory when the completeness leg below started
-		// enumerating every src file, not as fence growth.
-		[
-			"syncDispatchLifecycleController",
-			"syncDispatchTargetEpochCounter",
-			"syncDispatchTargetEpochs",
-		],
-	],
-	[
-		"packages/programs/data/shared-log/src/sync/rateless-iblt.ts",
-		// Both predate this file's TARGETS entry; they entered the baseline as
-		// existing inventory when the completeness leg below started enumerating
-		// every src file, not as fence growth.
-		[
-			"incomingRatelessProcessAdmissions",
-			"ratelessDispatchLifecycleController",
-		],
-	],
 	["packages/programs/data/shared-log/src/replication-announcement.ts", []],
 	["packages/programs/data/shared-log/src/replicator-liveness.ts", []],
-	["packages/programs/data/shared-log/src/sync/factory.ts", []],
-	// Stage 4: the pending-sync record store moved the simple synchronizer's
-	// admission/claim state file-to-file. Its fields are deliberately plain
-	// (no visibility modifier, no _-prefix).
-	//
-	// That plainness was recorded here as if it made the file SAFER -- the
-	// original note said any future fence-pattern declaration "matching DECL
-	// here is new growth and needs a design-note". It is the exact opposite:
-	// DECL could not match a plain field at all, so this `[]` meant the scanner
-	// saw nothing in the file, and the eight admission fields below had been
-	// invisible since the extraction. Grandfathered 2026-08-14 when the scanner
-	// learned to read them; pre-existing, not individually reviewed.
-	[
-		"packages/programs/data/shared-log/src/sync/pending-sync-store.ts",
-		[
-			"pendingSyncAdmissionExpiryNodes",
-			"pendingSyncAdmissionCount",
-			"pendingSyncActiveAdmissionReservations",
-			"pendingSyncAdmissionCountByPeer",
-			"pendingSyncAdmissionIdentitiesByPeer",
-			"pendingSyncAdmissionReservations",
-			"pendingSyncAdmissionReservationsByPeer",
-			"pendingSyncAdmissionReservationsByIdentity",
-		],
-	],
-	// Stage 4: the shared dispatch-lifecycle registry moved the simple and
-	// rateless synchronizers' duplicated lifecycle mechanics file-to-file.
-	["packages/programs/data/shared-log/src/sync/dispatch-lifecycle.ts", []],
-	["packages/programs/data/shared-log/src/sync/sync-peer-state.ts", []],
 	// Never listed at all until 2026-08-14: the completeness leg uses the same
 	// scanner as the per-file leg, so a file whose only fence field was written
 	// in the plain style looked fence-free and was never required to join
@@ -198,11 +148,8 @@ const DECL =
 // DECL above requires a visibility modifier or an _/# prefix, so it cannot see
 // the field idiom the newest extracted modules actually use --
 // `syncInFlightQueue: Map<...>` with no modifier and no underscore. Until
-// 2026-08-14 that made four baselines VACUOUS rather than clean: sync/factory,
-// sync/pending-sync-store, sync/dispatch-lifecycle and sync/sync-peer-state
-// each yielded ZERO declarations of any kind, so `[]` meant "this scanner
-// cannot see anything here", not "there is nothing here". pending-sync-store
-// alone was hiding EIGHT fields matching the `admission` token.
+// 2026-08-14 that made baselines VACUOUS rather than clean: `[]` meant "this
+// scanner cannot see anything here", not "there is nothing here".
 //
 // Two restrictions keep this from over-matching. It only applies while the
 // nearest preceding top-level declaration is a `class`, which excludes the

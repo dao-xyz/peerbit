@@ -10,7 +10,6 @@ import {
 	RawExchangeHeadsMessage,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
-import { SimpleSyncronizer } from "../src/sync/simple.js";
 import { EventStore } from "./utils/stores/event-store.js";
 
 describe("receive coordinate post-commit profile failure", () => {
@@ -31,7 +30,6 @@ describe("receive coordinate post-commit profile failure", () => {
 					setup: {
 						domain: createReplicationDomainHash("u32"),
 						type: "u32" as const,
-						syncronizer: SimpleSyncronizer,
 						name: "receive-coordinate-profile-failure",
 					},
 				};
