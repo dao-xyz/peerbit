@@ -24,6 +24,16 @@ A small local example:
 - `wire` selects plain (default), raw, or mixed (two raw-enabled peers, third plain). All three use native storage and opt into grouping independent puts. Mixed does **not** substitute a JS storage peer. `lag` is local added RTT in ms, 0–500, zero for direct connections.
 - `crash: true` kills each writer process after all calls have succeeded and the controller has collected stats and checked the exact confirmations. This tests a post-workload process crash, **not** immediate-at-ack or mid-commit failure, hardware power loss, or physical storage isolation. Otherwise workers close cleanly. In both cases each endpoint then reopens its store in a fresh disconnected process.
 
+## Edits during uploads
+
+Run this configuration three times, changing only `kind` between `edit-only`, `bulk-only` and `concurrent`. Repeat in reverse order. All three peers still store and verify all entries. Peer 0 writes `edits` serial 1 KiB versions of one file (2–8192 including the root, fitting the per-writer payload budget); peers 1 and 2 use the chunk settings. The controls disable the other workload. Counts are input limits; choose a size that fits the ten-minute stage timeout, especially for serial edits.
+
+```json
+{"kind":"concurrent","edits":112,"count":1024,"width":4,"batch":4,"bytes":65536,"wire":"raw","lag":50,"crash":true}
+```
+
+Compare `result.bulkPerSecond` (confirmed chunks over both uploaders' makespan) and `bulkReceiverMs`, not the combined rate. In concurrent runs `updateMs` includes only non-root edits **issued** during verified overlap, even when they finish later. Use `editIndices` to select the same versions from the edit-only run's `writes[0].latenciesMs` before comparing p95. Check sample counts and duration; a short overlap is not a sustained result. Passive peers have no local-write CPU window; their per-receiver summary is null only if there are no incoming writes.
+
 ## Optional, explicitly authorized inventory
 
 Use only a private test network. The controller starts the same endpoint via noninteractive SSH on exactly three preconfigured hosts with pinned known host keys. No control service is exposed: one JSON stream on standard input/output per host. Only the data-plane TCP ports below need to be reachable between the peers; restrict them to those peers. Use an existing disposable scratch directory **on a separate local disk on each machine**. Every run creates and removes only its own fresh subdirectory. A hard interruption can leave one of these directories for manual cleanup. Budget ample temporary space (several times total logical bytes) and 10 minutes per stage. Do not use production stores or untrusted inventories. Remote hosts need the same built revision, Node version and compatible native dependencies.

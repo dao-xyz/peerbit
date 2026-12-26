@@ -11,7 +11,7 @@ import {
 	projectFsDocument,
 } from "../../dist/benchmark/shared-fs-fixture.js";
 import { Documents } from "../../dist/src/index.js";
-import { expectedParent, makeDocument } from "./common.mjs";
+import { expectedParent, makeDocument, writers } from "./common.mjs";
 
 const byPeer = (create) => Array.from({ length: 3 }, create);
 const keyOf = (connection) =>
@@ -117,6 +117,7 @@ function observe(log, ids) {
 async function write(docs, config, documents, startAtEpochMs) {
 	const { count, width, batch, kind } = config;
 	const hashes = new Array(count);
+	const issuedMs = kind === "linked" && width === 1 ? [] : undefined;
 	const latenciesMs = new Array(count / batch);
 	const delivery = { reliability: "persisted", minAcks: 2 };
 	let next = 0;
@@ -129,6 +130,7 @@ async function write(docs, config, documents, startAtEpochMs) {
 			if (offset >= count) break;
 			const group = documents.slice(offset, offset + batch);
 			const before = performance.now();
+			if (issuedMs) issuedMs.push(before - start);
 			const entries =
 				kind === "linked"
 					? [(await docs.put(group[0], { delivery })).entry]
@@ -162,6 +164,7 @@ async function write(docs, config, documents, startAtEpochMs) {
 	return {
 		hashes,
 		wallMs,
+		issuedMs,
 		latenciesMs,
 		startAt,
 		cpuMs: (user + system) / 1000,
@@ -177,15 +180,18 @@ function checkDocument(actual, expected) {
 }
 
 async function verifyStore(docs, config, ids, writes) {
-	const { count } = config;
+	const profiles = writers(config);
 	const entries = await docs.log.log.toArray();
-	assert.equal(entries.length, 3 * count);
+	assert.equal(
+		entries.length,
+		profiles.reduce((sum, c) => sum + c.count, 0),
+	);
 	const byHash = new Map(entries.map((entry) => [entry.hash, entry]));
 	const tips = new Map();
 	let edges = 0;
 	assert.equal(writes.length, 3);
 	for (const [writer, { hashes }] of writes.entries()) {
-		assert.equal(hashes.length, count);
+		assert.equal(hashes.length, profiles[writer].count);
 		for (const [offset, hash] of hashes.entries()) {
 			const entry = byHash.get(hash);
 			assert(
@@ -198,13 +204,13 @@ async function verifyStore(docs, config, ids, writes) {
 				keys.map((key) => key.hashcode()),
 				[ids[writer]],
 			);
-			const parent = expectedParent(config, offset);
+			const parent = expectedParent(profiles[writer], offset);
 			assert.deepEqual(
 				[...entry.meta.next],
 				parent === null ? [] : [hashes[parent]],
 			);
 			edges += entry.meta.next.length;
-			const expected = makeDocument(config, writer, offset);
+			const expected = makeDocument(profiles[writer], writer, offset);
 			const payload = await entry.getPayloadValue();
 			checkDocument(deserialize(payload.data, FsDocument), expected);
 			tips.set(expected.id, { hash, writer, offset });
@@ -222,10 +228,10 @@ async function verifyStore(docs, config, ids, writes) {
 	for (const [id, { hash, writer, offset }] of tips) {
 		const row = await docs.index.get(id, { ...local, resolve: false });
 		assert.equal(row.__context.head, hash);
-		assert.equal(row.byteLength, config.bytes);
+		assert.equal(row.byteLength, profiles[writer].bytes);
 		checkDocument(
 			await docs.get(id, local),
-			makeDocument(config, writer, offset),
+			makeDocument(profiles[writer], writer, offset),
 		);
 	}
 	return { records: entries.length, edges, heads: heads.length };
@@ -241,10 +247,12 @@ export async function createWorker({
 }) {
 	const raw = config.wire === "raw" || (config.wire === "mixed" && index !== 2);
 	const protocol = "/peerbit/three-host/" + config.id + "/1.0.0";
+	const profiles = writers(config);
+	const writer = profiles[index];
 	const documents = offline
 		? []
-		: Array.from({ length: config.count }, (_, i) =>
-				makeDocument(config, index, i),
+		: Array.from({ length: writer.count }, (_, i) =>
+				makeDocument(writer, index, i),
 			);
 	if (!offline) {
 		assert(isIPv4(host) && host !== "0.0.0.0");
@@ -290,7 +298,12 @@ export async function createWorker({
 					type === "put" &&
 					value instanceof FsDocument &&
 					value.kind === "chunk" &&
-					value.bytes.length === config.bytes,
+					profiles.some(
+						(p, i) =>
+							p.count > 0 &&
+							value.bytes.length === p.bytes &&
+							value.id.startsWith("chunk:/writer-" + i + "/file-"),
+					),
 				index: { type: FsProjection, transform: projectFsDocument },
 			},
 		});
@@ -355,7 +368,7 @@ export async function createWorker({
 		async run(startAtEpochMs) {
 			assert(counters);
 			checkConnections();
-			return write(docs, config, documents, startAtEpochMs);
+			return write(docs, writer, documents, startAtEpochMs);
 		},
 		async stats() {
 			checkConnections();

@@ -6,7 +6,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { checkConfig, checkResults, summary } from "./common.mjs";
+import { checkConfig, checkResults, summary, writers } from "./common.mjs";
 import { checkHost } from "./endpoint.mjs";
 import { delayLink } from "./loopback.mjs";
 
@@ -121,6 +121,78 @@ async function calibrate(peer) {
 	return best;
 }
 
+// Use only active writers for overlap. Bound start times in both directions:
+// a late edit counts even if its completion falls outside the bulk window.
+export function timing(config, writes, stats, clocks, result) {
+	const active = writes.flatMap((w, i) => (w.hashes.length ? [i] : []));
+	const start = writes.map((w, i) => w.startAt - clocks[i].offset);
+	const end = writes.map((w, i) => start[i] + w.wallMs);
+	const span = (ids) =>
+		Math.max(...ids.map((i) => end[i])) - Math.min(...ids.map((i) => start[i]));
+	const left = Math.max(
+		...active.map((i) => start[i] + clocks[i].uncertaintyMs),
+	);
+	const right = Math.min(
+		...active.map((i) => end[i] - clocks[i].uncertaintyMs),
+	);
+	const overlapMs = right - left;
+	assert(
+		overlapMs > 0.8 * Math.min(...active.map((i) => writes[i].wallMs)),
+		"insufficient writer overlap",
+	);
+	result.makespanRate = (1000 * result.confirmedWrites) / span(active);
+	if (config.edits !== undefined) {
+		const [editor, a, b] = writes;
+		if (a.hashes.length) {
+			result.bulkPerSecond =
+				(1000 * (a.hashes.length + b.hashes.length)) / span([1, 2]);
+			result.bulkReceiverMs = summary(
+				stats.flatMap((s) =>
+					s.received
+						.slice(1)
+						.flat()
+						.map(([, ms]) => ms),
+				),
+			);
+		}
+		if (editor.hashes.length) {
+			const { issuedMs, latenciesMs } = editor;
+			assert.equal(issuedMs.length, latenciesMs.length);
+			const slack = clocks[0].uncertaintyMs;
+			const first = Math.max(
+				...[1, 2].map((i) => start[i] + clocks[i].uncertaintyMs),
+			);
+			const last = Math.min(
+				...[1, 2].map((i) => end[i] - clocks[i].uncertaintyMs),
+			);
+			const indices = [];
+			let previousEnd = 0;
+			for (const [i, t] of issuedMs.entries()) {
+				assert(t + 0.001 >= previousEnd, "overlapping serial edits");
+				previousEnd = t + latenciesMs[i];
+				assert(
+					Number.isFinite(t) && t >= 0 && previousEnd <= editor.wallMs + 0.001,
+				);
+				if (
+					i > 0 &&
+					(!a.hashes.length ||
+						(start[0] + t - slack >= first && start[0] + t + slack < last))
+				)
+					indices.push(i);
+			}
+			assert(indices.length, "no edits issued during uploads");
+			result.editIndices = indices;
+			result.updateMs = summary(indices.map((i) => latenciesMs[i]));
+		}
+	}
+	return {
+		spreadMs:
+			Math.max(...active.map((i) => start[i])) -
+			Math.min(...active.map((i) => start[i])),
+		overlapMs,
+	};
+}
+
 async function run(input) {
 	assert(
 		input &&
@@ -207,30 +279,28 @@ async function run(input) {
 			assert.equal(opens, 1);
 			return bytes - before[i];
 		});
-		const starts = writes.map((w, i) => w.startAt - clocks[i].offset);
-		const spreadMs = Math.max(...starts) - Math.min(...starts);
-		const overlapMs =
-			Math.min(
-				...writes.map((w, i) => starts[i] + w.wallMs - clocks[i].uncertaintyMs),
-			) - Math.max(...starts.map((s, i) => s + clocks[i].uncertaintyMs));
-		const makespanMs =
-			Math.max(...writes.map((w, i) => starts[i] + w.wallMs)) -
-			Math.min(...starts);
-		result.makespanRate = (3000 * config.count) / makespanMs;
-		assert(
-			overlapMs > 0.8 * Math.min(...writes.map((w) => w.wallMs)),
-			"insufficient writer overlap",
+		const { overlapMs, spreadMs } = timing(
+			config,
+			writes,
+			stats,
+			clocks,
+			result,
 		);
+		const profiles = writers(config);
 		const verified = await all("reopen", {
 			ids,
 			writes: writes.map(({ hashes }) => ({ hashes })),
 		});
 		for (const [i, v] of verified.entries()) {
 			assert.equal(v.id, ids[i]);
-			assert.equal(v.records, 3 * config.count);
+			assert.equal(v.records, result.confirmedWrites);
 			assert.equal(
 				v.heads,
-				3 * (kind === "linked" ? config.width : config.count),
+				profiles.reduce(
+					(sum, c) =>
+						sum + (c.kind === "linked" ? Math.min(c.width, c.count) : c.count),
+					0,
+				),
 			);
 			assert.equal(v.edges, v.records - v.heads);
 		}

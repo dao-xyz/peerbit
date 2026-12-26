@@ -8,6 +8,7 @@ export function checkConfig(config) {
 			[
 				"id",
 				"kind",
+				"edits",
 				"count",
 				"width",
 				"batch",
@@ -19,7 +20,20 @@ export function checkConfig(config) {
 			"unknown configuration key: " + key,
 		);
 	assert.match(id, /^[a-f0-9]{64}$/);
-	assert(["chunks", "linked"].includes(kind));
+	if (["edit-only", "bulk-only", "concurrent"].includes(kind)) {
+		assert(
+			Number.isSafeInteger(config.edits) &&
+				config.edits >= 2 &&
+				config.edits <= 8192,
+		);
+		assert(
+			config.edits * 1024 <= count * bytes,
+			"edits exceed per-writer payload budget",
+		);
+	} else {
+		assert(["chunks", "linked"].includes(kind));
+		assert(!("edits" in config));
+	}
 	assert(["plain", "raw", "mixed"].includes(wire));
 	assert([count, width, batch, bytes, lag].every(Number.isSafeInteger));
 	assert(width >= 1 && width <= 32 && batch >= 1 && batch <= 32);
@@ -36,6 +50,25 @@ export function checkConfig(config) {
 	assert(lag >= 0 && lag <= 500);
 	assert.equal(typeof crash, "boolean");
 	return config;
+}
+
+// Controls keep the same keys, payloads and replica membership. A passive peer still serves receipts.
+export function writers(config) {
+	const { kind, edits } = config;
+	if (edits === undefined) return [config, config, config];
+	const editor = {
+		kind: "linked",
+		width: 1,
+		batch: 1,
+		bytes: 1024,
+		count: kind === "bulk-only" ? 0 : edits,
+	};
+	const bulk = {
+		...config,
+		kind: "chunks",
+		count: kind === "edit-only" ? 0 : config.count,
+	};
+	return [editor, bulk, bulk];
 }
 
 export function expectedParent(config, offset) {
@@ -79,14 +112,17 @@ export function summary(samples) {
 }
 
 export function checkResults(config, writes, stats) {
-	const { count, batch, kind, width } = config;
+	const { kind, width } = config;
+	const profiles = writers(config);
+	const total = profiles.reduce((sum, c) => sum + c.count, 0);
 	assert.equal(writes.length, 3);
 	assert.equal(stats.length, 3);
 	const timing = [];
 	const allHashes = writes.flatMap((w) => w.hashes);
 	assert(allHashes.every((h) => typeof h === "string" && h.length > 0));
-	assert.equal(new Set(allHashes).size, 3 * count);
+	assert.equal(new Set(allHashes).size, total);
 	for (const [writer, w] of writes.entries()) {
+		const { count, batch } = profiles[writer];
 		assert.equal(w.hashes.length, count);
 		assert(
 			w.wallMs > 0 && Number.isFinite(w.wallMs) && Number.isFinite(w.startAt),
@@ -112,16 +148,18 @@ export function checkResults(config, writes, stats) {
 		}
 	}
 	return {
-		confirmedWrites: count * 3,
+		confirmedWrites: total,
 		remoteConfirmations: timing.length,
 		receiverMs: summary(timing),
 		perReceiverMs: stats.map((s) =>
-			summary(s.received.flat().map(([, ms]) => ms)),
+			s.received.flat().length
+				? summary(s.received.flat().map(([, ms]) => ms))
+				: null,
 		),
 		callerMs: summary(writes.flatMap((w) => w.latenciesMs)),
 		...(kind === "linked"
 			? { updateMs: summary(writes.flatMap((w) => w.latenciesMs.slice(width))) }
 			: {}),
-		writesPerSecond: (3000 * count) / Math.max(...writes.map((w) => w.wallMs)),
+		writesPerSecond: (1000 * total) / Math.max(...writes.map((w) => w.wallMs)),
 	};
 }
