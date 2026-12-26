@@ -39,9 +39,6 @@ describe("join provider resolution", () => {
 		const subscribers = sinon
 			.stub(pubsub, "getSubscribers")
 			.resolves([liveKey]);
-		const broadDiscovery = sinon
-			.stub(log, "_getTopicSubscribers")
-			.returns(new Promise(() => {}));
 		const providerDirectory = sinon
 			.stub((session.peers[0].services as any).fanout, "queryProviders")
 			.returns(new Promise(() => {}));
@@ -63,7 +60,6 @@ describe("join provider resolution", () => {
 			expect(providers[0]).to.equal(liveHash);
 			expect(providers).to.include(liveHash);
 			expect(subscribers.calledOnce).to.be.true;
-			expect(broadDiscovery.notCalled).to.be.true;
 			expect(providerDirectory.notCalled).to.be.true;
 		} finally {
 			if (stallTimer) clearTimeout(stallTimer);
@@ -89,12 +85,12 @@ describe("join provider resolution", () => {
 			.stub(session.peers[0].services.pubsub as any, "getSubscribers")
 			.returns(subscriberSnapshot);
 
-		const first = log._getLocalReachablePeerHashes(log.topic);
-		const second = log._getLocalReachablePeerHashes(log.topic);
+		const first = log.getReachablePeers();
+		const second = log.getReachablePeers();
 		expect(subscribers.calledOnce).to.be.true;
 		releaseSubscribers!([liveKey]);
 		const [firstHashes, secondHashes] = await Promise.all([first, second]);
-		expect(firstHashes).to.deep.equal([liveKey.hashcode()]);
+		expect([...firstHashes]).to.deep.equal([liveKey.hashcode()]);
 		expect(secondHashes).to.deep.equal(firstHashes);
 	});
 
@@ -112,11 +108,11 @@ describe("join provider resolution", () => {
 		);
 		subscribers.onFirstCall().returns([]);
 		subscribers.onSecondCall().returns([remote]);
-		expect(await log._getLocalReachablePeerHashes(log.topic)).to.deep.equal([]);
+		expect([...(await log.getReachablePeers())]).to.deep.equal([]);
 
-		let snapshotDuringWake: Promise<string[]> | undefined;
+		let snapshotDuringWake: Promise<ReadonlySet<string>> | undefined;
 		sinon.stub(log.remoteBlocks, "onReachable").callsFake(() => {
-			snapshotDuringWake = log._getLocalReachablePeerHashes(log.topic);
+			snapshotDuringWake = log.getReachablePeers();
 		});
 		sinon.stub(log, "handleSubscriptionChange").resolves();
 
@@ -124,7 +120,7 @@ describe("join provider resolution", () => {
 			detail: { from: remote, topics: [log.topic] },
 		} as any);
 
-		expect(await snapshotDuringWake).to.deep.equal([remoteHash]);
+		expect([...(await snapshotDuringWake!)]).to.deep.equal([remoteHash]);
 		expect(subscribers.calledTwice).to.be.true;
 	});
 
@@ -181,7 +177,7 @@ describe("join provider resolution", () => {
 		sinon
 			.stub(log, "resolveCandidatePeersForHash")
 			.resolves([...staleProviders, liveProvider]);
-		sinon.stub(log, "_getLocalReachablePeerHashes").resolves([liveProvider]);
+		sinon.stub(log, "getReachablePeers").resolves(new Set([liveProvider]));
 		const freshDirectoryProviders = Array.from(
 			{ length: 8 },
 			(_, index) => `fresh-directory-provider-${index}`,

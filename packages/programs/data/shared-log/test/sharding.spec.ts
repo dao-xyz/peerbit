@@ -884,15 +884,14 @@ testSetups.forEach((setup) => {
 				log._fanoutChannel = {
 					getPeerHashes: () => [],
 				};
-				log._topicSubscribersCache.clear();
+				log.invalidateReachablePeers();
 				try {
-					const subscribers = await log._getTopicSubscribers(db1.log.topic);
-					expect(subscribers.map((key: any) => key.hashcode())).to.include(
+					expect([...(await log.getReachablePeers())]).to.include(
 						session.peers[1].identity.publicKey.hashcode(),
 					);
 				} finally {
 					log._fanoutChannel = originalFanoutChannel;
-					log._topicSubscribersCache.clear();
+					log.invalidateReachablePeers();
 				}
 			});
 
@@ -933,11 +932,11 @@ testSetups.forEach((setup) => {
 				const db1Hash = db1.log.node.identity.publicKey.hashcode();
 				const db2Hash = db2.log.node.identity.publicKey.hashcode();
 				const subscribers = sinon
-					.stub(log, "_getTopicSubscribers")
-					.resolves([]);
+					.stub(log, "getReachablePeers")
+					.resolves(new Set());
 
 				log.uniqueReplicators = new Set([db2Hash]);
-				log._topicSubscribersCache.clear();
+				log.invalidateLeaderSelectionContextCache();
 				try {
 					const cursor = db2.log.indexableDomain.numbers.denormalize(0.25);
 					const leaders = await log._findLeaders([cursor], { roleAge: 0 });
@@ -946,7 +945,7 @@ testSetups.forEach((setup) => {
 				} finally {
 					subscribers.restore();
 					log.uniqueReplicators = originalUniqueReplicators;
-					log._topicSubscribersCache.clear();
+					log.invalidateLeaderSelectionContextCache();
 				}
 			});
 

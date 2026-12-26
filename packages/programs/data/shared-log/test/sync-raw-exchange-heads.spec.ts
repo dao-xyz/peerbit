@@ -1160,7 +1160,7 @@ describe("raw exchange-head sync", () => {
 						? "planPreparedRawReceiveGroupAssignments"
 						: "planLeadersForGidsBatch",
 				);
-				const discovery = sandbox.spy(log, "_getTopicSubscribers");
+				const discovery = sandbox.spy(log, "getReachablePeers");
 				await target.log.onMessage(message, {
 					from: source.node.identity.publicKey,
 				} as any);

@@ -1598,9 +1598,8 @@ const REPLICATION_RANGE_ID_QUERY_BATCH_SIZE = 100;
 const MAX_REPLICATION_RANGES_PER_ANNOUNCEMENT = 4096;
 const RECALCULATE_PARTICIPATION_MIN_RELATIVE_CHANGE = 0.01;
 const RECALCULATE_PARTICIPATION_RELATIVE_DENOMINATOR_FLOOR = 1e-3;
-const TOPIC_SUBSCRIBERS_CACHE_TTL_MS = 250;
-const LOCAL_REACHABLE_PEERS_CACHE_TTL_MS = 250;
-const LOCAL_REACHABLE_PEERS_MAX = 64;
+const REACHABLE_PEERS_CACHE_TTL_MS = 250;
+const REACHABLE_PEERS_MAX = 64;
 const LEADER_SELECTION_CONTEXT_CACHE_TTL_MS = 50;
 // Leader-plan results are invalidated structurally (replication:change,
 // replicator:mature, subscriber changes). The TTL bounds wall-clock maturity
@@ -3866,18 +3865,10 @@ export class SharedLog<
 	private _repair?: Repair;
 	private _expectedConfirmations!: ExpectedConfirmations;
 	private _assumeSyncedRepairSuppressedUntil!: number;
-	private _topicSubscribersCache!: Map<
-		string,
-		{ expiresAt: number; keys: PublicSignKey[] }
-	>;
-	private _localReachablePeerHashesCache!: Map<
-		string,
-		{
-			expiresAt: number;
-			hashes?: string[];
-			inFlight?: Promise<string[]>;
-		}
-	>;
+	private _reachablePeers?: {
+		expiresAt: number;
+		peers: Promise<ReadonlySet<string>>;
+	};
 	private _leaderSelectionContextCache?: {
 		expiresAt: number;
 		context: LeaderSelectionContext;
@@ -4182,7 +4173,7 @@ export class SharedLog<
 					peer,
 					replicationLifecycleController,
 				),
-			getTopicSubscribers: (topic) => this._getTopicSubscribers(topic),
+			getReachablePeers: () => this.getReachablePeers(),
 			confirmReplicatorSubscriberPresence: (peerHash) =>
 				this._liveness.confirmReplicatorSubscriberPresence(peerHash),
 			getNode: () => this.node,
@@ -4241,8 +4232,7 @@ export class SharedLog<
 		this.resetGidPeerHistoryCleanupState();
 		this._repairRetryTimers = new Set();
 		this._expectedConfirmations = new ExpectedConfirmations();
-		this._topicSubscribersCache = new Map();
-		this._localReachablePeerHashesCache = new Map();
+		this._reachablePeers = undefined;
 		this._peerSyncCapabilities = new Map();
 		this._peerSyncCapabilitySessions = new Map();
 		this._peerSyncCapabilityTimestamps = new Map();
@@ -8089,224 +8079,60 @@ export class SharedLog<
 		);
 	}
 
-	private async _getLocalReachablePeerHashes(topic: string): Promise<string[]> {
-		const cache = (this._localReachablePeerHashesCache ??= new Map());
-		const cached = cache.get(topic);
-		if (cached?.hashes && cached.expiresAt > Date.now()) {
-			return cached.hashes.slice();
-		}
-		if (cached?.inFlight) {
-			return (await cached.inFlight).slice();
-		}
-
-		const entry: {
-			expiresAt: number;
-			hashes?: string[];
-			inFlight?: Promise<string[]>;
-		} = { expiresAt: 0 };
-		const inFlight = (async () => {
-			const selfHash = this.node.identity.publicKey.hashcode();
-			const hashes: string[] = [];
-			const seen = new Set<string>();
-			const addHash = (hash: unknown) => {
-				if (
-					typeof hash !== "string" ||
-					hash.length === 0 ||
-					hash === selfHash ||
-					seen.has(hash) ||
-					hashes.length >= LOCAL_REACHABLE_PEERS_MAX
-				) {
-					return;
-				}
-				seen.add(hash);
-				hashes.push(hash);
+	/**
+	 * The peers that this device can reach, as far as it knows by itself: those
+	 * that it is connected to, and those that take part in this log's topic. It
+	 * does not ask the trackers, so that neither an append nor a received entry
+	 * waits for a round trip to one.
+	 */
+	private getReachablePeers(): Promise<ReadonlySet<string>> {
+		let known = this._reachablePeers;
+		if (!known || known.expiresAt <= Date.now()) {
+			known = {
+				expiresAt: Date.now() + REACHABLE_PEERS_CACHE_TTL_MS,
+				peers: this.findReachablePeers(),
 			};
-
-			const pubsub = this.node.services.pubsub as any;
-			const peerMap = pubsub?.peers;
-			if (peerMap?.entries) {
-				for (const [hash, peer] of peerMap.entries()) {
-					addHash(peer?.publicKey?.hashcode?.());
-					addHash(hash);
-					if (hashes.length >= LOCAL_REACHABLE_PEERS_MAX) break;
-				}
-			}
-
-			if (hashes.length < LOCAL_REACHABLE_PEERS_MAX) {
-				const connectionManager = pubsub?.components?.connectionManager;
-				for (const conn of connectionManager?.getConnections?.() ?? []) {
-					const peerId = conn?.remotePeer;
-					if (!peerId) continue;
-					try {
-						addHash(getPublicKeyFromPeerId(peerId).hashcode());
-					} catch {
-						// Best-effort only.
-					}
-					if (hashes.length >= LOCAL_REACHABLE_PEERS_MAX) break;
-				}
-			}
-
-			if (hashes.length < LOCAL_REACHABLE_PEERS_MAX) {
-				try {
-					for (const subscriber of (await pubsub.getSubscribers(topic)) ?? []) {
-						addHash(subscriber?.hashcode?.());
-						if (hashes.length >= LOCAL_REACHABLE_PEERS_MAX) break;
-					}
-				} catch {
-					// Local reachability is best-effort.
-				}
-			}
-
-			return hashes;
-		})();
-		entry.inFlight = inFlight;
-		cache.set(topic, entry);
-
-		try {
-			const hashes = await inFlight;
-			if (cache.get(topic) === entry) {
-				entry.hashes = hashes;
-				entry.expiresAt = Date.now() + LOCAL_REACHABLE_PEERS_CACHE_TTL_MS;
-				entry.inFlight = undefined;
-			}
-			return hashes.slice();
-		} catch (error) {
-			if (cache.get(topic) === entry) cache.delete(topic);
-			throw error;
+			this._reachablePeers = known;
 		}
+		return known.peers;
 	}
 
-	private async _getTopicSubscribers(
-		topic: string,
-	): Promise<PublicSignKey[] | undefined> {
-		const cached = this._topicSubscribersCache.get(topic);
-		if (cached && cached.expiresAt > Date.now()) {
-			return cached.keys.slice();
-		}
-
-		const maxPeers = 64;
-		const cache = (keys: PublicSignKey[]) => {
-			this._topicSubscribersCache.set(topic, {
-				expiresAt: Date.now() + TOPIC_SUBSCRIBERS_CACHE_TTL_MS,
-				keys,
-			});
-			return keys.slice();
-		};
-
+	private async findReachablePeers(): Promise<ReadonlySet<string>> {
 		const selfHash = this.node.identity.publicKey.hashcode();
-		const hashes = new Set<string>();
-		const keysByHash = new Map<string, PublicSignKey>();
-		const addHash = (hash: string | undefined) => {
-			if (!hash || hash === selfHash || keysByHash.has(hash)) {
-				return;
+		const peers = new Set<string>();
+		const add = (hashes: Iterable<string>) => {
+			for (const hash of hashes) {
+				if (peers.size >= REACHABLE_PEERS_MAX) return;
+				if (hash && hash !== selfHash) peers.add(hash);
 			}
-			hashes.add(hash);
 		};
-		const addKey = (key: PublicSignKey | undefined) => {
-			if (!key) {
-				return;
-			}
-			const hash = key.hashcode();
-			if (hash === selfHash) {
-				return;
-			}
-			hashes.delete(hash);
-			keysByHash.set(hash, key);
-		};
-
-		// Fanout is a useful hint, but it can lag direct pubsub connectivity. Keep
-		// collecting other local views instead of treating an empty fanout snapshot as
-		// authoritative absence.
-		if (
-			this._fanoutChannel &&
-			(topic === this.topic || topic === this.rpc.topic)
-		) {
-			for (const hash of this._fanoutChannel.getPeerHashes({
-				includeSelf: false,
-			})) {
-				addHash(hash);
-				if (hashes.size + keysByHash.size >= maxPeers) break;
-			}
-		}
-
-		// Already-connected peer streams are cheap and are the strongest local signal
-		// when fanout/provider membership is stale.
-		const peerMap: Map<string, { publicKey?: PublicSignKey }> | undefined = (
-			this.node.services.pubsub as any
-		)?.peers;
-		if (peerMap?.entries) {
-			for (const [hash, peer] of peerMap.entries()) {
-				addKey(peer?.publicKey);
-				addHash(hash);
-				if (hashes.size + keysByHash.size >= maxPeers) break;
-			}
-		}
-
-		// Libp2p connections cover bootstrap/direct peers even before a higher-level
-		// topic subscriber snapshot has converged.
-		if (hashes.size + keysByHash.size < maxPeers) {
-			const connectionManager = (this.node.services.pubsub as any)?.components
-				?.connectionManager;
-			const connections = connectionManager?.getConnections?.() ?? [];
-			for (const conn of connections) {
-				const peerId = conn?.remotePeer;
-				if (!peerId) continue;
-				try {
-					addKey(getPublicKeyFromPeerId(peerId));
-					if (hashes.size + keysByHash.size >= maxPeers) break;
-				} catch {
-					// Best-effort only.
-				}
-			}
-		}
-
-		// Best-effort provider discovery (bounded). This requires bootstrap trackers.
-		if (hashes.size + keysByHash.size < maxPeers) {
+		const pubsub = this.node.services.pubsub as any;
+		add(pubsub?.peers?.keys() ?? []);
+		// Connected peers, also before their streams are open.
+		for (const connection of pubsub?.components?.connectionManager?.getConnections?.() ??
+			[]) {
 			try {
-				const fanoutService = getSharedLogFanoutService(this.node.services);
-				if (fanoutService?.queryProviders) {
-					const ns = `shared-log|${this.topic}`;
-					const seed = hashToSeed32(topic);
-					const providers: string[] = await fanoutService.queryProviders(ns, {
-						want: maxPeers - keysByHash.size - hashes.size,
-						seed,
-					});
-					for (const hash of providers ?? []) {
-						addHash(hash);
-						if (hashes.size + keysByHash.size >= maxPeers) break;
-					}
-				}
+				add([getPublicKeyFromPeerId(connection.remotePeer).hashcode()]);
 			} catch {
-				// Best-effort only.
+				// Its peer id carries no key.
 			}
 		}
-
-		if (hashes.size === 0 && keysByHash.size === 0) return cache([]);
-
-		const unresolvedHashes = [...hashes].slice(
-			0,
-			Math.max(0, maxPeers - keysByHash.size),
-		);
-		const keys = await Promise.all(
-			unresolvedHashes.map((hash) => this._resolvePublicKeyFromHash(hash)),
-		);
-		for (const key of keys) {
-			addKey(key);
+		if (peers.size < REACHABLE_PEERS_MAX) {
+			try {
+				const subscribers: PublicSignKey[] | undefined =
+					await pubsub.getSubscribers(this.topic);
+				add((subscribers ?? []).map((key) => key.hashcode()));
+			} catch {
+				// Pubsub is not ready.
+			}
 		}
-		return cache([...keysByHash.values()].slice(0, maxPeers));
+		add(this._fanoutChannel?.getPeerHashes({ includeSelf: false }) ?? []);
+		return peers;
 	}
 
-	private invalidateTopicSubscribersCache(...topics: (string | undefined)[]) {
-		for (const topic of topics) {
-			if (!topic) continue;
-			this._topicSubscribersCache.delete(topic);
-			this._localReachablePeerHashesCache?.delete(topic);
-		}
+	private invalidateReachablePeers() {
+		this._reachablePeers = undefined;
 		this.invalidateLeaderSelectionContextCache();
-	}
-
-	private invalidateSharedLogTopicSubscribersCache() {
-		this.invalidateTopicSubscribersCache(this.topic, this.rpc.topic);
 	}
 
 	private invalidateLeaderSelectionContextCache() {
@@ -17084,8 +16910,7 @@ export class SharedLog<
 		this._repairRetryTimers = new Set();
 		this._expectedConfirmations = new ExpectedConfirmations();
 		this._assumeSyncedRepairSuppressedUntil = 0;
-		this._topicSubscribersCache = new Map();
-		this._localReachablePeerHashesCache = new Map();
+		this._reachablePeers = undefined;
 		this._leaderSelectionContextCache = undefined;
 		this._leaderPlanCache = new LeaderPlanCache({
 			max: LEADER_PLAN_CACHE_MAX,
@@ -17414,9 +17239,7 @@ export class SharedLog<
 					emitResolution?.("aborted", 0);
 					return [];
 				}
-				const locallyReachable = new Set(
-					await this._getLocalReachablePeerHashes(this.topic),
-				);
+				const locallyReachable = await this.getReachablePeers();
 				if (opts?.signal?.aborted) {
 					emitResolution?.("aborted", 0, 0, locallyReachable.size);
 					return [];
@@ -18738,11 +18561,6 @@ export class SharedLog<
 
 	async afterOpen(): Promise<void> {
 		await super.afterOpen();
-		// Start the broader discovery eagerly, in parallel with rebalance, for its
-		// routing/cache side effects. It also contains connected/provider/fanout
-		// candidates that have not subscribed to this log, so only the authoritative
-		// pubsub snapshot below may create subscription fallback sessions.
-		const subscriberDiscoveryPromise = this._getTopicSubscribers(this.topic);
 		const existingSubscribersPromise = this.node.services.pubsub.getSubscribers(
 			this.topic,
 		);
@@ -18757,7 +18575,6 @@ export class SharedLog<
 		this._liveness.startReplicatorLivenessSweep();
 
 		await this.rebalanceParticipation();
-		await subscriberDiscoveryPromise;
 
 		// Take into account existing subscription
 		(await existingSubscribersPromise)?.forEach((v) => {
@@ -19053,9 +18870,8 @@ export class SharedLog<
 		// That is useful for repair, but it must not fill the bounded fetch target set
 		// with departed peers while a reachable holder is available. The local
 		// snapshot performs no tracker/provider discovery or key resolution.
-		const reachable = await this._getLocalReachablePeerHashes(this.topic);
+		const reachable = await this.getReachablePeers();
 		if (options?.signal?.aborted) return undefined;
-		const reachableSet = new Set(reachable);
 		const confirmed = this._checkedPrune.getConfirmedReplicators(hash);
 		const contacted = this._checkedPrune.getContactedReplicators(hash);
 		const evidenceTiers: readonly Iterable<string>[] = [
@@ -19089,7 +18905,7 @@ export class SharedLog<
 		}
 		const liveKnownSet = new Set(liveKnown);
 		const liveOnly = pickDeterministicSubset(
-			reachable.filter((peer) => !liveKnownSet.has(peer)),
+			[...reachable].filter((peer) => !liveKnownSet.has(peer)),
 			(seed ^ 0x85ebca6b) >>> 0,
 			maxPeers,
 		);
@@ -19099,11 +18915,11 @@ export class SharedLog<
 			const available: string[] = [];
 			let inspected = 0;
 			for (const peer of evidenceTiers[tier]) {
-				if (inspected++ >= LOCAL_REACHABLE_PEERS_MAX) break;
+				if (inspected++ >= REACHABLE_PEERS_MAX) break;
 				if (
 					!peer ||
 					peer === self ||
-					reachableSet.has(peer) ||
+					reachable.has(peer) ||
 					historicalSeen.has(peer)
 				) {
 					continue;
@@ -20294,39 +20110,15 @@ export class SharedLog<
 					this.node.services.pubsub as any
 				)?.peers;
 
-				// Prefer the live pubsub subscriber set when filtering reachability. In some
-				// flows peers can be reachable/active even before (or without) subscriber
-				// state converging, so also consider direct pubsub peers.
-				const subscribers =
-					(await this._getTopicSubscribers(this.topic)) ?? undefined;
-				const subscriberHashcodes = subscribers
-					? new Set(subscribers.map((key) => key.hashcode()))
-					: undefined;
-
-				// If reachability is requested but we have no basis for filtering yet
-				// (subscriber snapshot hasn't converged), return the full cover set.
-				// Otherwise, only keep peers we can currently reach.
-				const canFilter =
-					directPeers != null ||
-					(subscriberHashcodes && subscriberHashcodes.size > 0);
-				if (!canFilter) {
+				const reachable = await this.getReachablePeers();
+				// Without anything to go by, keep them all.
+				if (!directPeers && reachable.size === 0) {
 					return [...set];
 				}
-
-				const reachable: string[] = [];
-				for (const peer of set) {
-					if (peer === selfHash) {
-						reachable.push(peer);
-						continue;
-					}
-					if (
-						(subscriberHashcodes && subscriberHashcodes.has(peer)) ||
-						(directPeers && directPeers.has(peer))
-					) {
-						reachable.push(peer);
-					}
-				}
-				return reachable;
+				return [...set].filter(
+					(peer) =>
+						peer === selfHash || reachable.has(peer) || directPeers?.has(peer),
+				);
 			}
 
 			return [...set];
@@ -20389,8 +20181,7 @@ export class SharedLog<
 		captureSync(() => {
 			this.recentlyRebalanced?.clear();
 			this.uniqueReplicators?.clear();
-			this._topicSubscribersCache?.clear();
-			this._localReachablePeerHashesCache?.clear();
+			this._reachablePeers = undefined;
 			this._closeController.abort();
 			clearInterval(this.interval);
 			this._liveness?.stopReplicatorLivenessSweep();
@@ -25522,17 +25313,7 @@ export class SharedLog<
 		// If we're alone (or pubsub isn't ready), a fixed maturity time is sufficient.
 		// When there are multiple replicators we want a stable threshold that doesn't
 		// depend on "now" (otherwise it can drift and turn into a flake).
-		let subscribers = 1;
-		if (!this.rpc.closed) {
-			try {
-				subscribers =
-					(await this._getTopicSubscribers(this.rpc.topic))?.length ?? 1;
-			} catch {
-				// Best-effort only; fall back to 1.
-			}
-		}
-
-		if (subscribers <= 1) {
+		if (this.rpc.closed || (await this.getReachablePeers()).size <= 1) {
 			return this.timeUntilRoleMaturity;
 		}
 
@@ -26479,9 +26260,6 @@ export class SharedLog<
 			ownershipLifecycleController,
 		);
 
-		// Prefer `uniqueReplicators` (replicator cache) as soon as it has any data.
-		// If it is still warming up (for example, only contains self), supplement with
-		// current subscribers until we have enough candidates for this decision.
 		let peerFilter: Set<string> | undefined = undefined;
 		let selfReplicating = false;
 		if (options?.candidates) {
@@ -26489,53 +26267,20 @@ export class SharedLog<
 		} else {
 			selfReplicating =
 				this.knownSelfReplicating(selfHash) ?? (await this.isReplicating());
+			// The ranges of a peer that is neither known to replicate nor reachable
+			// are left from an earlier session.
+			const peers = new Set(this.uniqueReplicators);
+			for (const peer of await this.getReachablePeers()) peers.add(peer);
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			if (this.uniqueReplicators.size > 0) {
-				peerFilter = new Set(this.uniqueReplicators);
+			if (peers.size > 0) {
 				if (selfReplicating) {
-					peerFilter.add(selfHash);
+					peers.add(selfHash);
 				} else {
-					peerFilter.delete(selfHash);
+					peers.delete(selfHash);
 				}
-
-				try {
-					const subscribers = await this._getTopicSubscribers(this.topic);
-					if (subscribers && subscribers.length > 0) {
-						for (const subscriber of subscribers) {
-							peerFilter.add(subscriber.hashcode());
-						}
-						if (selfReplicating) {
-							peerFilter.add(selfHash);
-						} else {
-							peerFilter.delete(selfHash);
-						}
-					}
-				} catch {
-					// Best-effort only; keep current peerFilter.
-				}
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					ownershipLifecycleController,
-				);
-			} else {
-				try {
-					const subscribers =
-						(await this._getTopicSubscribers(this.topic)) ?? undefined;
-					if (subscribers && subscribers.length > 0) {
-						peerFilter = new Set(subscribers.map((key) => key.hashcode()));
-						if (selfReplicating) {
-							peerFilter.add(selfHash);
-						} else {
-							peerFilter.delete(selfHash);
-						}
-					}
-				} catch {
-					// Best-effort only; if pubsub isn't ready, do a full scan.
-				}
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					ownershipLifecycleController,
-				);
+				peerFilter = peers;
 			}
 		}
 
@@ -29252,7 +28997,7 @@ export class SharedLog<
 		const fromHash = evt.detail.from.hashcode();
 		const subscriptionEpoch = this._peerSessions.rotate(fromHash, "departing");
 		this._peerSessions.blockReplicationInfo(fromHash);
-		this.invalidateSharedLogTopicSubscribersCache();
+		this.invalidateReachablePeers();
 
 		return this.handleSubscriptionChange(
 			evt.detail.from,
@@ -29275,7 +29020,7 @@ export class SharedLog<
 		const fromHash = evt.detail.from.hashcode();
 		const subscriptionEpoch = this._peerSessions.rotate(fromHash, "opening");
 		this._peerSessions.blockReplicationInfo(fromHash);
-		this.invalidateSharedLogTopicSubscribersCache();
+		this.invalidateReachablePeers();
 		// Invalidate the local reachability snapshot before waking block reads;
 		// their forced resolver runs synchronously from the reachable event.
 		this.remoteBlocks.onReachable(evt.detail.from);

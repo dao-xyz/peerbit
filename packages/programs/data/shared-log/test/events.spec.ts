@@ -2969,11 +2969,11 @@ describe("events", () => {
 		const subscribersStarted = pDefer<void>();
 		const releaseSubscribers = pDefer<void>();
 		const subscribers = sinon
-			.stub(log, "_getTopicSubscribers")
+			.stub(log, "getReachablePeers")
 			.callsFake(async () => {
 				subscribersStarted.resolve();
 				await releaseSubscribers.promise;
-				return [];
+				return new Set();
 			});
 		const planner = sinon.stub().returns(new Map());
 		const originalBackbone = log._nativeBackbone;
@@ -3007,16 +3007,16 @@ describe("events", () => {
 		const numbers = log.indexableDomain.numbers;
 		const subscribersStarted = pDefer<void>();
 		const releaseSubscribers = pDefer<void>();
-		const originalGetSubscribers = log._getTopicSubscribers.bind(log);
+		const originalGetSubscribers = log.getReachablePeers.bind(log);
 		const subscribers = sinon
-			.stub(log, "_getTopicSubscribers")
-			.callsFake(async (...args: any[]) => {
+			.stub(log, "getReachablePeers")
+			.callsFake(async () => {
 				if (subscribers.callCount === 1) {
 					subscribersStarted.resolve();
 					await releaseSubscribers.promise;
-					return [];
+					return new Set();
 				}
-				return originalGetSubscribers(...args);
+				return originalGetSubscribers();
 			});
 		const planner = sinon.stub().returns(new Map());
 		const originalBackbone = log._nativeBackbone;
