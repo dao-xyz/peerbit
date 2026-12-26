@@ -3330,16 +3330,15 @@ describe("join/leave", () => {
 
 			// miss on messages
 
-			let missedOne = false;
+			let missed: Uint8Array | undefined;
 
-			let msg: any[] = [];
 			let unreachable: PublicSignKey[] = [];
 
 			streams[0].stream.addEventListener("peer:unreachable", (e) => {
 				unreachable.push(e.detail);
 			});
 
-			// simulate beeing offline for 1 messages
+			// simulate beeing offline for 1 message, also when it is repeated
 			const onDataMessage = streams[3].stream.onDataMessage.bind(
 				streams[3].stream,
 			);
@@ -3349,9 +3348,8 @@ describe("join/leave", () => {
 				message,
 				seenBefore,
 			) => {
-				msg.push(message);
-				if (!missedOne) {
-					missedOne = true;
+				missed ??= message.id;
+				if (equals(message.id, missed)) {
 					return true;
 				}
 				return onDataMessage(publicKey, peerStream, message, seenBefore);
@@ -3373,7 +3371,7 @@ describe("join/leave", () => {
 				}),
 			});
 			await expect(publishToMissing).rejectedWith(DeliveryError);
-			expect(missedOne).to.be.true;
+			expect(missed).to.exist;
 			expect(unreachable).to.be.empty; // because the next message reached the node before the first message timed out
 		});
 
