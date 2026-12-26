@@ -76,7 +76,8 @@ describe("advisory sync profiling", () => {
 		closed: false,
 		node: { identity: { publicKey: { hashcode: () => "private-self" } } },
 		log: { trim: sinon.stub().resolves() },
-		getFullReplicas: async () => new Set(),
+		getReplicators: async () => new Set(),
+		getFullReplicas: async () => ({ peers: new Set(), allCoverAll: false }),
 		_coordinates: {
 			canUseBackboneOnlyCoordinatePersistence: () => false,
 			persistHeads: async () => {},

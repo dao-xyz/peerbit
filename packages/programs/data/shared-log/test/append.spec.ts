@@ -445,7 +445,7 @@ describe("append", () => {
 		}
 	});
 
-	it("reclaims gid peer history after the last local sibling is trimmed", async () => {
+	it("returns the hash of a trimmed entry without reading the entry", async () => {
 		session = await TestSession.disconnected(1, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -472,7 +472,6 @@ describe("append", () => {
 			"consumeNativeTrimmedEntryHashesNoReturnMaybe",
 		);
 		try {
-			internals._gidPeersHistory.set(first.entry.meta.gid, new Set(["peer"]));
 			const trimmed = await internals.appendLocallyPreparedPayloadCommitOnly(
 				new Uint8Array([1, 2, 3]),
 				{
@@ -482,22 +481,19 @@ describe("append", () => {
 				},
 				{ resolveTrimmedEntries: false },
 			);
-			await internals._gidPeerHistoryCleanupState.tail;
 
 			expect(trimmed).to.not.equal(undefined);
 			expect(nativePrepare.callCount).to.equal(1);
 			expect(compactConsume.callCount).to.equal(1);
 			expect(trimmed.removed).to.have.length(0);
 			expect(trimmed.removedHashes).to.deep.equal([first.entry.hash]);
-			expect(trimmed.removedGids).to.deep.equal([first.entry.meta.gid]);
-			expect(internals._gidPeersHistory.has(first.entry.meta.gid)).to.be.false;
 		} finally {
 			compactConsume.restore();
 			nativePrepare.restore();
 		}
 	});
 
-	it("reclaims gid peer history from compact document facts without materializing trims", async () => {
+	it("trims while writing a document without reading the trimmed entry", async () => {
 		session = await TestSession.disconnected(1, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -569,8 +565,6 @@ describe("append", () => {
 			const first = await appendDocumentFacts("first");
 			expect(first, "first document facts append").to.exist;
 			const victimHash = first.appendCommit.hash;
-			const victimGid = first.appendCommit.gid;
-			internals._gidPeersHistory.set(victimGid, new Set(["synthetic-peer"]));
 			prepareFacts.resetHistory();
 			compactConsume.resetHistory();
 			resolvingHashConsume.resetHistory();
@@ -578,18 +572,14 @@ describe("append", () => {
 
 			const second = await appendDocumentFacts("second");
 			expect(second, "second document facts append").to.exist;
-			await internals._gidPeerHistoryCleanupState.tail;
 
 			expect(prepareFacts.callCount, "document facts branch").to.equal(1);
 			const prepared = prepareFacts.firstCall.returnValue as {
 				trimmedEntryHashes?: string[];
-				trimmedEntryGids?: string[];
 			};
 			expect(prepared.trimmedEntryHashes).to.deep.equal([victimHash]);
-			expect(prepared.trimmedEntryGids).to.deep.equal([victimGid]);
 			expect(second.removed, "resolved trim materialization").to.have.length(0);
 			expect(second.removedHashes).to.deep.equal([victimHash]);
-			expect(second.removedGids).to.deep.equal([victimGid]);
 			expect(compactConsume.callCount, "compact trim consumption").to.equal(1);
 			expect(
 				resolvingHashConsume.callCount,
@@ -599,12 +589,6 @@ describe("append", () => {
 				materializeNativeTrims.callCount,
 				"entry trim materialization",
 			).to.equal(0);
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-			expect(internals._gidPeersHistory.has(victimGid)).to.be.false;
-			expect(
-				internals._gidPeersHistory.size,
-				"stale gid history rows",
-			).to.equal(0);
 		} finally {
 			materializeNativeTrims.restore();
 			resolvingHashConsume.restore();
@@ -612,170 +596,6 @@ describe("append", () => {
 			prepareFacts.restore();
 			backboneOnlyCoordinates.restore();
 			residentCoordinates.restore();
-		}
-	});
-
-	it("preserves gid peer history while a newer same-gid sibling remains", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-				trim: { type: "length", to: 1 },
-			},
-		});
-		const first = await store.add("first", {
-			replicate: false,
-			target: "none",
-		});
-		const internals = store.log as any;
-		internals._gidPeersHistory.set(first.entry.meta.gid, new Set(["peer"]));
-
-		const second = await store.add("second", {
-			replicate: false,
-			target: "none",
-			meta: { next: [first.entry] },
-		});
-		await internals._gidPeerHistoryCleanupState.tail;
-
-		expect(second.entry.meta.gid).to.equal(first.entry.meta.gid);
-		expect(internals._gidPeersHistory.has(first.entry.meta.gid)).to.be.true;
-	});
-
-	it("bounds saturated gid-history cleanup without leaving stale rows", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: { replicate: false },
-		});
-		const internals = store.log as any;
-		const gids = Array.from({ length: 5000 }, (_, index) => `dead-${index}`);
-		for (const gid of gids) {
-			internals._gidPeersHistory.set(gid, new Set(["peer"]));
-		}
-
-		internals.scheduleDeadGidPeerHistoryReclaim(gids);
-		await internals._gidPeerHistoryCleanupState.tail;
-
-		expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-		expect(internals._gidPeerHistoryCleanupState.highWater).to.equal(4096);
-		expect(internals._gidPeersHistory.size).to.equal(0);
-	});
-
-	it("batches gid-history cleanup across sequential awaited work", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: { replicate: false },
-		});
-		const internals = store.log as any;
-		const batchSizes: number[] = [];
-		const hasHead = sinon
-			.stub(internals, "hasAnyHeadForGidSets")
-			.callsFake(async (...args: unknown[]) => {
-				const gidSets = args[0] as string[][];
-				batchSizes.push(gidSets.length);
-				return gidSets.map(() => false);
-			});
-		try {
-			for (let index = 0; index < 257; index++) {
-				const gid = `dead-${index}`;
-				internals._gidPeersHistory.set(gid, new Set(["peer"]));
-				internals.scheduleDeadGidPeerHistoryReclaim([gid]);
-				await Promise.resolve();
-			}
-			await internals._gidPeerHistoryCleanupState.tail;
-
-			expect(batchSizes).to.deep.equal([256, 1]);
-			expect(internals._gidPeerHistoryCleanupState.highWater).to.equal(256);
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-			expect(internals._gidPeersHistory.size).to.equal(0);
-		} finally {
-			hasHead.restore();
-		}
-	});
-
-	it("isolates gid-history cleanup state across history replacement", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: { replicate: false },
-		});
-		const internals = store.log as any;
-		let releaseOld!: () => void;
-		const oldBlocked = new Promise<void>((resolve) => {
-			releaseOld = resolve;
-		});
-		let oldStarted!: () => void;
-		const oldStartedPromise = new Promise<void>((resolve) => {
-			oldStarted = resolve;
-		});
-		const gid = "same-gid";
-		const oldHistory = internals._gidPeersHistory;
-		const hasHead = sinon
-			.stub(internals, "hasAnyHeadForGidSets")
-			.callsFake(async () => {
-				oldStarted();
-				await oldBlocked;
-				return [false];
-			});
-		const getAllReplicationSegments = sinon
-			.stub(internals, "getAllReplicationSegments")
-			.resolves([]);
-		const onReplicationChange = sinon
-			.stub(internals, "onReplicationChange")
-			.resolves();
-		let oldTail: Promise<void> | undefined;
-		try {
-			oldHistory.set(gid, new Set(["old-peer"]));
-			internals.scheduleDeadGidPeerHistoryReclaim([gid]);
-			oldTail = internals._gidPeerHistoryCleanupState.tail;
-			await oldStartedPromise;
-
-			await internals.rebalanceAll({ clearCache: true });
-			internals.addPeersToGidPeerHistory(gid, ["new-peer"]);
-			releaseOld();
-			await oldTail;
-
-			expect([...internals._gidPeersHistory.get(gid)]).to.deep.equal([
-				"new-peer",
-			]);
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-		} finally {
-			releaseOld();
-			await oldTail?.catch(() => undefined);
-			hasHead.restore();
-			onReplicationChange.restore();
-			getAllReplicationSegments.restore();
-		}
-	});
-
-	it("falls back safely when gid-history liveness lookup fails", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: { replicate: false },
-		});
-		const internals = store.log as any;
-		const gid = "failed-liveness";
-		internals.addPeersToGidPeerHistory(gid, ["peer"]);
-		const hasHead = sinon
-			.stub(internals, "hasAnyHeadForGidSets")
-			.rejects(new Error("injected liveness failure"));
-		try {
-			internals.scheduleDeadGidPeerHistoryReclaim([gid]);
-			await internals._gidPeerHistoryCleanupState.tail;
-
-			expect(internals._gidPeersHistory.has(gid)).to.be.false;
-			expect(internals._gidPeerHistoryCleanupState.pending.size).to.equal(0);
-		} finally {
-			hasHead.restore();
 		}
 	});
 

@@ -148,7 +148,7 @@ test("accepts a cold or warm reopen cache without weakening retained state", () 
 			validateReopenedCutState({
 				...validCutState(),
 				debt: {
-					nonzero: [{ field: "pendingGidCleanup", value: 1 }],
+					nonzero: [{ field: "pendingIHave", value: 1 }],
 					unobserved: [],
 				},
 			}),

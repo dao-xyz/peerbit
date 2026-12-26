@@ -1053,7 +1053,6 @@ describe("native EntryV0 encoding", () => {
 
 		expect(third?.trimmedEntries).equal(undefined);
 		expect(third?.trimmedEntryHashes).to.deep.equal([first!.cid]);
-		expect(third?.trimmedEntryGids).to.deep.equal(["gid-a"]);
 		expect(index.has(first!.cid)).equal(false);
 		expect(blockStore.has(first!.cid)).equal(false);
 		expect(index.length).equal(2);
@@ -1071,7 +1070,6 @@ describe("native EntryV0 encoding", () => {
 			blockStore,
 		);
 		expect(fourth?.trimmedEntryHashes).to.deep.equal([second!.cid]);
-		expect(fourth?.trimmedEntryGids).to.deep.equal(["gid-b"]);
 	});
 
 	it("commits storage-only prepared plain entries and trim facts natively", async () => {

@@ -9,7 +9,7 @@ use crate::coordinates::{
 use crate::error::BackboneError;
 use crate::js_interop::{
     array_from_value, ensure_same_len, parse_u64_string, string_batches_from_array,
-    strings_from_array, strings_to_array, usize_values_from_array,
+    strings_from_array, usize_values_from_array,
 };
 use crate::NativePeerbitBackbone;
 
@@ -663,40 +663,10 @@ impl NativePeerbitBackbone {
         )
     }
 
+    /// Whether this log holds and leads all of these entries.
     #[allow(clippy::too_many_arguments)]
-    pub fn plan_request_prune_all_confirmed(
-        &mut self,
-        hashes: Array,
-        role_age_ms: f64,
-        now: String,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: String,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<JsValue, JsValue> {
-        let hashes = strings_from_array(hashes)?;
-        let gids = self.plan_request_prune_all_confirmed_core(
-            hashes,
-            role_age_ms,
-            &now,
-            peer_filter,
-            expand_peer_filter,
-            &self_hash,
-            include_self,
-            full_replica_fallback,
-            include_strict_full_replica,
-        )?;
-        Ok(match gids {
-            Some(gids) => strings_to_array(gids).into(),
-            None => JsValue::UNDEFINED,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_request_prune_all_confirmed_no_gid_return(
-        &mut self,
+    pub fn leads_all(
+        &self,
         hashes: Array,
         role_age_ms: f64,
         now: String,
@@ -708,32 +678,37 @@ impl NativePeerbitBackbone {
         include_strict_full_replica: bool,
     ) -> Result<bool, JsValue> {
         let hashes = strings_from_array(hashes)?;
-        if let Some(all_confirmed) = self.try_plan_request_prune_full_replica_confirm(
-            &hashes,
+        let mut gids = Vec::with_capacity(hashes.len());
+        let mut replicas = Vec::with_capacity(hashes.len());
+        for hash in &hashes {
+            if !self.blocks.has(hash) {
+                return Ok(false);
+            }
+            let Some((gid, requested_replicas)) = self.log.entry_prune_confirm_metadata_ref(hash)
+            else {
+                return Ok(false);
+            };
+            let Some(requested_replicas) = requested_replicas
+                .map(|replicas| replicas as usize)
+                .or_else(|| self.shared_log.entry_requested_replicas(hash))
+            else {
+                return Ok(false);
+            };
+            gids.push(gid.to_string());
+            replicas.push(requested_replicas);
+        }
+        Ok(self.shared_log.all_local_leaders_for_gids_batch(
+            &gids,
+            &replicas,
             role_age_ms,
             &now,
-            peer_filter.clone(),
+            peer_filter,
             expand_peer_filter,
             &self_hash,
             include_self,
             full_replica_fallback,
             include_strict_full_replica,
-        )? {
-            return Ok(all_confirmed);
-        }
-        Ok(self
-            .plan_request_prune_all_confirmed_core(
-                hashes,
-                role_age_ms,
-                &now,
-                peer_filter,
-                expand_peer_filter,
-                &self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            )?
-            .is_some())
+        )?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1046,120 +1021,6 @@ impl NativePeerbitBackbone {
             self.delete_coordinate_core_strings(&commit.next_hashes);
         }
         self.shared_log.commit_entry_coordinates_batch_core(commits);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_plan_request_prune_full_replica_confirm(
-        &self,
-        hashes: &[String],
-        role_age_ms: f64,
-        now: &str,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: &str,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Option<bool>, BackboneError> {
-        if hashes.is_empty() {
-            return Ok(Some(false));
-        }
-        let mut common_replicas = None;
-        for hash in hashes {
-            if !self.blocks.has(hash) {
-                return Ok(Some(false));
-            }
-            let Some((_, replicas)) = self.log.entry_prune_confirm_metadata_ref(hash) else {
-                return Ok(Some(false));
-            };
-            let Some(requested_replicas) = replicas
-                .map(|replicas| replicas as usize)
-                .or_else(|| self.shared_log.entry_requested_replicas(hash))
-            else {
-                return Ok(Some(false));
-            };
-            match common_replicas {
-                Some(common_replicas) if common_replicas != requested_replicas => {
-                    return Ok(None);
-                }
-                Some(_) => {}
-                None => common_replicas = Some(requested_replicas),
-            }
-        }
-
-        let Some(common_replicas) = common_replicas else {
-            return Ok(Some(false));
-        };
-        Ok(self.shared_log.full_replica_self_leader_for_replicas(
-            common_replicas,
-            role_age_ms,
-            now,
-            peer_filter,
-            expand_peer_filter,
-            self_hash,
-            include_self,
-            full_replica_fallback,
-            include_strict_full_replica,
-        )?)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn plan_request_prune_all_confirmed_core(
-        &mut self,
-        hashes: Vec<String>,
-        role_age_ms: f64,
-        now: &str,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: &str,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Option<Vec<String>>, BackboneError> {
-        let empty = || Ok(None);
-        if hashes.is_empty() {
-            return empty();
-        }
-
-        let mut candidate_gids = Vec::with_capacity(hashes.len());
-        let mut candidate_replicas = Vec::with_capacity(hashes.len());
-
-        for hash in hashes.iter() {
-            if !self.blocks.has(hash) {
-                return empty();
-            }
-
-            let Some((gid, replicas)) = self.log.entry_prune_confirm_metadata_ref(hash) else {
-                return empty();
-            };
-            let Some(requested_replicas) = replicas
-                .map(|replicas| replicas as usize)
-                .or_else(|| self.shared_log.entry_requested_replicas(hash))
-            else {
-                return empty();
-            };
-
-            candidate_gids.push(gid.to_string());
-            candidate_replicas.push(requested_replicas);
-        }
-
-        let all_local_leaders = self.shared_log.all_local_leaders_for_gids_batch(
-            &candidate_gids,
-            &candidate_replicas,
-            role_age_ms,
-            now,
-            peer_filter,
-            expand_peer_filter,
-            self_hash,
-            include_self,
-            full_replica_fallback,
-            include_strict_full_replica,
-        )?;
-        if !all_local_leaders {
-            return empty();
-        }
-
-        Ok(Some(candidate_gids))
     }
 
     pub(crate) fn put_decoded_coordinate_core(

@@ -3548,8 +3548,8 @@ describe("raw exchange-head sync", () => {
 			const backbone = sharedLog._nativeBackbone;
 			expect(backbone).to.exist;
 			const allConfirmedStub = sinon
-				.stub(backbone, "planRequestPruneAllConfirmed")
-				.returns({ gids: [] });
+				.stub(backbone, "leadsAll")
+				.returns(true);
 			const blockHasManySpy = sinon.spy(target.log.log.blocks as any, "hasMany");
 			const getShallowSpy = sinon.spy(target.log.log.entryIndex, "getShallow");
 			const send = sinon.stub(sharedLog.rpc, "send").resolves();

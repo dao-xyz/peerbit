@@ -13,16 +13,15 @@ proportional to its assigned shards and active frontier, not global history.
 Every locally retained entry can be represented in several stores. A move or
 prune is complete only when all stores have reached the same ownership outcome.
 
-| State                        | Current owner                                        | Durable                       | Release boundary                                    | Required bound                                 |
-| ---------------------------- | ---------------------------------------------------- | ----------------------------- | --------------------------------------------------- | ---------------------------------------------- |
-| Entry and payload blocks     | log block store                                      | yes                           | log prune, trim, clear, or drop                     | assigned local payload bytes                   |
-| Shallow log rows             | entry index (`heads` scope)                          | yes                           | entry-index delete, clear, or drop                  | assigned local entries                         |
-| Native log graph             | `LogGraphIndex`                                      | no; rebuilt from shallow rows | entry delete or graph clear                         | active frontier plus bounded hot history       |
-| Replication coordinates      | shared-log coordinate index or native backbone       | yes when configured           | coordinate delete or index drop                     | assigned local entries/frontier                |
-| Application query rows       | application index                                    | backend-dependent             | application deletion policy                         | paged working set, not all global rows in RAM  |
-| Replication ranges           | replication index and native range planner           | yes when configured           | ownership mutation or close                         | assigned ranges and active peers               |
-| Gid/peer suppression history | `_gidPeersHistory` and native mirrors                | no                            | prune, peer removal, explicit cache reset, or close | live local gids and a bounded retention window |
-| Entry/peer and repair memos  | sync, repair, leader, and recently-rebalanced caches | no                            | TTL, size cap, lifecycle rotation, or close         | explicit per-peer and per-session caps         |
+| State                       | Current owner                                        | Durable                       | Release boundary                            | Required bound                                |
+| --------------------------- | ---------------------------------------------------- | ----------------------------- | ------------------------------------------- | --------------------------------------------- |
+| Entry and payload blocks    | log block store                                      | yes                           | log prune, trim, clear, or drop             | assigned local payload bytes                  |
+| Shallow log rows            | entry index (`heads` scope)                          | yes                           | entry-index delete, clear, or drop          | assigned local entries                        |
+| Native log graph            | `LogGraphIndex`                                      | no; rebuilt from shallow rows | entry delete or graph clear                 | active frontier plus bounded hot history      |
+| Replication coordinates     | shared-log coordinate index or native backbone       | yes when configured           | coordinate delete or index drop             | assigned local entries/frontier               |
+| Application query rows      | application index                                    | backend-dependent             | application deletion policy                 | paged working set, not all global rows in RAM |
+| Replication ranges          | replication index and native range planner           | yes when configured           | ownership mutation or close                 | assigned ranges and active peers              |
+| Entry/peer and repair memos | sync, repair, leader, and recently-rebalanced caches | no                            | TTL, size cap, lifecycle rotation, or close | explicit per-peer and per-session caps        |
 
 The current native graph and Rust query index reconstruct all locally retained
 rows on open. Pruning disk blocks alone therefore does not bound startup or RSS:

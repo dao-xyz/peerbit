@@ -290,6 +290,13 @@ export const getReceivedHeads = (
 	return heads;
 };
 
+/** Whether a message carries entries, in either form. */
+export const isExchangeHeadsMessage = (
+	message: TransportMessage,
+): message is ExchangeHeadsMessage<any> | RawExchangeHeadsMessage =>
+	message instanceof ExchangeHeadsMessage ||
+	message instanceof RawExchangeHeadsMessage;
+
 /**
  * Whether a captured message is an exchange-heads message carrying the
  * repair-hint reserved bit. Repair hints are legitimate re-sends (not
@@ -305,8 +312,7 @@ export const getReceivedHeads = (
 export const isRepairHintExchangeHeadsMessage = (
 	message: TransportMessage,
 ): boolean =>
-	(message instanceof ExchangeHeadsMessage ||
-		message instanceof RawExchangeHeadsMessage) &&
+	isExchangeHeadsMessage(message) &&
 	(message.reserved[0]! & EXCHANGE_HEADS_REPAIR_HINT) !== 0;
 
 export const waitForConverged = async (
@@ -480,7 +486,6 @@ export const checkReplicas = async (
 						expect(v).greaterThanOrEqual(minReplicas);
 					} catch (error) {
 						const entry = hashToEntry.get(_k)!;
-						const gid = entry.meta.gid;
 						const coordinates = await dbs[0].log.createCoordinates(
 							entry,
 							minReplicas,
@@ -494,20 +499,9 @@ export const checkReplicas = async (
 								minReplicas +
 								" got " +
 								v +
-								". Gid to peer history? " +
+								". Has? " +
 								JSON.stringify(
-									dbs.map(
-										(x) =>
-											[...(x.log._gidPeersHistory.get(gid) || [])].filter(
-												(id) => id !== x.log.node.identity.publicKey.hashcode(),
-											).length || 0,
-									) +
-										". Has? " +
-										JSON.stringify(
-											await Promise.all(
-												dbs.map((x) => x.log.log.has(entry.hash)),
-											),
-										),
+									await Promise.all(dbs.map((x) => x.log.log.has(entry.hash))),
 								),
 						);
 					}

@@ -3860,12 +3860,8 @@ export class DocumentIndex<
 			} else {
 				const context = result.value.__context;
 				const head = serializableHeads[i];
-				if (replicateIndexFlag) {
-					if (!head) {
-						continue;
-					}
-					// assume remote peer will start to replicate (TODO is this ideal?)
-					this._log.addPeersToGidPeerHistory(context.gid, [from.hashcode()]);
+				if (replicateIndexFlag && !head) {
+					continue;
 				}
 
 				filteredResults.push(

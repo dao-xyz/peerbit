@@ -285,7 +285,7 @@ testSetups.forEach((setup) => {
 						},
 					))!;
 
-					await db1.log.rebalanceAll({ clearCache: true });
+					await db1.log.rebalanceAll();
 					await waitForResolved(
 						async () =>
 							expect((await db2.iterator({ limit: -1 })).collect()).to.have.length(
@@ -2323,8 +2323,8 @@ testSetups.forEach((setup) => {
 						await waitForResolved(
 							async () => {
 								await Promise.all([
-									db1.log.rebalanceAll({ clearCache: true }),
-									db2.log.rebalanceAll({ clearCache: true }),
+									db1.log.rebalanceAll(),
+									db2.log.rebalanceAll(),
 								]);
 								await checkReplicas([db1, db2], 2, entryCount);
 							},
@@ -2869,7 +2869,7 @@ testSetups.forEach((setup) => {
 					});
 				}
 
-				await db1.log.rebalanceAll({ clearCache: true });
+				await db1.log.rebalanceAll();
 
 				await waitForResolved(
 					() => {
@@ -3361,9 +3361,8 @@ testSetups.forEach((setup) => {
 						},
 					});
 
-					// Restart can leave stale gid->peer history; force a fresh replica evaluation.
-					await db1.log.rebalanceAll({ clearCache: true });
-					await db2.log.rebalanceAll({ clearCache: true });
+					await db1.log.rebalanceAll();
+					await db2.log.rebalanceAll();
 					await waitForResolved(() => expect(db1.log.log.length).equal(1));
 
 					await waitForResolved(() => expect(db2.log.log.length).equal(1), {
@@ -3778,8 +3777,8 @@ testSetups.forEach((setup) => {
 					await waitForResolved(
 						async () => {
 							await Promise.all([
-								db1.log.rebalanceAll({ clearCache: true }),
-								db2.log.rebalanceAll({ clearCache: true }),
+								db1.log.rebalanceAll(),
+								db2.log.rebalanceAll(),
 							]);
 							expect(db1.log.log.length).to.be.closeTo(entryCount / 2, 30);
 							expect(db2.log.log.length).to.be.closeTo(entryCount / 2, 30);
@@ -3979,8 +3978,8 @@ testSetups.forEach((setup) => {
 					await waitForResolved(
 						async () => {
 							await Promise.all([
-								db1.log.rebalanceAll({ clearCache: true }),
-								db2.log.rebalanceAll({ clearCache: true }),
+								db1.log.rebalanceAll(),
+								db2.log.rebalanceAll(),
 							]);
 							expect(db1.log.log.length).to.be.closeTo(entryCount / 2, 20);
 							expect(db2.log.log.length).to.be.closeTo(entryCount / 2, 20);
@@ -4897,9 +4896,9 @@ testSetups.forEach((setup) => {
 						await waitForResolved(
 							async () => {
 								await Promise.all([
-									db1.log.rebalanceAll({ clearCache: true }),
-									db2.log.rebalanceAll({ clearCache: true }),
-									db3.log.rebalanceAll({ clearCache: true }),
+									db1.log.rebalanceAll(),
+									db2.log.rebalanceAll(),
+									db3.log.rebalanceAll(),
 								]);
 								for (const [index, db] of [db1, db2, db3].entries()) {
 									const hashes = (await db.log.log.getHeads(true).all())

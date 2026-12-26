@@ -100,9 +100,9 @@ describe("refresh rejoin recovery", function () {
 		});
 		await waitForDb2();
 		await Promise.all([
-			db0.log.rebalanceAll({ clearCache: true }),
-			db1.log.rebalanceAll({ clearCache: true }),
-			db2.log.rebalanceAll({ clearCache: true }),
+			db0.log.rebalanceAll(),
+			db1.log.rebalanceAll(),
+			db2.log.rebalanceAll(),
 		]);
 		await waitForResolved(expectReplicators, {
 			timeout: 90_000,
@@ -121,9 +121,9 @@ describe("refresh rejoin recovery", function () {
 		});
 		await waitForDb2();
 		await Promise.all([
-			db0.log.rebalanceAll({ clearCache: true }),
-			db1.log.rebalanceAll({ clearCache: true }),
-			db2.log.rebalanceAll({ clearCache: true }),
+			db0.log.rebalanceAll(),
+			db1.log.rebalanceAll(),
+			db2.log.rebalanceAll(),
 		]);
 		await waitForResolved(expectReplicators, {
 			timeout: 90_000,

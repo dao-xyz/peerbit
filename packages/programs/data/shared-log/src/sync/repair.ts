@@ -243,11 +243,14 @@ export class Repair {
 		if (state.waiting?.for === "confirmation") state.waiting.end();
 	}
 
-	/** The peer should no longer hold this entry. */
-	withdraw(peer: string, hash: string) {
-		const state = this.peers.get(peer);
-		state?.offers.delete(hash);
-		state?.unconfirmed.delete(hash);
+	/** Peers for which `isFormer` holds should no longer hold the entry. */
+	withdraw(hash: string, isFormer: (peer: string) => boolean) {
+		for (const [peer, { offers, unconfirmed }] of this.peers) {
+			if ((offers.has(hash) || unconfirmed.has(hash)) && isFormer(peer)) {
+				offers.delete(hash);
+				unconfirmed.delete(hash);
+			}
+		}
 	}
 
 	/** The peer may be able to answer now. */
@@ -256,6 +259,12 @@ export class Repair {
 		if (!state) return;
 		state.pausedUntil = 0;
 		this.wake(state, 0);
+	}
+
+	/** The peer should no longer hold any entry. */
+	stop(peer: string) {
+		this.peers.get(peer)?.controller.abort();
+		this.peers.delete(peer);
 	}
 
 	/** The peer left. */
@@ -404,11 +413,6 @@ export class Repair {
 			// Few keys in this read means that they are far apart in this log.
 			limit = (i - start) * 2;
 		}
-	}
-
-	private stop(peer: string) {
-		this.peers.get(peer)?.controller.abort();
-		this.peers.delete(peer);
 	}
 
 	private state(peer: string): PeerState | undefined {

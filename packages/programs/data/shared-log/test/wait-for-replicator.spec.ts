@@ -47,7 +47,6 @@ describe("waitForReplicator", () => {
 						},
 					},
 				},
-				_gidPeersHistory: new Map(),
 				getAllReplicationSegments: async () => [],
 				getPrunable: async () => [],
 				createCoordinates: async () => [],

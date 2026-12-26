@@ -1234,9 +1234,9 @@ testSetups.forEach((setup) => {
 					}),
 				]);
 				await Promise.all([
-					db1.log.rebalanceAll({ clearCache: true }),
-					db2.log.rebalanceAll({ clearCache: true }),
-					db3.log.rebalanceAll({ clearCache: true }),
+					db1.log.rebalanceAll(),
+					db2.log.rebalanceAll(),
+					db3.log.rebalanceAll(),
 				]);
 				await waitForParticipationToSettle(db1, db2, db3);
 				await waitForReplicationCoverageSettled([db1, db2, db3], 2, entryCount);
@@ -1426,9 +1426,9 @@ testSetups.forEach((setup) => {
 				]);
 
 				await Promise.all([
-					db1.log.rebalanceAll({ clearCache: true }),
-					db2.log.rebalanceAll({ clearCache: true }),
-					db3.log.rebalanceAll({ clearCache: true }),
+					db1.log.rebalanceAll(),
+					db2.log.rebalanceAll(),
+					db3.log.rebalanceAll(),
 				]);
 
 				const fixedPeers = [
@@ -1613,9 +1613,9 @@ testSetups.forEach((setup) => {
 						]);
 
 						await Promise.all([
-							db1.log.rebalanceAll({ clearCache: true }),
-							db2.log.rebalanceAll({ clearCache: true }),
-							db3.log.rebalanceAll({ clearCache: true }),
+							db1.log.rebalanceAll(),
+							db2.log.rebalanceAll(),
+							db3.log.rebalanceAll(),
 						]);
 						await waitForParticipationToSettle(db1, db2, db3);
 

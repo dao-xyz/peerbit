@@ -159,18 +159,6 @@ impl LogGraphIndex {
             .collect()
     }
 
-    pub fn oldest_refs(&self, limit: usize) -> Vec<(String, String)> {
-        self.ordered_entries
-            .iter()
-            .take(limit)
-            .filter_map(|(_, _, hash)| {
-                self.entries
-                    .get(hash)
-                    .map(|entry| (hash.clone(), entry.gid.clone()))
-            })
-            .collect()
-    }
-
     pub fn get(&self, hash: &str) -> Option<&LogIndexEntry> {
         self.entries.get(hash)
     }
