@@ -731,7 +731,9 @@ describe("document put diagnostics", () => {
 		const { events, sink } = observer("throwing");
 		const docs = await open(sink);
 		const sentinel = new Error("private-projection-failure");
-		const projection = sandbox.stub(docs.index, "put").rejects(sentinel);
+		const projection = sandbox
+			.stub(docs.index, "putManyWithContext")
+			.resolves([{ status: "rejected", reason: sentinel }]);
 		const entryPut = sandbox.spy(docs.log.log.entryIndex, "put");
 		const changes = sandbox.spy();
 		docs.events.addEventListener("change", changes);

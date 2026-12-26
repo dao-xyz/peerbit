@@ -130,6 +130,10 @@ export class HashmapIndex<T extends Record<string, any>, NestedType = any>
 		};
 	}
 
+	getMany(ids: types.IdKey[]) {
+		return Promise.all(ids.map((id) => this.get(id)));
+	}
+
 	put(value: T, id?: types.IdKey, _options?: { replace?: boolean }): void {
 		if (this.isClosing()) {
 			return;

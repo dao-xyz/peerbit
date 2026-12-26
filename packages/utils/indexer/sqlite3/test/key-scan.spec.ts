@@ -279,7 +279,6 @@ describe("SQLite raw key inventory", () => {
 		"batch",
 		"delete",
 		"failed batch",
-		"ordered prefix",
 	] as const) {
 		it(`invalidates on ${mutation}, including failed or partially successful work`, async () => {
 			await index.putBatch([new Row("a"), new Row("b")]);
@@ -298,16 +297,6 @@ describe("SQLite raw key inventory", () => {
 			if (mutation === "failed batch") {
 				await expect(index.putBatch([new Row("c"), {} as Row])).to.be.rejected;
 				expect(await index.get(toId("c"))).to.equal(undefined);
-			}
-			if (mutation === "ordered prefix") {
-				const error = new Error("callback failure after committed prefix");
-				await expect(
-					index.withOrderedWriteSession(async (session) => {
-						await session.put(new Row("c"));
-						throw error;
-					}),
-				).to.be.rejectedWith(error);
-				expect((await index.get(toId("c")))?.value.id).to.equal("c");
 			}
 			expect(await cursor.next()).to.deep.equal({
 				status: "invalidated",

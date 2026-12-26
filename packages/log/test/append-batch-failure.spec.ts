@@ -55,6 +55,28 @@ describe("appendMany persistent metadata failure", () => {
 		logId = new Uint8Array(32).fill(17);
 	});
 
+	/** Rejects the next batch of index rows when all of them are written. */
+	const rejectNextBatch = (
+		failure: Error,
+		beforeRejection?: () => Promise<void>,
+	) => {
+		const db = indexer!.properties.db;
+		const exec = db.exec.bind(db);
+		let isRejected = false;
+		sinon.stub(db, "exec").callsFake(async (sql) => {
+			if (
+				!isRejected &&
+				sql.startsWith("RELEASE SAVEPOINT peerbit_put_batch_")
+			) {
+				isRejected = true;
+				await beforeRejection?.();
+				throw failure;
+			}
+			return exec(sql);
+		});
+		return () => isRejected;
+	};
+
 	const close = async () => {
 		try {
 			await log?.close();
@@ -248,11 +270,7 @@ describe("appendMany persistent metadata failure", () => {
 			});
 		}
 
-		for (const mode of [
-			"success",
-			"second chunk",
-			"post-apply head",
-		] as const) {
+		for (const mode of ["success", "batch", "post-apply head"] as const) {
 			it(`${mode} preserves coherent metadata with nativeGraph=${nativeGraph}`, async () => {
 				await open(nativeGraph);
 				const predecessor = (
@@ -277,57 +295,17 @@ describe("appendMany persistent metadata failure", () => {
 				);
 
 				const failure = new Error(`injected ${mode} rejection`);
-				const db = indexer!.properties.db;
-				const exec = db.exec.bind(db);
 				const index = log!.entryIndex.properties.index;
-				const putBatch = index.putBatch!.bind(index);
-				let measuredBatches = 0;
-				let insideInitialBatch = false;
-				let chunks = 0;
-				let releases = 0;
-				let injected = false;
-				let chunksAtFailure: number | undefined;
-				let releasesAtFailure: number | undefined;
-				sinon.stub(index, "putBatch").callsFake(async (rows) => {
-					if (measuredBatches > 0) return putBatch(rows);
-					expect(rows).to.have.length(65);
-					measuredBatches++;
-					insideInitialBatch = true;
-					try {
-						return await putBatch(rows);
-					} finally {
-						insideInitialBatch = false;
-					}
-				});
-				sinon.stub(db, "exec").callsFake(async (sql) => {
-					if (
-						insideInitialBatch &&
-						sql.startsWith("SAVEPOINT peerbit_put_batch_")
-					) {
-						chunks++;
-						if (mode === "second chunk" && chunks === 2) {
-							injected = true;
-							chunksAtFailure = chunks;
-							releasesAtFailure = releases;
-							throw failure;
-						}
-					}
-					const result = await exec(sql);
-					if (
-						insideInitialBatch &&
-						sql.startsWith("RELEASE SAVEPOINT peerbit_put_batch_")
-					)
-						releases++;
-					return result;
-				});
+				const putBatch = sinon.spy(index, "putBatch");
+				const isRejected =
+					mode === "batch" ? rejectNextBatch(failure) : undefined;
+				let isHeadRejected = false;
 				if (mode === "post-apply head") {
 					const put = index.put.bind(index);
 					sinon.stub(index, "put").callsFake(async (row) => {
 						await put(row);
-						if (!injected && row.hash === predecessor.hash && !row.head) {
-							injected = true;
-							chunksAtFailure = chunks;
-							releasesAtFailure = releases;
+						if (!isHeadRejected && row.hash === predecessor.hash && !row.head) {
+							isHeadRejected = true;
 							expect(
 								(await index.get(toId(predecessor.hash)))!.value.head,
 							).to.equal(false);
@@ -355,22 +333,13 @@ describe("appendMany persistent metadata failure", () => {
 				expect(batch.callCount).to.equal(1);
 				const entries = batch.firstCall.args[0] as Entry<Uint8Array>[];
 				sinon.restore();
-				expect(measuredBatches).to.equal(1);
+				expect(putBatch.firstCall.args[0]).to.have.length(65);
 				expect(entries.length).to.equal(65);
 				expect(authorized).to.deep.equal(
 					Array.from({ length: 65 }, (_, i) => i),
 				);
-				expect(injected).to.equal(mode !== "success");
+				expect(isRejected?.() ?? isHeadRejected).to.equal(mode !== "success");
 				expect(result.error).to.equal(mode === "success" ? undefined : failure);
-				// Measure only the 65-row batch. The later predecessor scalar put
-				// may or may not use its own SQLite savepoint on a given backend.
-				if (mode !== "success") {
-					expect(chunksAtFailure).to.equal(2);
-					expect(releasesAtFailure).to.equal(mode === "second chunk" ? 1 : 2);
-				} else {
-					expect(chunks).to.equal(2);
-					expect(releases).to.equal(2);
-				}
 				const allEntries = [...prior, ...entries];
 				const live = await snapshot(allEntries);
 				const liveBlocks = await checkBlocks(entries, payloads, predecessor);
@@ -506,47 +475,9 @@ describe("appendMany persistent metadata failure", () => {
 		expect(before.length).to.equal(1);
 		expect(before.count).to.equal(1);
 
-		const failure = new Error("injected second chunk rejection");
-		const db = indexer!.properties.db;
-		const exec = db.exec.bind(db);
-		const index = log!.entryIndex.properties.index;
-		const putBatch = index.putBatch!.bind(index);
-		const del = index.del.bind(index);
-		let batchRows: string[] | undefined;
-		let insideBatch = false;
-		let savepoints = 0;
-		let releases = 0;
-		let releasesAtFailure: number | undefined;
-		const deleted: string[] = [];
-		sinon.stub(index, "putBatch").callsFake(async (rows) => {
-			if (batchRows) return putBatch(rows);
-			batchRows = rows.map((row) => row.hash);
-			insideBatch = true;
-			try {
-				return await putBatch(rows);
-			} finally {
-				insideBatch = false;
-			}
-		});
-		sinon.stub(db, "exec").callsFake(async (sql) => {
-			if (
-				insideBatch &&
-				sql.startsWith("SAVEPOINT peerbit_put_batch_") &&
-				++savepoints === 2
-			) {
-				releasesAtFailure = releases;
-				throw failure;
-			}
-			const result = await exec(sql);
-			if (insideBatch && sql.startsWith("RELEASE SAVEPOINT peerbit_put_batch_"))
-				releases++;
-			return result;
-		});
-		sinon.stub(index, "del").callsFake(async (query) => {
-			const ids = await del(query);
-			deleted.push(...ids.map((id) => String(id.primitive)));
-			return ids;
-		});
+		const failure = new Error("injected batch rejection");
+		const putBatch = sinon.spy(log!.entryIndex.properties.index, "putBatch");
+		const isRejected = rejectNextBatch(failure);
 		const batch = sinon.spy(log!.entryIndex, "putAppendBatch");
 		const result = await outcome(
 			log!.appendMany(
@@ -564,11 +495,10 @@ describe("appendMany persistent metadata failure", () => {
 		sinon.restore();
 		expect(result.error).to.equal(failure);
 		expect(entries).to.have.length(100);
-		expect(batchRows).to.deep.equal(entries.map((entry) => entry.hash));
-		// SQLite commits each 64-row chunk on its own, so the fault arrives after
-		// the first 64 rows of this batch are durable.
-		expect(savepoints).to.equal(2);
-		expect(releasesAtFailure).to.equal(1);
+		expect(
+			putBatch.firstCall.args[0].map((row: ShallowEntry) => row.hash),
+		).to.deep.equal(entries.map((entry) => entry.hash));
+		expect(isRejected()).to.equal(true);
 		const all = [predecessor, ...entries];
 		return {
 			predecessor,
@@ -576,11 +506,6 @@ describe("appendMany persistent metadata failure", () => {
 			before,
 			entries,
 			all,
-			// Compensation removes exactly the rows that were durable at the fault.
-			expectCommittedChunkRemoved: () =>
-				expect(sorted(deleted), "rows removed by compensation").to.deep.equal(
-					sorted(entries.slice(0, 64).map((entry) => entry.hash)),
-				),
 			failed: await snapshot(all),
 		};
 	};
@@ -642,7 +567,7 @@ describe("appendMany persistent metadata failure", () => {
 	for (const sharedLogOptions of [false, true]) {
 		const opened = sharedLogOptions ? " and SharedLog's open options" : "";
 		for (const nativeGraph of [false, true]) {
-			it(`a 100-entry batch that fails in its second chunk leaves memory equal to a reopen and retries each entry once with nativeGraph=${nativeGraph}${opened}`, async () => {
+			it(`a 100-entry batch that fails leaves memory equal to a reopen and retries each entry once with nativeGraph=${nativeGraph}${opened}`, async () => {
 				const batch = await failHundredEntryBatch(
 					nativeGraph,
 					sharedLogOptions,
@@ -651,8 +576,6 @@ describe("appendMany persistent metadata failure", () => {
 				await open(nativeGraph, sharedLogOptions);
 				const reopened = await snapshot(batch.all);
 				expectSameState(batch.failed, reopened, "after the failed batch");
-				// Compensation removes the committed chunk instead of leaving a prefix.
-				batch.expectCommittedChunkRemoved();
 				expect(sortedRows(reopened.rows)).to.deep.equal(
 					sortedRows(batch.before.rows),
 				);
@@ -677,7 +600,7 @@ describe("appendMany persistent metadata failure", () => {
 				);
 			});
 
-			it(`a 100-entry batch that fails in its second chunk restores the prior state and a retry on the same log commits each entry once with nativeGraph=${nativeGraph}${opened}`, async () => {
+			it(`a 100-entry batch that fails restores the prior state and a retry on the same log commits each entry once with nativeGraph=${nativeGraph}${opened}`, async () => {
 				const batch = await failHundredEntryBatch(
 					nativeGraph,
 					sharedLogOptions,
@@ -685,7 +608,6 @@ describe("appendMany persistent metadata failure", () => {
 				// Without a reopen, a stale length, cache or native fact would count
 				// the retried entries twice.
 				expectSameState(batch.failed, batch.before, "after the failed batch");
-				batch.expectCommittedChunkRemoved();
 				await expectHundredEntryRetry(
 					batch,
 					batch.entries,
@@ -715,30 +637,8 @@ describe("appendMany persistent metadata failure", () => {
 					}),
 				);
 
-			const failure = new Error("injected second chunk rejection");
-			const db = indexer!.properties.db;
-			const exec = db.exec.bind(db);
-			const index = log!.entryIndex.properties.index;
-			const putBatch = index.putBatch!.bind(index);
-			let insideBatch = false;
-			let savepoints = 0;
-			sinon.stub(index, "putBatch").callsFake(async (rows) => {
-				insideBatch = true;
-				try {
-					return await putBatch(rows);
-				} finally {
-					insideBatch = false;
-				}
-			});
-			sinon.stub(db, "exec").callsFake(async (sql) => {
-				if (
-					insideBatch &&
-					sql.startsWith("SAVEPOINT peerbit_put_batch_") &&
-					++savepoints === 2
-				)
-					throw failure;
-				return exec(sql);
-			});
+			const failure = new Error("injected batch rejection");
+			const isRejected = rejectNextBatch(failure);
 			// appendMany reads its predecessors' hashes after awaiting, and a
 			// concurrent rejoin of the same in-memory entry can clear one meanwhile.
 			const result = await outcome(
@@ -751,7 +651,7 @@ describe("appendMany persistent metadata failure", () => {
 				}),
 			);
 			sinon.restore();
-			expect(savepoints).to.equal(2);
+			expect(isRejected()).to.equal(true);
 			expect(result.error).to.equal(failure);
 			const all = [predecessor, ...entries];
 			expectSameState(await snapshot(all), before, "after the failed batch");
@@ -780,21 +680,14 @@ describe("appendMany persistent metadata failure", () => {
 	for (const mode of ["get", "getMany"] as const) {
 		it(`invalidates completed and in-flight ${mode} cache publication on rollback`, async () => {
 			await open(false);
-			const chunkEntered = gate();
+			const batchWritten = gate();
 			const failAppend = gate();
 			const readEntered = gate();
 			const releaseRead = gate();
-			const failure = new Error("second chunk failed during a block read");
-			const db = indexer!.properties.db;
-			const exec = db.exec.bind(db);
-			let chunks = 0;
-			sinon.stub(db, "exec").callsFake(async (sql) => {
-				if (sql.startsWith("SAVEPOINT peerbit_put_batch_") && ++chunks === 2) {
-					chunkEntered.resolve();
-					await failAppend.promise;
-					throw failure;
-				}
-				return exec(sql);
+			const failure = new Error("batch failed during a block read");
+			rejectNextBatch(failure, () => {
+				batchWritten.resolve();
+				return failAppend.promise;
 			});
 			const batch = sinon.spy(log!.entryIndex, "putAppendBatch");
 			const appended = outcome(
@@ -813,7 +706,7 @@ describe("appendMany persistent metadata failure", () => {
 				| ReturnType<typeof outcome<Entry<Uint8Array> | undefined>>
 				| undefined;
 			try {
-				await enteredBeforeCompletion(chunkEntered.promise, appended);
+				await enteredBeforeCompletion(batchWritten.promise, appended);
 				const [completedEntry, delayedEntry] = batch.firstCall.args[0];
 				const cache = log!.entryIndex["cache"];
 				expect(cache.has(completedEntry.hash)).to.equal(false);

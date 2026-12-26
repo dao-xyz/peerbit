@@ -109,12 +109,7 @@ describe("SQLite bounded vector inserts", () => {
 		expect((await store.get(toId(doc.id)))?.value.tags).to.deep.equal(doc.tags);
 
 		doc.tags = tags(16_387);
-		await store.withOrderedWriteSession!(async (session) => {
-			await session.put(doc);
-			expect((await session.get(toId(doc.id)))?.value.tags).to.deep.equal(
-				doc.tags,
-			);
-		});
+		await store.put(doc);
 		expect((await store.get(toId(doc.id)))?.value.tags).to.deep.equal(doc.tags);
 	});
 
@@ -134,7 +129,7 @@ describe("SQLite bounded vector inserts", () => {
 		);
 	});
 
-	for (const mode of ["put", "putBatch", "ordered"] as const) {
+	for (const mode of ["put", "putBatch"] as const) {
 		it(`rolls back earlier child chunks on a late ${mode} failure`, async () => {
 			const { indices, store } = await setup<BatchDocument>({
 				schema: BatchDocument,
@@ -153,19 +148,13 @@ describe("SQLite bounded vector inserts", () => {
 			await store.put(old);
 			await database.exec(`CREATE TRIGGER fail_last_tag BEFORE INSERT ON ${table.name}
 				WHEN NEW.__index = 8192 BEGIN SELECT RAISE(ABORT, 'late tag'); END;`);
-			const write = async () => {
-				if (mode === "put") return store.put(replacement);
-				if (mode === "putBatch") return store.putBatch!([prefix, replacement]);
-				return store.withOrderedWriteSession!(async (session) => {
-					await session.put(prefix);
-					await session.put(replacement);
-				});
-			};
+			const write = async () =>
+				mode === "put"
+					? store.put(replacement)
+					: store.putBatch!([prefix, replacement]);
 			expect(String(await expectRejected(write()))).to.include("late tag");
 			expect((await store.get(toId(old.id)))?.value).to.deep.equal(old);
-			expect((await store.get(toId(prefix.id)))?.value).to.deep.equal(
-				mode === "ordered" ? prefix : undefined,
-			);
+			expect(await store.get(toId(prefix.id))).to.equal(undefined);
 			await database.exec("DROP TRIGGER fail_last_tag");
 			await store.put(replacement);
 			expect((await store.get(toId(old.id)))?.value.tags).to.deep.equal(
@@ -418,24 +407,17 @@ describe("SQLite putBatch", () => {
 		expect(await store.getSize()).to.equal(0);
 	});
 
-	it("rolls back the current chunk and retains earlier bounded chunks", async () => {
+	it("writes a batch as a whole or not at all", async () => {
 		const { store } = await setup<BatchDocument>({ schema: BatchDocument });
-		const firstChunk = Array.from(
-			{ length: 64 },
+		const valid = Array.from(
+			{ length: 65 },
 			(_, index) => new BatchDocument({ id: `valid-${index}` }),
 		);
 		const invalid = { id: "invalid" } as unknown as BatchDocument;
 
-		await expectRejected(
-			Promise.resolve(store.putBatch!([firstChunk[0]!, invalid])),
-		);
+		await expectRejected(Promise.resolve(store.putBatch!([...valid, invalid])));
 		expect(await store.getSize()).to.equal(0);
-
-		await expectRejected(
-			Promise.resolve(store.putBatch!([...firstChunk, invalid])),
-		);
-		expect(await store.getSize()).to.equal(64);
-		await store.put(new BatchDocument({ id: "after-failure" }));
+		await store.putBatch!(valid);
 		expect(await store.getSize()).to.equal(65);
 	});
 

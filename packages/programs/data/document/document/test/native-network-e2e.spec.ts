@@ -123,7 +123,10 @@ describe("native network e2e", function () {
 			};
 			expect(wireSync2.topicCount).to.equal(1);
 
-			const documentPutSpy = sinon.spy(documentsOf(target).index, "put");
+			const documentPutSpy = sinon.spy(
+				documentsOf(target).index,
+				"putManyWithContext",
+			);
 			const decoderSpy = sinon.spy(
 				documentsOf(target).index.valueEncoding,
 				"decoder",

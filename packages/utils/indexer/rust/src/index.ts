@@ -249,9 +249,6 @@ type NativeBackboneDocumentIndexTarget = {
 	documentContext?: (
 		key: string,
 	) => [string, string, string, string, number] | undefined;
-	documentContextBatch?: (
-		keys: string[],
-	) => Array<[string, string, string, string, number] | undefined>;
 	documentValueBytes?: (key: string) => Uint8Array | undefined;
 	documentEntry?: (key: string) => [string, Uint8Array] | undefined;
 	documentKeysExist?: (keys: string[]) => Uint8Array;
@@ -2187,12 +2184,19 @@ export class RustIndex<T extends Record<string, any>, NestedType = any>
 
 	get(
 		id: types.IdKey,
-		_options?: { shape: types.Shape },
+		options?: { shape: types.Shape },
 	): types.IndexedResult<T> | undefined {
 		if (this.isClosing()) {
 			return;
 		}
 		this.assertOpen();
+		const fields = options && Object.keys(options.shape);
+		if (fields?.length === 1 && fields[0] === "__context") {
+			const context = this.getContextById(id);
+			if (context) {
+				return { id, value: { __context: context } as unknown as T };
+			}
+		}
 		const nativeBackboneValue = this.getNativeBackboneDocumentEntry(
 			keyToStoreKey(id),
 		);
@@ -2210,6 +2214,13 @@ export class RustIndex<T extends Record<string, any>, NestedType = any>
 			id,
 			value: this.decodeNativeStoredValue(value[1]),
 		};
+	}
+
+	getMany(
+		ids: types.IdKey[],
+		options?: { shape: types.Shape },
+	): Array<types.IndexedResult<T> | undefined> {
+		return ids.map((id) => this.get(id, options));
 	}
 
 	getContextById(
@@ -2259,45 +2270,6 @@ export class RustIndex<T extends Record<string, any>, NestedType = any>
 				keyToStoreKey(id),
 				field,
 			),
-		);
-	}
-
-	getContextByIdBatch(ids: types.IdKey[]): Array<
-		| {
-				created: bigint;
-				modified: bigint;
-				head: string;
-				gid: string;
-				size: number;
-		  }
-		| undefined
-	> {
-		if (ids.length === 0) {
-			return [];
-		}
-		if (this.isClosing()) {
-			return ids.map(() => undefined);
-		}
-		this.assertOpen();
-		if (!this.nativeBackboneDocumentIndexPrimary) {
-			return ids.map(() => undefined);
-		}
-		const keys = ids.map((id) => keyToStoreKey(id));
-		const rows =
-			this.nativeBackboneDocumentIndex?.documentContextBatch?.(keys) ??
-			keys.map((key) =>
-				this.nativeBackboneDocumentIndex?.documentContext?.(key),
-			);
-		return rows.map((row) =>
-			row
-				? {
-						created: BigInt(row[0]),
-						modified: BigInt(row[1]),
-						head: row[2],
-						gid: row[3],
-						size: row[4],
-					}
-				: undefined,
 		);
 	}
 

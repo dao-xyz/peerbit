@@ -136,7 +136,7 @@ describe("@peerbit/document — shutdown race", () => {
 
 	/**
 	 * The scope pin for the recovery, and the reason it lives on
-	 * `getLocalIndexedContextForChange` rather than on the shared
+	 * `getLocalIndexedContextsForChange` rather than on the shared
 	 * `getLocalIndexedContext`.
 	 *
 	 * An earlier revision put it on the shared helper. That helper has five
@@ -204,52 +204,52 @@ describe("@peerbit/document — shutdown race", () => {
 		expect(documentIndex.closed).to.equal(true);
 	});
 
-	it("getLocalIndexedContextForChange() should ignore NotStartedError after the document index is closed", async () => {
+	it("getLocalIndexedContextsForChange() should ignore NotStartedError after the document index is closed", async () => {
 		session = await TestSession.connected(1);
 
 		const store = await session.peers[0].open(new TestStore());
 		const documents = store.documents;
 		const backingIndex = documents.index.index as any;
-		const originalGet = backingIndex.get.bind(backingIndex);
+		const originalGetMany = backingIndex.getMany.bind(backingIndex);
 
 		await store.close();
 
-		backingIndex.get = async () => {
+		backingIndex.getMany = async () => {
 			throw new indexerTypes.NotStartedError();
 		};
 
 		try {
-			const result = await (documents as any).getLocalIndexedContextForChange(
+			const result = await (documents as any).getLocalIndexedContextsForChange([
 				indexerTypes.toId("doc-closed"),
-			);
+			]);
 
 			expect(documents.index.closed).to.equal(true);
-			expect(result).to.equal(undefined);
+			expect(result).to.deep.equal([undefined]);
 		} finally {
-			backingIndex.get = originalGet;
+			backingIndex.getMany = originalGetMany;
 		}
 	});
 
-	it("getLocalIndexedContextForChange() should still surface NotStartedError while the store is open", async () => {
+	it("getLocalIndexedContextsForChange() should still surface NotStartedError while the store is open", async () => {
 		session = await TestSession.connected(1);
 
 		const store = await session.peers[0].open(new TestStore());
 		const documents = store.documents;
 		const backingIndex = documents.index.index as any;
-		const originalGet = backingIndex.get.bind(backingIndex);
-		backingIndex.get = async () => {
+		const originalGetMany = backingIndex.getMany.bind(backingIndex);
+		backingIndex.getMany = async () => {
 			throw new indexerTypes.NotStartedError();
 		};
 
 		try {
 			expect(documents.index.closed).to.equal(false);
 			await expect(
-				(documents as any).getLocalIndexedContextForChange(
+				(documents as any).getLocalIndexedContextsForChange([
 					indexerTypes.toId("doc-open"),
-				),
+				]),
 			).to.be.rejectedWith(indexerTypes.NotStartedError);
 		} finally {
-			backingIndex.get = originalGet;
+			backingIndex.getMany = originalGetMany;
 		}
 	});
 });
