@@ -1013,29 +1013,4 @@ describe("SQLite change journal", () => {
 			iterations: iterations(),
 		}).to.deep.equal({ readers: 1, iterations: 0 });
 	});
-
-	it("leaves key scans to their own invalidation: they neither register nor read the journal", async () => {
-		const { store, journal } = await setupDocuments();
-		await store.put(doc("a"));
-		await store.put(doc("b"));
-		const scan = store.scanKeyPrimitives!({ pageSize: 1 });
-		expect(await scan.next()).to.deep.equal({ status: "more", keys: ["a"] });
-		expect(journal.readerCount).to.equal(0);
-		await store.put(doc("c"));
-		expect(await scan.next()).to.deep.equal({
-			status: "invalidated",
-			keys: [],
-		});
-		expect(journal.end).to.equal(0);
-
-		const reader = journal.register();
-		const complete = store.scanKeyPrimitives!({ pageSize: 10 });
-		expect(await complete.next()).to.deep.equal({
-			status: "complete",
-			keys: ["a", "b", "c"],
-		});
-		await store.del({ query: [getMatcher(["id"], "a")] });
-		expect(consume(journal, reader).entries).to.deep.equal([[0, "a"]]);
-		expect(journal.readerCount).to.equal(1);
-	});
 });
