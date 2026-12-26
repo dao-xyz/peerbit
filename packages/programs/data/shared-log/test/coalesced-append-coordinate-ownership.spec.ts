@@ -20,6 +20,8 @@ describe("coalesced append coordinate ownership", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				nativeGraph: true,
+				nativeBackbone: { optional: false },
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 				trim: { type: "length", to: 1 },
@@ -36,8 +38,8 @@ describe("coalesced append coordinate ownership", () => {
 					trim: { type: "length", to: trimTo },
 				},
 			);
-		expect(shared._nativeSharedLogState, "required native coordinate planner")
-			.to.exist;
+		expect(shared._nativeBackbone, "required native coordinate planner").to
+			.exist;
 		return { store, shared, append, index: store.log.log.entryIndex };
 	};
 
@@ -117,7 +119,7 @@ describe("coalesced append coordinate ownership", () => {
 				1,
 				[],
 				lifecycle,
-				{ hashMutationLockOwner: owner },
+				owner,
 			);
 		} finally {
 			index.releaseHashMutationLocks(owner);
@@ -127,10 +129,9 @@ describe("coalesced append coordinate ownership", () => {
 		expect(nativePlan.callCount).to.equal(1);
 		expect(nativePlan.firstCall.args[0].hash).to.equal(child.hash);
 		expect(
-			shared._nativeSharedLogState.getEntryCoordinates(parent.entry.hash),
+			shared._nativeBackbone.getEntryCoordinates(parent.entry.hash),
 		).to.equal(undefined);
-		expect(shared._nativeSharedLogState.getEntryCoordinates(child.hash)).to
-			.exist;
+		expect(shared._nativeBackbone.getEntryCoordinates(child.hash)).to.exist;
 	});
 
 	it("completes each physical trim chunk without an extra standalone delete or final put", async () => {
@@ -148,7 +149,7 @@ describe("coalesced append coordinate ownership", () => {
 		);
 		const del = sinon.spy(coordinates, "delIds");
 		const nativeDelete = sinon.spy(
-			shared._nativeSharedLogState,
+			shared._nativeBackbone,
 			"deleteEntryCoordinatesBatch",
 		);
 		const result = await append("replacement");
@@ -160,8 +161,8 @@ describe("coalesced append coordinate ownership", () => {
 			previous.map((item) => item.entry.hash),
 		);
 		expect(store.log.log.length).to.equal(1);
-		expect(
-			shared._nativeSharedLogState.getEntryCoordinateHashes(),
-		).to.deep.equal([result.entry.hash]);
+		expect(shared._nativeBackbone.getEntryCoordinateHashes()).to.deep.equal([
+			result.entry.hash,
+		]);
 	});
 });

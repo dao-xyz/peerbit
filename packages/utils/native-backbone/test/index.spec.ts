@@ -3076,6 +3076,157 @@ describe("native peerbit backbone", () => {
 		expect(backbone.hasCoordinateIndexHash("hash-e")).equal(true);
 	});
 
+	it("plans who is sent an appended entry", async () => {
+		const backbone = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+			resolution: "u32",
+		});
+		const putRange = (hash: string, start: number) =>
+			backbone.putRange({
+				id: hash,
+				hash,
+				timestamp: 0,
+				start1: start,
+				end1: start + 10,
+				start2: start,
+				end2: start + 10,
+				width: 10,
+				mode: 0,
+			});
+		const plan = (
+			options: Partial<Parameters<typeof backbone.planAppendForGid>[0]>,
+		) =>
+			backbone.planAppendForGid(
+				{
+					entryHash: "entry",
+					gid: "gid",
+					replicas: 3,
+					fallbackRecipients: ["peer-fallback"],
+					selfHash: "peer-self",
+					deliveryEnabled: true,
+					reliabilityAck: true,
+					minAcks: 1,
+					requireRecipients: true,
+					...options,
+				},
+				{
+					now: 1_000,
+					selfHash: "peer-self",
+					selfReplicating: true,
+					fullReplicaFallback: true,
+				},
+			);
+
+		putRange("peer-self", 0);
+		const alone = plan({ replicas: 1, fallbackRecipients: [] });
+		expect(alone.isLeader).to.equal(true);
+		expect(alone.delivery!.noPeerError).to.equal(true);
+
+		putRange("peer-a", 20);
+		expect([...plan({}).leaders!.keys()]).to.deep.equal([
+			"peer-self",
+			"peer-a",
+		]);
+		expect(plan({}).delivery).to.deep.equal({
+			hasRemoteRecipients: true,
+			noPeerError: false,
+			defaultSendSilent: true,
+			sendTo: [],
+			ackTo: ["peer-a"],
+			silentTo: ["peer-fallback"],
+			repairTargets: ["peer-a"],
+			authoritativeRecipients: ["peer-self", "peer-a"],
+		});
+		expect(
+			plan({
+				deliveryEnabled: false,
+				reliabilityAck: false,
+				requireRecipients: false,
+			}).delivery,
+		).to.deep.equal({
+			hasRemoteRecipients: true,
+			noPeerError: false,
+			defaultSendSilent: true,
+			sendTo: ["peer-self", "peer-a", "peer-fallback"],
+			ackTo: [],
+			silentTo: [],
+			repairTargets: ["peer-a"],
+			authoritativeRecipients: ["peer-self", "peer-a"],
+		});
+
+		// Those that should hold every entry lead it too.
+		const fullReplicaCandidates = ["peer-self", "peer-b"];
+		const { leaders } = plan({ fullReplicaCandidates });
+		expect([...leaders!.keys()]).to.deep.equal([
+			"peer-self",
+			"peer-a",
+			"peer-b",
+		]);
+		expect(leaders!.get("peer-b")).to.deep.equal({ intersecting: true });
+		expect([
+			...plan({ fullReplicaCandidates, replicas: 1 }).leaders!.keys(),
+		]).to.not.include("peer-b");
+	});
+
+	it("counts the entries with a coordinate in one of the ranges", async () => {
+		const backbone = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+			resolution: "u32",
+		});
+		for (const [hash, coordinates, assignedToRangeBoundary] of [
+			["a", [5, 100], false],
+			["b", [25], false],
+			["c", [80], true],
+			["d", [95], false],
+		] as const) {
+			backbone.putEntryCoordinates(
+				hash,
+				hash,
+				coordinates,
+				assignedToRangeBoundary,
+				1,
+				0,
+			);
+		}
+		const range = (
+			start1: number,
+			end1: number,
+			start2 = start1,
+			end2 = end1,
+		) => ({ start1, end1, start2, end2 });
+		const count = backbone.countEntryCoordinatesInRanges.bind(backbone);
+		expect(count([range(0, 10)])).to.equal(1);
+		expect(count([range(0, 10), range(90, 100)])).to.equal(2);
+		expect(count([range(90, 100, 0, 10)])).to.equal(2);
+		expect(
+			count([range(0, 10)], { includeAssignedToRangeBoundary: true }),
+		).to.equal(2);
+	});
+
+	it("finds every entry of a hash number", async () => {
+		const backbone = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+			resolution: "u32",
+		});
+		const put = (hash: string, hashNumber: number) =>
+			backbone.putEntryCoordinates(hash, hash, [1], false, 1, hashNumber);
+		const find = (...numbers: bigint[]) =>
+			backbone.getEntryHashListForHashNumbersU64(new BigUint64Array(numbers));
+		put("a", 42);
+		put("b", 42);
+		put("c", 7);
+		expect(find(42n, 42n, 7n, 9n)).to.deep.equal(["a", "b", "c"]);
+		backbone.deleteEntryCoordinates("a");
+		backbone.commitEntryCoordinates("d", "d", [4], ["c"], false, 1, 7);
+		expect(find(42n, 7n)).to.deep.equal(["b", "d"]);
+	});
+
 	it("bounds wrapped native hash-number range materialization", async () => {
 		const backbone = await createNativePeerbitBackbone({
 			clockId: publicKey,

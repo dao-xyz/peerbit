@@ -63,8 +63,10 @@ import {
 } from "@peerbit/log";
 import { logger as loggerFn } from "@peerbit/logger";
 import type {
+	NativeBackboneAppendDeliveryPlan,
 	NativeBackboneAppendResult,
 	NativeBackboneCoordinateFields,
+	NativeBackboneCoordinatePlan,
 	NativeBackboneRawReceiveGroupAssignmentPlan,
 	NativeBackboneRawReceiveGroupIndexPlan,
 	NativeBackboneRawReceiveGroupLeaderPlan,
@@ -95,10 +97,7 @@ import {
 } from "@peerbit/pubsub-interface";
 import { RPC, type RPCResponse, type RequestContext } from "@peerbit/rpc";
 import type {
-	AppendDeliveryPlan,
-	NativeAppendCoordinatePlan,
 	NativeReplicationRange,
-	SharedLogNativeState,
 	SharedLogRangePlanner,
 } from "@peerbit/shared-log-rust";
 import {
@@ -794,7 +793,6 @@ export type CoordinatePersistBatchItem<R extends "u32" | "u64"> = {
 	replicas: number;
 	prev?: EntryReplicated<R>;
 	assignedToRangeBoundary?: boolean;
-	commitNative?: boolean;
 	commitNativeBackbone?: boolean;
 	hashNumber?: NumberFromType<R>;
 	prepared?: PreparedCoordinatePersistence<R>;
@@ -1110,25 +1108,14 @@ type PreparedPayloadCommitOnlyResult<T, R extends "u32" | "u64"> = {
 	appendCommit: PreparedLocalAppendCommit<R>;
 };
 
-type NativeAppendEntryPlan<R extends "u32" | "u64"> = {
+type AppendEntryPlan<R extends "u32" | "u64"> = {
 	coordinates: NumberFromType<R>[];
 	leaders?: LeaderMap;
 	isLeader: boolean;
 	assignedToRangeBoundary?: boolean;
 	hashNumber: NumberFromType<R>;
 	preparedCoordinate: PreparedCoordinatePersistence<R>;
-	delivery?: AppendDeliveryPlan;
-	committedNativeCoordinateState?: boolean;
-	committedNativeBackboneCoordinateState?: boolean;
-	committedNativeCoordinateDeletes?: boolean;
-};
-
-type NativeFullReplicaCandidateSource = {
-	fullReplicaCandidatesFor?: (
-		minReplicas: number,
-		selfHash: string,
-		includeStrict: boolean,
-	) => string[];
+	delivery?: NativeBackboneAppendDeliveryPlan;
 };
 
 type EntryLeaderBatchItem<R extends "u32" | "u64"> = {
@@ -2355,7 +2342,6 @@ export class SharedLog<
 	private _replicationRangeIndex!: Index<ReplicationRangeIndexable<R>>;
 	private _entryCoordinatesIndex!: Index<EntryReplicated<R>>;
 	private _nativeRangePlanner?: SharedLogRangePlanner;
-	private _nativeSharedLogState?: SharedLogNativeState;
 	private _nativeBackbone?: NativePeerbitBackbone;
 	private _nativeDurableCommitFailure?: NativeDurableCommitError;
 	private _nativeDurableRecoveryReadyForReopen = false;
@@ -4297,7 +4283,6 @@ export class SharedLog<
 			host: () => this,
 			nativeBackbone: () => this._nativeBackbone,
 			nativeRangePlanner: () => this._nativeRangePlanner,
-			nativeSharedLogState: () => this._nativeSharedLogState,
 			entryCoordinatesIndex: () => this.entryCoordinatesIndex,
 			log: () => this.log,
 			remoteBlocks: () => this.remoteBlocks,
@@ -7462,7 +7447,7 @@ export class SharedLog<
 		entry: Entry<T>,
 		replicas: number,
 		baseLeaders: LeaderMap,
-		nativeDeliveryPlan: AppendDeliveryPlan | undefined,
+		nativeDeliveryPlan: NativeBackboneAppendDeliveryPlan | undefined,
 		ownershipLifecycleController: AbortController,
 	): Promise<Omit<PersistedAppendBackfillSource<T>, "entry">> {
 		const ownershipRevision =
@@ -7477,16 +7462,11 @@ export class SharedLog<
 				if (!baseLeaders.has(peer)) extraTargets.add(peer);
 			}
 		} else {
-			const selfHash = this.node.identity.publicKey.hashcode();
-			const fullReplicaDeliveryCandidates =
-				await this.getNativeFullReplicaDeliveryCandidates(replicas, selfHash);
+			const fullReplicas = await this.getFullReplicaCandidates(replicas);
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			if (replicas >= Math.max(1, fullReplicaDeliveryCandidates.size)) {
-				for (const peer of fullReplicaDeliveryCandidates)
-					extraTargets.add(peer);
-			}
+			for (const peer of fullReplicas) extraTargets.add(peer);
 		}
 
 		const referenceLeaders: LeaderMap = new Map();
@@ -7753,7 +7733,7 @@ export class SharedLog<
 		selfHash: string,
 		isLeader: boolean,
 		deliveryArg: false | true | DeliveryOptions | undefined,
-		nativeDeliveryPlan?: AppendDeliveryPlan,
+		nativeDeliveryPlan?: NativeBackboneAppendDeliveryPlan,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		chain?: AppendHistory,
 	) {
@@ -7783,14 +7763,12 @@ export class SharedLog<
 		}
 
 		if (!nativeDeliveryPlan) {
-			const fullReplicaDeliveryCandidates =
-				await this.getFullReplicaRepairCandidates();
+			const fullReplicas =
+				await this.getFullReplicaCandidates(minReplicasValue);
 			throwIfInactive();
-			if (minReplicasValue >= Math.max(1, fullReplicaDeliveryCandidates.size)) {
-				for (const peer of fullReplicaDeliveryCandidates) {
-					if (!leaders.has(peer)) {
-						leaders.set(peer, { intersecting: true });
-					}
+			for (const peer of fullReplicas) {
+				if (!leaders.has(peer)) {
+					leaders.set(peer, { intersecting: true });
 				}
 			}
 		}
@@ -8789,9 +8767,7 @@ export class SharedLog<
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativeCoordinateState =
-			this._nativeBackbone ?? this._nativeSharedLogState;
-		const nativeHashes = nativeCoordinateState?.getEntryCoordinateHashes();
+		const nativeHashes = this._nativeBackbone?.getEntryCoordinateHashes();
 		const indexedHashes = nativeHashes
 			? new Set(nativeHashes)
 			: new Set(
@@ -10907,22 +10883,6 @@ export class SharedLog<
 		return this._logProperties?.strictFullReplicaFallback !== false;
 	}
 
-	private async getFullReplicaRepairCandidates() {
-		const candidates = new Set<string>([
-			this.node.identity.publicKey.hashcode(),
-		]);
-		try {
-			for (const range of await this.getRangeSummaries()) {
-				if (!range.isStrict) candidates.add(range.hash);
-			}
-		} catch {
-			for (const peer of this.uniqueReplicators) {
-				candidates.add(peer);
-			}
-		}
-		return candidates;
-	}
-
 	/** Those that should hold every entry. */
 	private async getFullReplicas(): Promise<Set<string>> {
 		if (this.hasCustomFindLeaders()) return new Set();
@@ -10953,29 +10913,31 @@ export class SharedLog<
 		}));
 	}
 
-	private async getNativeFullReplicaDeliveryCandidates(
+	/**
+	 * This peer and every other replicator if there are at most `minReplicas` of
+	 * them, so that each should hold every entry, and none otherwise.
+	 */
+	private getFullReplicaCandidates(
 		minReplicas: number,
-		selfHash: string,
-	): Promise<Set<string>> {
-		return (
-			this.getResidentFullReplicaCandidates(minReplicas, selfHash) ??
-			this.getFullReplicaRepairCandidates()
-		);
-	}
-
-	private getResidentFullReplicaCandidates(
-		minReplicas: number,
-		selfHash: string,
-	): Set<string> | undefined {
-		const source = (this._nativeBackbone ?? this._nativeSharedLogState) as
-			| NativeFullReplicaCandidateSource
-			| undefined;
-		const candidates = source?.fullReplicaCandidatesFor?.(
-			minReplicas,
-			selfHash,
-			this.includeStrictFullReplica,
-		);
-		return candidates && new Set(candidates);
+	): MaybePromise<Set<string>> {
+		const selfHash = this.node.identity.publicKey.hashcode();
+		const planner = this._nativeBackbone ?? this._nativeRangePlanner;
+		if (planner) {
+			return new Set(
+				planner.fullReplicaCandidatesFor(
+					minReplicas,
+					selfHash,
+					this.includeStrictFullReplica,
+				),
+			);
+		}
+		return this.getRangeSummaries().then((ranges) => {
+			const peers = new Set([selfHash]);
+			for (const { hash, isStrict } of ranges) {
+				if (!isStrict) peers.add(hash);
+			}
+			return peers.size > minReplicas ? new Set() : peers;
+		});
 	}
 
 	private async sendRepairConfirmation(
@@ -12628,13 +12590,13 @@ export class SharedLog<
 			appendOptions,
 			properties?.localCommitEvidence,
 		);
-		let coalescedNativeAppendPlan: NativeAppendEntryPlan<R> | undefined;
+		let coalescedNativeAppendPlan: AppendEntryPlan<R> | undefined;
 		const coalesceTrimCoordinates =
 			options?.target === "none" &&
 			options.replicate !== true &&
 			!this.shouldDeferHeadCoordinatePersistence(options) &&
 			this.domain.type === "hash" &&
-			(!!this._nativeSharedLogState || !!this._nativeBackbone);
+			!!this._nativeBackbone;
 		const result = await asTrustedLowerLog(this.log).appendLocallyPrepared(
 			data,
 			appendOptions,
@@ -12649,7 +12611,7 @@ export class SharedLog<
 								minReplicasValue,
 								removed.map((entry) => entry.hash),
 								ownershipLifecycleController,
-								{ hashMutationLockOwner },
+								hashMutationLockOwner,
 							);
 							if (!plan) return false;
 							coalescedNativeAppendPlan = plan;
@@ -12684,7 +12646,7 @@ export class SharedLog<
 				appendCommit: nativePreparedCommit,
 			};
 		}
-		let nativeAppendPlan: NativeAppendEntryPlan<R> | undefined;
+		let nativeAppendPlan: AppendEntryPlan<R> | undefined;
 		let deferredCoordinateDeleteHashes: string[] | undefined;
 		if (this.canCoalescePreparedAppendCoordinateDeletes(result, options)) {
 			deferredCoordinateDeleteHashes =
@@ -12740,11 +12702,8 @@ export class SharedLog<
 		replicas: number,
 		deleteCandidates: string[],
 		ownershipLifecycleController: AbortController,
-		properties?: {
-			hashMutationLockOwner?: EntryIndexHashMutationLockOwner;
-			coordinateIndex?: PutAndDeleteIndex<EntryReplicated<R>>;
-		},
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+		hashMutationLockOwner?: EntryIndexHashMutationLockOwner,
+	): Promise<AppendEntryPlan<R> | undefined> {
 		return this._coordinates.withCoordinateMutationOwner(
 			[appendFacts.hash, ...appendFacts.next, ...deleteCandidates],
 			async (owner) => {
@@ -12768,30 +12727,19 @@ export class SharedLog<
 						owner,
 					);
 					if (!plan) return undefined;
-					const write = {
-						prepared: plan.preparedCoordinate,
-						hash: appendFacts.hash,
-						nextHashes: appendFacts.next,
-						deleteHashes,
-						coordinates: plan.coordinates,
-						replicas: plan.coordinates.length,
-						commitNative: plan.committedNativeCoordinateState !== true,
-						commitNativeBackbone:
-							plan.committedNativeBackboneCoordinateState !== true,
-					};
-					if (properties?.coordinateIndex) {
-						await this._coordinates.persistPreparedCoordinateNativeTransaction(
-							{ ...write, coordinateIndex: properties.coordinateIndex },
-							ownershipLifecycleController,
-							owner,
-						);
-					} else {
-						await this._coordinates.persistPreparedCoordinate(
-							write,
-							ownershipLifecycleController,
-							owner,
-						);
-					}
+					await this._coordinates.persistPreparedCoordinate(
+						{
+							prepared: plan.preparedCoordinate,
+							hash: appendFacts.hash,
+							nextHashes: appendFacts.next,
+							deleteHashes,
+							coordinates: plan.coordinates,
+							replicas: plan.coordinates.length,
+							commitNativeBackbone: false,
+						},
+						ownershipLifecycleController,
+						owner,
+					);
 					this.throwIfReplicationOwnershipLifecycleInactive(
 						ownershipLifecycleController,
 					);
@@ -12802,7 +12750,7 @@ export class SharedLog<
 					throw error;
 				}
 			},
-			properties?.hashMutationLockOwner,
+			hashMutationLockOwner,
 		);
 	}
 
@@ -12819,7 +12767,7 @@ export class SharedLog<
 		options: SharedAppendOptions<T> | undefined,
 		properties: {
 			minReplicasValue: number;
-			nativeAppendPlan?: NativeAppendEntryPlan<R>;
+			nativeAppendPlan?: AppendEntryPlan<R>;
 			ownershipLifecycleController?: AbortController;
 		},
 	): Promise<PreparedLocalAppendCommit<R> | undefined> {
@@ -12833,7 +12781,7 @@ export class SharedLog<
 			options?.target !== "none" ||
 			options?.replicate === true ||
 			this.shouldDeferHeadCoordinatePersistence(options) ||
-			(!this._nativeSharedLogState && !this._nativeBackbone) ||
+			!this._nativeBackbone ||
 			!this.canPlanNativeAppendFacts(result.appendFacts)
 		) {
 			return undefined;
@@ -12946,7 +12894,6 @@ export class SharedLog<
 			options?.target !== "none" ||
 			options?.replicate === true ||
 			(!this.shouldDeferHeadCoordinatePersistence(options) &&
-				!this._nativeSharedLogState &&
 				!this._coordinates.canUseNativeBackboneResidentCoordinateState())
 		) {
 			return undefined;
@@ -13023,7 +12970,6 @@ export class SharedLog<
 			options?.target !== "none" ||
 			options?.replicate === true ||
 			(!this.shouldDeferHeadCoordinatePersistence(options) &&
-				!this._nativeSharedLogState &&
 				!this._coordinates.canUseNativeBackboneResidentCoordinateState())
 		) {
 			return undefined;
@@ -14315,7 +14261,6 @@ export class SharedLog<
 										coordinates: backboneAppend.coordinate
 											.coordinates as NumberFromType<R>[],
 										replicas: backboneAppend.coordinate.coordinates.length,
-										commitNative: true,
 										commitNativeBackbone: false,
 									},
 									undefined,
@@ -14472,205 +14417,11 @@ export class SharedLog<
 			};
 		}
 
-		const nativeTransaction = this.finishPreparedPayloadNativeAppendTransaction(
-			result,
-			options,
-			minReplicasValue,
-			ownershipLifecycleController,
-		);
-		if (nativeTransaction) {
-			return nativeTransaction;
-		}
-
 		return this.finishPreparedPayloadCommitOnlyAppendAsync(
 			result,
 			options,
 			minReplicasValue,
 			ownershipLifecycleController,
-		);
-	}
-
-	private finishPreparedPayloadNativeAppendTransaction(
-		result: {
-			entry: Entry<T>;
-			materializeEntry: () => Entry<T>;
-			removed: ShallowOrFullEntry<T>[];
-			removedHashes?: string[];
-			removedGids?: string[];
-			appendFacts: PreparedAppendFacts;
-		},
-		options: SharedAppendOptions<T> | undefined,
-		minReplicasValue: number,
-		ownershipLifecycleController: AbortController,
-	): MaybePromise<PreparedPayloadCommitOnlyResult<T, R> | undefined> {
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const coordinateIndex = this.getNativeTransactionCoordinateIndex(
-			result,
-			options,
-		);
-		if (!coordinateIndex) {
-			return undefined;
-		}
-		return this.finishPreparedPayloadNativeAppendTransactionAsync(
-			result,
-			minReplicasValue,
-			coordinateIndex,
-			ownershipLifecycleController,
-		);
-	}
-
-	private getNativeTransactionCoordinateIndex(
-		result: { appendFacts: PreparedAppendFacts },
-		options: SharedAppendOptions<T> | undefined,
-	): PutAndDeleteIndex<EntryReplicated<R>> | undefined {
-		if (
-			options?.target !== "none" ||
-			options?.replicate === true ||
-			this.shouldDeferHeadCoordinatePersistence(options) ||
-			(!this._nativeSharedLogState &&
-				!this._coordinates.canUseNativeBackboneResidentCoordinateState()) ||
-			!this.canPlanNativeAppendFacts(result.appendFacts)
-		) {
-			return undefined;
-		}
-		const coordinateIndex = this.entryCoordinatesIndex as PutAndDeleteIndex<
-			EntryReplicated<R>
-		>;
-		return coordinateIndex.putSharedLogCoordinateFieldsAndDeleteHashesNoReturn
-			? coordinateIndex
-			: undefined;
-	}
-
-	private async finishPreparedPayloadNativeAppendTransactionAsync(
-		result: {
-			entry: Entry<T>;
-			materializeEntry: () => Entry<T>;
-			removed: ShallowOrFullEntry<T>[];
-			removedHashes?: string[];
-			removedGids?: string[];
-			appendFacts: PreparedAppendFacts;
-		},
-		minReplicasValue: number,
-		coordinateIndex: PutAndDeleteIndex<EntryReplicated<R>>,
-		ownershipLifecycleController: AbortController,
-	): Promise<PreparedPayloadCommitOnlyResult<T, R> | undefined> {
-		const nativePreparedCommit =
-			await this.processNativePreparedTargetNoneAppendTransaction(result, {
-				minReplicasValue,
-				coordinateIndex,
-				ownershipLifecycleController,
-			});
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		if (!nativePreparedCommit) {
-			return undefined;
-		}
-		const sharedLog = this;
-		return {
-			get entry() {
-				return sharedLog.materializePreparedAppendResultEntry(result);
-			},
-			removed: result.removed,
-			removedHashes: result.removedHashes,
-			removedGids: result.removedGids,
-			appendCommit: nativePreparedCommit,
-		};
-	}
-
-	private async processNativePreparedTargetNoneAppendTransaction(
-		result: {
-			entry?: Entry<T>;
-			materializeEntry?: () => Entry<T>;
-			removed: ShallowOrFullEntry<T>[];
-			removedHashes?: string[];
-			removedGids?: string[];
-			change?: Change<T>;
-			appendFacts: PreparedAppendFacts;
-		},
-		properties: {
-			minReplicasValue: number;
-			coordinateIndex: PutAndDeleteIndex<EntryReplicated<R>>;
-			ownershipLifecycleController: AbortController;
-		},
-	): Promise<PreparedLocalAppendCommit<R> | undefined> {
-		const ownershipLifecycleController =
-			properties.ownershipLifecycleController;
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const plannedCoordinateDeleteHashes =
-			result.change?.removed.map((entry) => entry.hash) ??
-			result.removed.map((entry) => entry.hash);
-		const nativeAppendPlan = await this.planAndPersistNativeLocalAppendFacts(
-			result.appendFacts,
-			properties.minReplicasValue,
-			plannedCoordinateDeleteHashes,
-			ownershipLifecycleController,
-			{ coordinateIndex: properties.coordinateIndex },
-		);
-		if (!nativeAppendPlan) return undefined;
-		if (result.change) {
-			this.applyChangeWithDeferredCoordinateDeletes(result.change, {
-				ownershipLifecycleController,
-			});
-		} else {
-			this.applyPreparedAppendFactsWithDeferredCoordinateDeletes(
-				result.appendFacts,
-				result.removed,
-				() => this.materializePreparedAppendResultEntry(result),
-				{
-					removedHashes: result.removedHashes,
-					removedGids: result.removedGids,
-					ownershipLifecycleController,
-				},
-			);
-		}
-
-		const delayAdaptiveRebalance = this.shouldDelayAdaptiveRebalance();
-		if (!nativeAppendPlan.isLeader && !delayAdaptiveRebalance) {
-			let leaders = nativeAppendPlan.leaders;
-			let pruneEntry: EntryReplicated<R> | undefined;
-			if (!leaders) {
-				pruneEntry = this._coordinates.materializePreparedCoordinateEntry(
-					nativeAppendPlan.preparedCoordinate,
-				);
-				leaders = (
-					await this.planEntryLeaders(
-						pruneEntry,
-						properties.minReplicasValue,
-						{
-							persist: false,
-						},
-						ownershipLifecycleController,
-					)
-				).leaders;
-				this.throwIfReplicationOwnershipLifecycleInactive(
-					ownershipLifecycleController,
-				);
-			}
-			pruneEntry ??= this._coordinates.materializePreparedCoordinateEntry(
-				nativeAppendPlan.preparedCoordinate,
-			);
-			await this.pruneDebouncedFnAddIfNotKeeping(
-				{
-					key: pruneEntry.hash,
-					value: { entry: pruneEntry, leaders },
-				},
-				ownershipLifecycleController,
-			);
-			this.throwIfReplicationOwnershipLifecycleInactive(
-				ownershipLifecycleController,
-			);
-		}
-		if (!delayAdaptiveRebalance) {
-			this.rebalanceParticipationDebounced?.call();
-		}
-		return this.createPreparedLocalAppendCommitFromFacts(
-			result.appendFacts,
-			nativeAppendPlan,
 		);
 	}
 
@@ -14707,7 +14458,7 @@ export class SharedLog<
 			};
 		}
 
-		let nativeAppendPlan: NativeAppendEntryPlan<R> | undefined;
+		let nativeAppendPlan: AppendEntryPlan<R> | undefined;
 		let deferredCoordinateDeleteHashes: string[] | undefined;
 		if (this.canCoalescePreparedAppendCoordinateDeletes(result, options)) {
 			deferredCoordinateDeleteHashes =
@@ -14778,7 +14529,7 @@ export class SharedLog<
 			options?.target === "none" &&
 			options?.replicate !== true &&
 			!this.shouldDeferHeadCoordinatePersistence(options) &&
-			(!!this._nativeSharedLogState || !!this._nativeBackbone)
+			!!this._nativeBackbone
 		);
 	}
 
@@ -15603,7 +15354,7 @@ export class SharedLog<
 			};
 		}
 
-		let nativeAppendPlans = await this.planAndPersistNativeAppendEntries(
+		let nativeAppendPlans = await this.planAndPersistAppendEntries(
 			result.entries,
 			minReplicasValue,
 			options,
@@ -15746,7 +15497,7 @@ export class SharedLog<
 			return result;
 		}
 
-		const nativeAppendPlans = await this.planAndPersistNativeAppendEntries(
+		const nativeAppendPlans = await this.planAndPersistAppendEntries(
 			result.entries,
 			minReplicasValue,
 			options,
@@ -15988,20 +15739,20 @@ export class SharedLog<
 		);
 	}
 
-	private async planAndPersistNativeAppendEntries(
+	/** Plans the leaders of all of these entries, and writes their rows at once. */
+	private async planAndPersistAppendEntries(
 		entries: Entry<T>[],
 		replicas: number,
 		options: SharedAppendOptions<T> | undefined,
 		ownershipLifecycleController: AbortController,
-	): Promise<Array<NativeAppendEntryPlan<R> | undefined> | undefined> {
+	): Promise<Array<AppendEntryPlan<R> | undefined> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
 		if (
 			entries.length === 0 ||
 			options?.target === "all" ||
-			options?.replicate === true ||
-			(!this._nativeBackbone && !this._nativeSharedLogState)
+			options?.replicate === true
 		) {
 			return undefined;
 		}
@@ -16037,7 +15788,7 @@ export class SharedLog<
 						);
 						return undefined;
 					}
-					const plans =
+					const nativePlans =
 						options?.target === "none"
 							? await this.planNativeLocalAppendEntries(
 									retained,
@@ -16053,7 +15804,13 @@ export class SharedLog<
 									ownershipLifecycleController,
 									owner,
 								);
-					if (!plans) return undefined;
+					const plans =
+						nativePlans ??
+						(await this.planAppendEntries(
+							retained,
+							replicas,
+							ownershipLifecycleController,
+						));
 					await this._coordinates.persistCoordinatesBatch(
 						retained.map((entry, index) => {
 							const plan = plans[index]!;
@@ -16063,12 +15820,9 @@ export class SharedLog<
 								replicas: plan.coordinates.length,
 								entry,
 								assignedToRangeBoundary: plan.assignedToRangeBoundary,
-								commitNative:
-									(index === 0 && deleteHashes.length > 0) ||
-									plan.committedNativeCoordinateState !== true,
+								// A native plan has written the rows to the backbone.
 								commitNativeBackbone:
-									(index === 0 && deleteHashes.length > 0) ||
-									plan.committedNativeBackboneCoordinateState !== true,
+									!nativePlans || (index === 0 && deleteHashes.length > 0),
 								hashNumber: plan.hashNumber,
 								prepared: plan.preparedCoordinate,
 								deleteHashes: index === 0 ? deleteHashes : undefined,
@@ -16087,6 +15841,38 @@ export class SharedLog<
 				}
 			},
 		);
+	}
+
+	private async planAppendEntries(
+		entries: Entry<T>[],
+		replicas: number,
+		ownershipLifecycleController: AbortController,
+	): Promise<AppendEntryPlan<R>[]> {
+		const plans = await this.planEntryLeaderBatch(
+			entries.map((entry) => ({
+				entry,
+				replicas,
+				options: { persist: false },
+			})),
+			ownershipLifecycleController,
+		);
+		return plans.map((plan, index) => {
+			const entry = entries[index]!;
+			const preparedCoordinate =
+				this._coordinates.createCoordinatePersistenceEntryFromLeaderPlan({
+					entry,
+					plan,
+					replicas,
+				});
+			if (!preparedCoordinate) {
+				throw new Error("An appended entry has no placement row");
+			}
+			return {
+				...plan,
+				hashNumber: this.getEntryHashNumber(entry),
+				preparedCoordinate,
+			};
+		});
 	}
 
 	private createLogAppendOptions(
@@ -16181,7 +15967,7 @@ export class SharedLog<
 
 	private createCoordinateFieldsFromNativePlanFacts(properties: {
 		appendFacts: PreparedAppendFacts;
-		plan: NativeAppendCoordinatePlan;
+		plan: NativeBackboneCoordinatePlan;
 		prev?: EntryReplicated<R>;
 	}): SharedLogCoordinateNativeFields<R> | false {
 		if (
@@ -16222,7 +16008,7 @@ export class SharedLog<
 
 	private createCoordinatePersistenceEntryFromNativePlanFacts(properties: {
 		appendFacts: PreparedAppendFacts;
-		plan: NativeAppendCoordinatePlan;
+		plan: NativeBackboneCoordinatePlan;
 		prev?: EntryReplicated<R>;
 	}): PreparedCoordinatePersistence<R> | false {
 		const fields = this.createCoordinateFieldsFromNativePlanFacts(properties);
@@ -16241,11 +16027,11 @@ export class SharedLog<
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeAppendFacts(appendFacts)) {
 			return undefined;
 		}
@@ -16253,7 +16039,6 @@ export class SharedLog<
 		// In zero-maturity logs a complete unfiltered proof also covers
 		// local append planning. Consume it synchronously, including the
 		// separate delivery candidate lookup. Settlement still replans.
-		const source = nativePlanner as NativeFullReplicaCandidateSource;
 		const allowPlain =
 			!!appendFacts.storageBytes?.length &&
 			appendFacts.storageBytes.length <= MAX_ROOT_BYTES;
@@ -16267,8 +16052,6 @@ export class SharedLog<
 			appendFacts.payloadSize <= MAX_ROOT_BYTES &&
 			(this._logProperties?.sync?.rawExchangeHeads === true || allowPlain) &&
 			this._logProperties?.canGroupIndependentRoots &&
-			nativePlanner === this._nativeBackbone &&
-			typeof source.fullReplicaCandidatesFor === "function" &&
 			this.timeUntilRoleMaturity <= 0 &&
 			this.getDefaultMinRoleAge === SharedLog.prototype.getDefaultMinRoleAge &&
 			this.findLeadersFromEntry === SharedLog.prototype.findLeadersFromEntry
@@ -16281,13 +16064,8 @@ export class SharedLog<
 					)
 				: undefined;
 		let leaderOptions;
-		let fullReplicaDeliveryCandidates: Set<string>;
 		if (immediate) {
 			leaderOptions = immediate;
-			fullReplicaDeliveryCandidates = this.getResidentFullReplicaCandidates(
-				replicas,
-				immediate.selfHash,
-			)!;
 		} else {
 			const context = await this.createLeaderSelectionContext(
 				undefined,
@@ -16296,11 +16074,6 @@ export class SharedLog<
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			fullReplicaDeliveryCandidates =
-				await this.getNativeFullReplicaDeliveryCandidates(
-					replicas,
-					context.selfHash,
-				);
 			leaderOptions = this.createNativeLeaderOptions(context);
 		}
 		this.throwIfReplicationOwnershipLifecycleInactive(
@@ -16320,7 +16093,11 @@ export class SharedLog<
 				hashNumber,
 				nextHashes: appendFacts.next,
 				replicas,
-				fullReplicaCandidates: fullReplicaDeliveryCandidates,
+				fullReplicaCandidates: nativePlanner.fullReplicaCandidatesFor(
+					replicas,
+					this.node.identity.publicKey.hashcode(),
+					this.includeStrictFullReplica,
+				),
 				selfHash: leaderOptions.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
@@ -16349,10 +16126,6 @@ export class SharedLog<
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
 			delivery: plan.delivery,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
 		};
 	}
 
@@ -16362,11 +16135,11 @@ export class SharedLog<
 		options: { deleteHashes?: string[] } | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeAppendFacts(appendFacts)) {
 			return undefined;
 		}
@@ -16429,12 +16202,6 @@ export class SharedLog<
 			assignedToRangeBoundary: plan.assignedToRangeBoundary,
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
-			committedNativeCoordinateDeletes:
-				!!options?.deleteHashes && options.deleteHashes.length > 0,
 		};
 	}
 
@@ -16444,11 +16211,11 @@ export class SharedLog<
 		deliveryArg: false | true | DeliveryOptions | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeHashGid(entry)) {
 			return undefined;
 		}
@@ -16457,14 +16224,6 @@ export class SharedLog<
 			undefined,
 			ownershipLifecycleController,
 		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const fullReplicaDeliveryCandidates =
-			await this.getNativeFullReplicaDeliveryCandidates(
-				replicas,
-				context.selfHash,
-			);
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
@@ -16482,7 +16241,11 @@ export class SharedLog<
 				hashNumber,
 				nextHashes: entry.meta.next,
 				replicas,
-				fullReplicaCandidates: fullReplicaDeliveryCandidates,
+				fullReplicaCandidates: nativePlanner.fullReplicaCandidatesFor(
+					replicas,
+					this.node.identity.publicKey.hashcode(),
+					this.includeStrictFullReplica,
+				),
 				selfHash: context.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
@@ -16511,10 +16274,6 @@ export class SharedLog<
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
 			delivery: plan.delivery,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
 		};
 	}
 
@@ -16523,11 +16282,11 @@ export class SharedLog<
 		replicas: number,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (!nativePlanner || !this.canPlanNativeHashGid(entry)) {
 			return undefined;
 		}
@@ -16574,10 +16333,6 @@ export class SharedLog<
 			assignedToRangeBoundary: plan.assignedToRangeBoundary,
 			hashNumber: hashNumberFromPlan,
 			preparedCoordinate,
-			committedNativeCoordinateState:
-				nativePlanner === this._nativeSharedLogState,
-			committedNativeBackboneCoordinateState:
-				nativePlanner === this._nativeBackbone,
 		};
 	}
 
@@ -16586,11 +16341,11 @@ export class SharedLog<
 		replicas: number,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R>[] | undefined> {
+	): Promise<AppendEntryPlan<R>[] | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (
 			!nativePlanner ||
 			entries.length === 0 ||
@@ -16634,7 +16389,7 @@ export class SharedLog<
 		if (plans.length !== entries.length) {
 			throw new Error("Native append coordinate batch result count mismatch");
 		}
-		const out: NativeAppendEntryPlan<R>[] = [];
+		const out: AppendEntryPlan<R>[] = [];
 		for (let index = 0; index < plans.length; index++) {
 			const plan = plans[index]!;
 			const { entry } = entriesWithHashNumbers[index]!;
@@ -16658,10 +16413,6 @@ export class SharedLog<
 				assignedToRangeBoundary: plan.assignedToRangeBoundary,
 				hashNumber: hashNumberFromPlan,
 				preparedCoordinate,
-				committedNativeCoordinateState:
-					nativePlanner === this._nativeSharedLogState,
-				committedNativeBackboneCoordinateState:
-					nativePlanner === this._nativeBackbone,
 			});
 		}
 		return out;
@@ -16674,12 +16425,12 @@ export class SharedLog<
 		options: SharedAppendOptions<T> | undefined,
 		ownershipLifecycleController = this.captureReplicationOwnershipLifecycle(),
 		coordinateOwner: EntryIndexHashMutationLockOwner,
-	): Promise<NativeAppendEntryPlan<R>[] | undefined> {
+	): Promise<AppendEntryPlan<R>[] | undefined> {
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
 		const target = options?.target;
-		const nativePlanner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const nativePlanner = this._nativeBackbone;
 		if (
 			target === "all" ||
 			target === "none" ||
@@ -16694,14 +16445,6 @@ export class SharedLog<
 			undefined,
 			ownershipLifecycleController,
 		);
-		this.throwIfReplicationOwnershipLifecycleInactive(
-			ownershipLifecycleController,
-		);
-		const fullReplicaDeliveryCandidates =
-			await this.getNativeFullReplicaDeliveryCandidates(
-				replicas,
-				context.selfHash,
-			);
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
@@ -16724,7 +16467,11 @@ export class SharedLog<
 					nextHashes: entry.meta.next,
 					replicas,
 				})),
-				fullReplicaCandidates: fullReplicaDeliveryCandidates,
+				fullReplicaCandidates: nativePlanner.fullReplicaCandidatesFor(
+					replicas,
+					this.node.identity.publicKey.hashcode(),
+					this.includeStrictFullReplica,
+				),
 				selfHash: context.selfHash,
 				deliveryEnabled: !!delivery,
 				reliabilityAck: reliability === "ack",
@@ -16736,7 +16483,7 @@ export class SharedLog<
 		if (plans.length !== entries.length) {
 			throw new Error("Native append coordinate batch result count mismatch");
 		}
-		const out: NativeAppendEntryPlan<R>[] = [];
+		const out: AppendEntryPlan<R>[] = [];
 		for (let index = 0; index < plans.length; index++) {
 			const plan = plans[index]!;
 			const { entry } = entriesWithHashNumbers[index]!;
@@ -16761,10 +16508,6 @@ export class SharedLog<
 				hashNumber: hashNumberFromPlan,
 				preparedCoordinate,
 				delivery: plan.delivery,
-				committedNativeCoordinateState:
-					nativePlanner === this._nativeSharedLogState,
-				committedNativeBackboneCoordinateState:
-					nativePlanner === this._nativeBackbone,
 			});
 		}
 		return out;
@@ -16781,13 +16524,13 @@ export class SharedLog<
 			captureDeferredBackfillSource?: (
 				source: PersistedAppendBackfillSource<T>,
 			) => void;
-			nativeAppendPlan?: NativeAppendEntryPlan<R>;
+			nativeAppendPlan?: AppendEntryPlan<R>;
 			coordinatesAlreadyPersisted?: boolean;
 			extraCoordinateDeleteHashes?: string[];
 			chain?: AppendHistory;
 			ownershipLifecycleController?: AbortController;
 		},
-	): Promise<NativeAppendEntryPlan<R> | undefined> {
+	): Promise<AppendEntryPlan<R> | undefined> {
 		const ownershipLifecycleController =
 			properties.ownershipLifecycleController ??
 			this.captureReplicationOwnershipLifecycle();
@@ -16824,8 +16567,7 @@ export class SharedLog<
 		const selfHash = this.node.identity.publicKey.hashcode();
 		const target = options?.target;
 		const deliveryArg = options?.delivery;
-		let nativeAppendPlan = properties.nativeAppendPlan;
-		let supersededCoordinatesDeleted = false;
+		let appendPlan = properties.nativeAppendPlan;
 		const coordinateHashes = [
 			entry.hash,
 			...(properties.appendFacts?.next ?? entry.meta.next),
@@ -16840,99 +16582,80 @@ export class SharedLog<
 			}
 			return hashes;
 		};
-		const deleteSupersededCoordinates = async (
-			owner: EntryIndexHashMutationLockOwner,
-		) => {
-			await this._coordinates.deleteCoordinatesForHashes(
-				await obsoleteCoordinateHashes(coordinateHashes),
-				ownershipLifecycleController,
-				owner,
-			);
-		};
-		if (!properties.coordinatesAlreadyPersisted && target !== "all") {
-			nativeAppendPlan = await this._coordinates.withCoordinateMutationOwner(
+		if (!properties.coordinatesAlreadyPersisted) {
+			appendPlan = await this._coordinates.withCoordinateMutationOwner(
 				coordinateHashes,
 				async (owner) => {
 					try {
 						if (
 							!(await this.log.entryIndex.getShallow(entry.hash))?.value.head
 						) {
-							await deleteSupersededCoordinates(owner);
-							supersededCoordinatesDeleted = true;
+							await this._coordinates.deleteCoordinatesForHashes(
+								await obsoleteCoordinateHashes(coordinateHashes),
+								ownershipLifecycleController,
+								owner,
+							);
 							return undefined;
 						}
+						const nativePlan =
+							properties.nativeAppendPlan ??
+							(target === "all"
+								? undefined
+								: target === "none"
+									? properties.appendFacts
+										? await this.planNativeLocalAppendFacts(
+												properties.appendFacts,
+												properties.minReplicasValue,
+												undefined,
+												ownershipLifecycleController,
+												owner,
+											)
+										: await this.planNativeLocalAppendEntry(
+												entry,
+												properties.minReplicasValue,
+												ownershipLifecycleController,
+												owner,
+											)
+									: properties.appendFacts
+										? await this.planNativeAppendFacts(
+												properties.appendFacts,
+												properties.minReplicasValue,
+												deliveryArg,
+												ownershipLifecycleController,
+												owner,
+											)
+										: await this.planNativeAppendEntry(
+												entry,
+												properties.minReplicasValue,
+												deliveryArg,
+												ownershipLifecycleController,
+												owner,
+											));
 						const plan =
-							nativeAppendPlan ??
-							(target === "none"
-								? properties.appendFacts
-									? await this.planNativeLocalAppendFacts(
-											properties.appendFacts,
-											properties.minReplicasValue,
-											undefined,
-											ownershipLifecycleController,
-											owner,
-										)
-									: await this.planNativeLocalAppendEntry(
-											entry,
-											properties.minReplicasValue,
-											ownershipLifecycleController,
-											owner,
-										)
-								: properties.appendFacts
-									? await this.planNativeAppendFacts(
-											properties.appendFacts,
-											properties.minReplicasValue,
-											deliveryArg,
-											ownershipLifecycleController,
-											owner,
-										)
-									: await this.planNativeAppendEntry(
-											entry,
-											properties.minReplicasValue,
-											deliveryArg,
-											ownershipLifecycleController,
-											owner,
-										));
-						if (!plan) return undefined;
-						if (properties.appendFacts) {
-							await this._coordinates.persistPreparedCoordinate(
-								{
-									prepared: plan.preparedCoordinate,
-									hash: properties.appendFacts.hash,
-									nextHashes: properties.appendFacts.next,
-									deleteHashes: await obsoleteCoordinateHashes(
-										properties.extraCoordinateDeleteHashes ?? [],
-									),
-									coordinates: plan.coordinates,
-									replicas: plan.coordinates.length,
-									commitNative: plan.committedNativeCoordinateState !== true,
-									commitNativeBackbone:
-										plan.committedNativeBackboneCoordinateState !== true,
-								},
-								ownershipLifecycleController,
-								owner,
-							);
-						} else {
-							await this._coordinates.persistCoordinate(
-								{
-									leaders: plan.leaders ?? false,
-									coordinates: plan.coordinates,
-									replicas: plan.coordinates.length,
-									entry,
-									assignedToRangeBoundary: plan.assignedToRangeBoundary,
-									commitNative: plan.committedNativeCoordinateState !== true,
-									commitNativeBackbone:
-										plan.committedNativeBackboneCoordinateState !== true,
-									deleteHashes: await obsoleteCoordinateHashes(
-										properties.extraCoordinateDeleteHashes ?? [],
-									),
-									hashNumber: plan.hashNumber,
-									prepared: plan.preparedCoordinate,
-								},
-								ownershipLifecycleController,
-								owner,
-							);
-						}
+							nativePlan ??
+							(
+								await this.planAppendEntries(
+									[entry],
+									properties.minReplicasValue,
+									ownershipLifecycleController,
+								)
+							)[0]!;
+						await this._coordinates.persistPreparedCoordinate(
+							{
+								prepared: plan.preparedCoordinate,
+								hash: entry.hash,
+								nextHashes: properties.appendFacts?.next ?? entry.meta.next,
+								deleteHashes: await obsoleteCoordinateHashes(
+									properties.extraCoordinateDeleteHashes ?? [],
+								),
+								coordinates: plan.coordinates,
+								replicas: plan.coordinates.length,
+								// A native plan has written the row to the backbone.
+								commitNativeBackbone: !nativePlan,
+							},
+							ownershipLifecycleController,
+							owner,
+						);
 						return plan;
 					} catch (error) {
 						this.poisonNativeStrictDurableTransaction(error);
@@ -16941,65 +16664,18 @@ export class SharedLog<
 				},
 			);
 		}
-		let coordinates: NumberFromType<R>[];
-		let leaders: LeaderMap | undefined;
-		let isLeader: boolean;
-		let nativeDeliveryPlan: AppendDeliveryPlan | undefined;
-		if (nativeAppendPlan) {
-			coordinates = nativeAppendPlan.coordinates;
-			leaders = nativeAppendPlan.leaders;
-			isLeader = nativeAppendPlan.isLeader;
-			nativeDeliveryPlan = nativeAppendPlan.delivery;
-			if (!isLeader && !leaders) {
-				leaders = (
-					await this.planEntryLeaders(
-						entry,
-						properties.minReplicasValue,
-						{
-							persist: false,
-						},
-						ownershipLifecycleController,
-					)
-				).leaders;
-			}
-		} else {
-			const plan = await this.planEntryLeaders(
+		const planLeaders = () =>
+			this.planEntryLeaders(
 				entry,
 				properties.minReplicasValue,
-				{
-					persist: false,
-				},
+				{ persist: false },
 				ownershipLifecycleController,
 			);
-			({ coordinates, leaders, isLeader } = plan);
-			if (!supersededCoordinatesDeleted) {
-				await this._coordinates.withCoordinateMutationOwner(
-					coordinateHashes,
-					async (owner) => {
-						if (
-							!(await this.log.entryIndex.getShallow(entry.hash))?.value.head
-						) {
-							await deleteSupersededCoordinates(owner);
-							return;
-						}
-						await this._coordinates.persistCoordinate(
-							{
-								leaders: leaders ?? false,
-								coordinates,
-								replicas: coordinates.length,
-								entry,
-								assignedToRangeBoundary: plan.assignedToRangeBoundary,
-								deleteHashes: await obsoleteCoordinateHashes(
-									properties.extraCoordinateDeleteHashes ?? [],
-								),
-							},
-							ownershipLifecycleController,
-							owner,
-						);
-					},
-				);
-			}
-		}
+		const { coordinates, isLeader, leaders: plannedLeaders } =
+			appendPlan ?? (await planLeaders());
+		const leaders =
+			plannedLeaders ?? (isLeader ? undefined : (await planLeaders()).leaders);
+		const nativeDeliveryPlan = appendPlan?.delivery;
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
@@ -17089,12 +16765,12 @@ export class SharedLog<
 		// window and re-check participation/memory.
 		this.rebalanceParticipationDebounced?.call();
 
-		return nativeAppendPlan;
+		return appendPlan;
 	}
 
 	private createPreparedLocalAppendCommit(
 		entry: Entry<T>,
-		nativeAppendPlan?: NativeAppendEntryPlan<R>,
+		nativeAppendPlan?: AppendEntryPlan<R>,
 	): PreparedLocalAppendCommit<R> {
 		return {
 			hash: entry.hash,
@@ -17273,7 +16949,7 @@ export class SharedLog<
 
 	private createPreparedLocalAppendCommits(
 		entries: Entry<T>[],
-		nativeAppendPlans?: Array<NativeAppendEntryPlan<R> | undefined>,
+		nativeAppendPlans?: Array<AppendEntryPlan<R> | undefined>,
 	): PreparedLocalAppendCommit<R>[] {
 		return entries.map((entry, index) =>
 			this.createPreparedLocalAppendCommit(entry, nativeAppendPlans?.[index]),
@@ -17283,7 +16959,7 @@ export class SharedLog<
 	private createPreparedLocalAppendCommitsFromFacts(
 		appendFacts: PreparedAppendFacts[] | undefined,
 		entries: Entry<T>[],
-		nativeAppendPlans?: Array<NativeAppendEntryPlan<R> | undefined>,
+		nativeAppendPlans?: Array<AppendEntryPlan<R> | undefined>,
 	): PreparedLocalAppendCommit<R>[] {
 		if (appendFacts && appendFacts.length === entries.length) {
 			return appendFacts.map((facts, index) =>
@@ -18368,7 +18044,6 @@ export class SharedLog<
 		const errors: unknown[] = [];
 		for (const operation of [
 			() => this._nativeRangePlanner?.put(nativeRange),
-			() => this._nativeSharedLogState?.put(nativeRange),
 			() => this._nativeBackbone?.putRange(nativeRange),
 		]) {
 			try {
@@ -18394,7 +18069,6 @@ export class SharedLog<
 		const errors: unknown[] = [];
 		for (const operation of [
 			() => this._nativeRangePlanner?.delete(range.idString),
-			() => this._nativeSharedLogState?.delete(range.idString),
 			() => this._nativeBackbone?.deleteRange(range.idString),
 		]) {
 			try {
@@ -18456,39 +18130,6 @@ export class SharedLog<
 			else for (const value of batch) await index.put(value);
 		}
 		await rows.close();
-	}
-
-	private async hydrateNativeSharedLogState(
-		state: SharedLogNativeState,
-	): Promise<void> {
-		state.clearEntryCoordinates();
-		this._coordinates._residentEntryCoordinatesByHash = new Map();
-		const iterator = this.entryCoordinatesIndex.iterate({});
-		try {
-			for (;;) {
-				const batch = await iterator.next(256);
-				if (batch.length === 0) {
-					break;
-				}
-				for (const result of batch) {
-					const requestedReplicas = decodeReplicas(result.value).getValue(this);
-					state.putEntryCoordinates(
-						result.value.hash,
-						result.value.gid,
-						result.value.coordinates,
-						result.value.assignedToRangeBoundary,
-						requestedReplicas,
-						result.value.hashNumber,
-					);
-					this._coordinates._residentEntryCoordinatesByHash.set(
-						result.value.hash,
-						result.value,
-					);
-				}
-			}
-		} finally {
-			await iterator.close();
-		}
 	}
 
 	private async hydrateNativeBackboneSharedLog(
@@ -18607,7 +18248,6 @@ export class SharedLog<
 		}
 		for (const hash of orphaned) {
 			this._nativeBackbone.deleteEntryCoordinates(hash);
-			this._nativeSharedLogState?.deleteEntryCoordinates(hash);
 			this._coordinates._residentEntryCoordinatesByHash?.delete(hash);
 		}
 		const flushed = this._coordinates.flushNativeBackboneCoordinateJournal();
@@ -18699,19 +18339,10 @@ export class SharedLog<
 		) {
 			throw new Error("The native store was written by an older version");
 		}
-		this._nativeSharedLogState?.clearEntryCoordinates();
 		this._coordinates._residentEntryCoordinatesByHash = new Map();
 		for (const coordinate of fields) {
 			const sharedFields =
 				this.nativeBackboneCoordinateFieldsToSharedLogFields(coordinate);
-			this._nativeSharedLogState?.putEntryCoordinates(
-				sharedFields.hash,
-				sharedFields.gid,
-				sharedFields.coordinates,
-				sharedFields.assignedToRangeBoundary,
-				coordinate.requestedReplicas,
-				sharedFields.hashNumber,
-			);
 			this._coordinates._residentEntryCoordinatesByHash.set(
 				sharedFields.hash,
 				sharedFields,
@@ -18748,7 +18379,6 @@ export class SharedLog<
 		options: SharedLogOptions<T, D, R>["nativeRangePlanner"],
 	): Promise<void> {
 		this._nativeRangePlanner = undefined;
-		this._nativeSharedLogState = undefined;
 		this._nativeBackbone = undefined;
 		this._coordinates._nativeBackboneCoordinatePersistence = undefined;
 		this._coordinates._nativeBackboneCoordinateJournalLastFlushMs = 0;
@@ -18766,22 +18396,13 @@ export class SharedLog<
 		}
 
 		try {
-			const { createRangePlanner, createSharedLogState } = await import(
+			const { createRangePlanner } = await import(
 				/* @vite-ignore */ "@peerbit/shared-log-rust"
 			);
-			const [planner, state] = await Promise.all([
-				createRangePlanner(this.domain.resolution),
-				createSharedLogState(this.domain.resolution),
-			]);
-			await Promise.all([
-				this.hydrateNativeRangePlanner(planner),
-				this.hydrateNativeRangePlanner(state),
-			]);
-			await this.hydrateNativeSharedLogState(state);
+			const planner = await createRangePlanner(this.domain.resolution);
+			await this.hydrateNativeRangePlanner(planner);
 			this._nativeRangePlanner = planner;
-			this._nativeSharedLogState = state;
 		} catch (error) {
-			this._coordinates._residentEntryCoordinatesByHash = undefined;
 			if (options?.optional === false) {
 				throw error;
 			}
@@ -20851,7 +20472,6 @@ export class SharedLog<
 			});
 		}
 		this._nativeRangePlanner = undefined;
-		this._nativeSharedLogState = undefined;
 		this._coordinates._residentEntryCoordinatesByHash = undefined;
 		captureSync(() => this.cpuUsage?.stop?.());
 
@@ -22917,50 +22537,35 @@ export class SharedLog<
 						const entriesToPersist = usedNativeAllKeptJoinPlan
 							? allToMergeShallowEntries
 							: joinPlans.flatMap((plan) => plan.toPersist);
-						let coordinatePersistFallbackEntries: ShallowOrFullEntry<any>[] =
-							[];
-						let reusableCoordinatePersistItems: CoordinatePersistBatchItem<R>[] =
-							[];
-						for (const entry of entriesToPersist) {
-							const reusablePlan = reusableCoordinatePlans.get(entry.hash);
-							if (!reusablePlan) {
-								coordinatePersistFallbackEntries.push(entry);
-								continue;
-							}
-							reusableCoordinatePersistItems.push({
-								coordinates: reusablePlan.plan.coordinates,
-								entry,
-								leaders: reusablePlan.plan.leaders,
-								replicas: reusablePlan.replicas,
-								assignedToRangeBoundary:
-									reusablePlan.plan.assignedToRangeBoundary,
-								prepared: reusablePlan.prepared,
-							});
-						}
-						// Complete all planning before lower admission. A cancelled receive may
+						// Plan every row before the log admits an entry. A cancelled receive may
 						// finish fixed writes, but cannot start user/domain planning while closing.
-						for (const entry of coordinatePersistFallbackEntries) {
+						const coordinateItems: CoordinatePersistBatchItem<R>[] = [];
+						for (const entry of entriesToPersist) {
+							const reusable = reusableCoordinatePlans.get(entry.hash);
 							const replicas =
+								reusable?.replicas ??
 								receiveReplicaCounts.get(entry.hash) ??
 								decodeReplicas(entry).getValue(this);
-							const plan = await this.planEntryLeaders(
-								entry,
-								replicas,
-								{ roleAge: 0, persist: false },
-								receiveOwnershipLifecycleController,
-							);
-							reusableCoordinatePersistItems.push({
+							const plan =
+								reusable?.plan ??
+								(await this.planEntryLeaders(
+									entry,
+									replicas,
+									{ roleAge: 0, persist: false },
+									receiveOwnershipLifecycleController,
+								));
+							coordinateItems.push({
 								entry,
 								replicas,
 								coordinates: plan.coordinates,
 								leaders: plan.leaders,
 								assignedToRangeBoundary: plan.assignedToRangeBoundary,
+								prepared: reusable?.prepared,
 							});
 						}
-						coordinatePersistFallbackEntries = [];
 						const receiveCoordinateCompletion =
 							this._coordinates.prepareReceiveCoordinateCompletion(
-								reusableCoordinatePersistItems,
+								coordinateItems,
 							);
 						const completeReceiveCoordinates = async (
 							...args: Parameters<typeof receiveCoordinateCompletion.complete>
@@ -22977,11 +22582,9 @@ export class SharedLog<
 						let nativePreparedCoordinateBatch:
 							| NativeBackboneReceiveCoordinateBatch<R>
 							| undefined;
-						let nativePreparedCoordinatesFinished = false;
-						let nativeBackboneOnlyPersistedHashes: Set<string> | undefined;
 						const nativeReceiveCoordinateBatch = canUsePreparedAppendFacts
 							? this._coordinates.createBackboneOnlyReceiveCoordinateBatch(
-									reusableCoordinatePersistItems,
+									coordinateItems,
 								)
 							: undefined;
 						try {
@@ -23012,22 +22615,14 @@ export class SharedLog<
 										}
 									}
 								: undefined;
-							const finishNativePreparedCoordinates = async (properties: {
-								nativePreparedCommitted: boolean;
-							}) => {
-								if (
-									!properties.nativePreparedCommitted ||
-									!nativePreparedCoordinateBatch
-								) {
-									return;
-								}
+							const finishNativePreparedCoordinates = async (
+								batch: NativeBackboneReceiveCoordinateBatch<R>,
+							) => {
 								try {
-									nativeBackboneOnlyPersistedHashes =
-										await this._coordinates.finishBackboneOnlyReceiveCoordinateBatch(
-											nativePreparedCoordinateBatch,
-											syncProfile,
-										);
-									nativePreparedCoordinatesFinished = true;
+									return await this._coordinates.finishBackboneOnlyReceiveCoordinateBatch(
+										batch,
+										syncProfile,
+									);
 								} catch (error) {
 									// Lower entries are already committed. Removing only their
 									// coordinates would strand them on the next receive retry.
@@ -23079,26 +22674,23 @@ export class SharedLog<
 												nativePreparedJoinCommit,
 											__peerbitNativePreparedJoinCommitValidatesPlan:
 												nativePreparedJoinCommitValidatesPlan,
-											__peerbitOnJoinCommitted: nativePreparedJoinCommit
-												? async (committed) => {
-														await finishNativePreparedCoordinates(committed);
-														if (committed.nativePreparedCommitted) {
-															for (const hash of nativeBackboneOnlyPersistedHashes ??
-																[])
-																receiveCoordinateCompletion.handledHashes.add(
-																	hash,
-																);
-														}
-														await completeReceiveCoordinates(
-															committed.hashes,
-															committed.hashMutationLockOwner,
-														);
-													}
-												: (committed) =>
-														completeReceiveCoordinates(
-															committed.hashes,
-															committed.hashMutationLockOwner,
-														),
+											// The join that admits an entry writes its row, before it
+											// lets go of the entry's lock.
+											__peerbitOnJoinCommitted: async (committed) => {
+												const written =
+													nativePreparedCoordinateBatch &&
+													(await finishNativePreparedCoordinates(
+														nativePreparedCoordinateBatch,
+													));
+												await completeReceiveCoordinates(
+													written
+														? committed.hashes.filter(
+																(hash) => !written.has(hash),
+															)
+														: committed.hashes,
+													committed.hashMutationLockOwner,
+												);
+											},
 										},
 									));
 								if (!joinedPreparedFacts) {
@@ -23214,30 +22806,6 @@ export class SharedLog<
 									: allToMergeShallowEntries.filter((entry) =>
 											admittedHashes.has(entry.hash),
 										);
-							if (!joinedPreparedFacts) {
-								reusableCoordinatePersistItems =
-									reusableCoordinatePersistItems.filter((item) =>
-										admittedHashes.has(item.entry.hash),
-									);
-								coordinatePersistFallbackEntries =
-									coordinatePersistFallbackEntries.filter((entry) =>
-										admittedHashes.has(entry.hash),
-									);
-							}
-							reusableCoordinatePersistItems =
-								reusableCoordinatePersistItems.filter(
-									(item) =>
-										!receiveCoordinateCompletion.handledHashes.has(
-											item.entry.hash,
-										),
-								);
-							coordinatePersistFallbackEntries =
-								coordinatePersistFallbackEntries.filter(
-									(entry) =>
-										!receiveCoordinateCompletion.handledHashes.has(entry.hash),
-								);
-							const reusableCoordinatePersistItemCount =
-								reusableCoordinatePersistItems.length;
 							if (syncProfile) {
 								emitSyncProfileDuration(syncProfile, lowerLogJoinStartedAt, {
 									name: "sharedLog.receive.lowerLogJoin",
@@ -23248,57 +22816,8 @@ export class SharedLog<
 										programOnChange,
 										joinedPreparedFacts,
 										admittedEntries: admittedHashes.size,
-										nativePreparedCoordinatesFinished,
 									},
 								});
-							}
-							const coordinatePersistStartedAt = syncProfileStart(syncProfile);
-							if (nativePreparedCoordinatesFinished) {
-								// The lower-log prepared receive transaction already finished
-								// the native coordinate mirror/journal after entry-index commit.
-							} else if (nativePreparedCoordinateBatch) {
-								await finishNativePreparedCoordinates({
-									nativePreparedCommitted: true,
-								});
-							}
-							let unchangedCoordinateRows = 0;
-							if (reusableCoordinatePersistItems.length > 0) {
-								const { native, unchanged } =
-									await this._coordinates.persistHeads(
-										reusableCoordinatePersistItems,
-										nativeBackboneOnlyPersistedHashes,
-									);
-								nativeBackboneOnlyPersistedHashes = native;
-								unchangedCoordinateRows = unchanged;
-							}
-							if (coordinatePersistFallbackEntries.length > 0) {
-								await this.planEntryLeaderBatch(
-									coordinatePersistFallbackEntries.map((entry) => ({
-										entry,
-										replicas:
-											receiveReplicaCounts.get(entry.hash) ??
-											decodeReplicas(entry).getValue(this),
-										options: { roleAge: 0, persist: {} },
-									})),
-								);
-							}
-							if (syncProfile) {
-								emitSyncProfileDuration(
-									syncProfile,
-									coordinatePersistStartedAt,
-									{
-										name: "sharedLog.receive.coordinatePersist",
-										component: "shared-log",
-										entries: entriesToPersist.length,
-										messages: 1,
-										details: {
-											reusedLeaderPlans: reusableCoordinatePersistItemCount,
-											nativeBackboneOnly:
-												nativeBackboneOnlyPersistedHashes?.size ?? 0,
-											unchangedRows: unchangedCoordinateRows,
-										},
-									},
-								);
 							}
 							for (const hash of admittedHashes) {
 								confirmedHashes.add(hash);
@@ -23993,7 +23512,6 @@ export class SharedLog<
 		const confirmed: string[] = [];
 		if (
 			this.findLeadersFromEntry === SharedLog.prototype.findLeadersFromEntry &&
-			(this._nativeBackbone || !this._nativeSharedLogState) &&
 			this.canPlanNativeEntryLeaderBatch(items)
 		) {
 			const replicas = items[0]!.replicas;
@@ -24595,14 +24113,12 @@ export class SharedLog<
 
 	async countAssignedHeads(options?: { strict: boolean }): Promise<number> {
 		const myRanges = await this.getMyReplicationSegments();
-		const nativeCoordinateState =
-			this._nativeBackbone ?? this._nativeSharedLogState;
-		if (nativeCoordinateState && !this.hasCustomFindLeaders()) {
+		if (this._nativeBackbone && !this.hasCustomFindLeaders()) {
 			const includeAssignedToRangeBoundary =
 				options?.strict !== true &&
 				(myRanges.length === 0 ||
 					myRanges.some((range) => range.mode === ReplicationIntent.NonStrict));
-			return nativeCoordinateState.countEntryCoordinatesInRanges(myRanges, {
+			return this._nativeBackbone.countEntryCoordinatesInRanges(myRanges, {
 				includeAssignedToRangeBoundary,
 			});
 		}
@@ -25859,9 +25375,7 @@ export class SharedLog<
 					: entry;
 		if (
 			this.canPlanNativeHashGid(leaderSelectionEntry) &&
-			(this._nativeBackbone ??
-				this._nativeSharedLogState ??
-				this._nativeRangePlanner)
+			(this._nativeBackbone ?? this._nativeRangePlanner)
 		) {
 			return this.waitForLeaderSelection(
 				waitFor,
@@ -26359,8 +25873,7 @@ export class SharedLog<
 			this.throwIfReplicationOwnershipLifecycleInactive(
 				ownershipLifecycleController,
 			);
-			const nativeReceivePlanner =
-				this._nativeBackbone ?? this._nativeSharedLogState;
+			const nativeReceivePlanner = this._nativeBackbone;
 			const canUseNativeReceiveCoordinateBatch =
 				!!nativeReceivePlanner &&
 				itemArray.every((item) => {
@@ -26472,10 +25985,7 @@ export class SharedLog<
 									replicas: coordinates.length,
 									assignedToRangeBoundary,
 									prepared: prepared || undefined,
-									commitNative:
-										nativeReceivePlanner !== this._nativeSharedLogState,
-									commitNativeBackbone:
-										nativeReceivePlanner !== this._nativeBackbone,
+									commitNativeBackbone: false,
 								});
 							}
 							await this._coordinates.persistCoordinatesBatch(
@@ -27413,11 +26923,7 @@ export class SharedLog<
 		this.throwIfReplicationOwnershipLifecycleInactive(
 			ownershipLifecycleController,
 		);
-		if (
-			!this._nativeBackbone &&
-			!this._nativeSharedLogState &&
-			!this._nativeRangePlanner
-		) {
+		if (!this._nativeBackbone && !this._nativeRangePlanner) {
 			return undefined;
 		}
 
@@ -27430,13 +26936,6 @@ export class SharedLog<
 		);
 		if (this._nativeBackbone) {
 			return this._nativeBackbone.planLeadersForGid(
-				gid,
-				replicas,
-				this.createNativeLeaderOptions(context, options),
-			).leaders;
-		}
-		if (this._nativeSharedLogState) {
-			return this._nativeSharedLogState.planLeadersForGid(
 				gid,
 				replicas,
 				this.createNativeLeaderOptions(context, options),
@@ -27469,10 +26968,7 @@ export class SharedLog<
 		  }
 		| undefined
 	> {
-		const planner =
-			this._nativeBackbone ??
-			this._nativeSharedLogState ??
-			this._nativeRangePlanner;
+		const planner = this._nativeBackbone ?? this._nativeRangePlanner;
 		if (!planner) {
 			return undefined;
 		}
@@ -27506,7 +27002,7 @@ export class SharedLog<
 		  }
 		| undefined
 	> {
-		const planner = this._nativeBackbone ?? this._nativeSharedLogState;
+		const planner = this._nativeBackbone;
 		if (!planner) {
 			return undefined;
 		}

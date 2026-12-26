@@ -29,6 +29,7 @@ import {
 	SYNC_CAPABILITY_PLAIN_SINGLETONS,
 	SYNC_CAPABILITY_REPLICATION_INFO_V2_CONFIRM,
 	collectRawExchangeHeadSendPlan,
+	createExchangeHeadsMessages,
 	createRawExchangeHeadsMessages,
 } from "../src/exchange-heads.js";
 import { createReplicationDomainHash } from "../src/replication-domain-hash.js";
@@ -649,7 +650,6 @@ describe("raw exchange-head sync", () => {
 		let message: RawExchangeHeadsMessage;
 		let shared: any;
 		let coordinates: any;
-		let completion: any;
 		let nativeCommits: sinon.SinonSpy[];
 		let lowerCommit: sinon.SinonSpy;
 		let finish: sinon.SinonSpy;
@@ -710,15 +710,6 @@ describe("raw exchange-head sync", () => {
 			expect(coordinates.canUseBackboneOnlyCoordinatePersistence()).to.equal(
 				true,
 			);
-			const prepare =
-				coordinates.prepareReceiveCoordinateCompletion.bind(coordinates);
-			completion = undefined;
-			sandbox
-				.stub(coordinates, "prepareReceiveCoordinateCompletion")
-				.callsFake((items: any) => {
-					completion = prepare(items);
-					return completion;
-				});
 			nativeCommits = [
 				"commitPreparedRawReceiveJoinBatch",
 				"commitVerifiedPreparedRawReceiveJoinBatch",
@@ -790,10 +781,6 @@ describe("raw exchange-head sync", () => {
 				from: source.node.identity.publicKey,
 			} as any);
 			await assertNativeCommittedHeads();
-			expect([...completion.handledHashes]).to.have.members([
-				child.hash,
-				parent.hash,
-			]);
 		});
 
 		it("fails closed after a post-commit coordinate flush failure without rolling back admitted metadata", async () => {
@@ -1221,8 +1208,8 @@ describe("raw exchange-head sync", () => {
 			expect(proof.firstCall.args[0]).to.equal(3);
 			expect(plan.firstCall.args[1]).to.equal(proof.firstCall.args[1]);
 			expect(context.notCalled).to.equal(true);
-			expect(plan.firstCall.args[0].fullReplicaCandidates).to.deep.equal(
-				new Set(candidates.firstCall.returnValue),
+			expect(plan.firstCall.args[0].fullReplicaCandidates).to.equal(
+				candidates.firstCall.returnValue,
 			);
 			const row =
 				await log._coordinates.getAuthoritativeCoordinateEntryForReceipt(
@@ -1686,7 +1673,7 @@ describe("raw exchange-head sync", () => {
 		}
 	});
 
-	it("persists receive coordinate items through native backbone WAL without generic coordinate index writes", async () => {
+	it("persists the rows of a plain message through native backbone WAL without generic coordinate index writes", async () => {
 		const session = await TestSession.disconnected(2, {
 			indexer: (directory) => createRustIndexer(directory),
 		});
@@ -1729,11 +1716,9 @@ describe("raw exchange-head sync", () => {
 			});
 
 			const hashes: string[] = [];
-			const entries: any[] = [];
 			for (let i = 0; i < 4; i++) {
 				const { entry } = await source.add(uuid(), { meta: { next: [] } });
 				hashes.push(entry.hash);
-				entries.push(entry);
 			}
 
 			const sharedLog = target.log as any;
@@ -1746,11 +1731,7 @@ describe("raw exchange-head sync", () => {
 			).to.equal(true);
 			const backboneCommitSpy = sinon.spy(
 				backbone,
-				"commitEntryCoordinatesColumnsBatch",
-			);
-			const backboneOnlyPersistSpy = sinon.spy(
-				(sharedLog as any)._coordinates,
-				"persistBackboneOnlyReceiveCoordinateBatch",
+				"commitEntryCoordinatesBatch",
 			);
 			const flushOnAppendSpy = sinon.spy(
 				sharedLog._nativeBackboneCoordinatePersistence,
@@ -1771,43 +1752,23 @@ describe("raw exchange-head sync", () => {
 						)
 					: undefined;
 			try {
-				const persistItems: any[] = [];
-				for (const entry of entries) {
-					const replicas = 1;
-					const plan = await sharedLog.planEntryLeaders(entry, replicas, {
-						roleAge: 0,
-						persist: false,
-					});
-					const prepared =
-						sharedLog._coordinates.createCoordinatePersistenceEntryFromLeaderPlan({
-							entry,
-							plan,
-							replicas,
-						});
-					expect(prepared).to.not.equal(false);
-					persistItems.push({
-						coordinates: plan.coordinates,
-						entry,
-						leaders: plan.leaders,
-						replicas,
-						assignedToRangeBoundary: plan.assignedToRangeBoundary,
-						prepared,
-					});
+				for await (const message of createExchangeHeadsMessages(
+					source.log.log,
+					hashes,
+				)) {
+					await target.log.onMessage(message, {
+						from: source.node.identity.publicKey,
+					} as any);
 				}
-				const persisted =
-					await sharedLog._coordinates.persistBackboneOnlyReceiveCoordinateBatch(
-						persistItems,
-					);
 
-				expect(backboneOnlyPersistSpy.callCount).to.equal(1);
-				expect(persisted?.size).to.equal(hashes.length);
-				expect(backboneCommitSpy.callCount).to.equal(1);
-				expect(backboneCommitSpy.firstCall.args[0].hashes).to.have.length(
-					hashes.length,
-				);
+				expect(target.log.log.length).to.equal(hashes.length);
+				const written = backboneCommitSpy
+					.getCalls()
+					.flatMap((call) => call.args[0] as { hash: string }[]);
+				expect(written.map(({ hash }) => hash)).to.have.members(hashes);
 				expect(coordinateIndexBatchPutSpy?.callCount ?? 0).to.equal(0);
 				expect(coordinateIndexPutSpy?.callCount ?? 0).to.equal(0);
-				expect(flushOnAppendSpy.callCount).to.equal(1);
+				expect(flushOnAppendSpy.callCount).to.equal(backboneCommitSpy.callCount);
 				expect(backbone.getEntryCoordinateHashes()).to.have.length(
 					hashes.length,
 				);
@@ -1818,7 +1779,6 @@ describe("raw exchange-head sync", () => {
 				coordinateIndexPutSpy?.restore();
 				coordinateIndexBatchPutSpy?.restore();
 				flushOnAppendSpy.restore();
-				backboneOnlyPersistSpy.restore();
 				backboneCommitSpy.restore();
 			}
 		} finally {
@@ -1920,10 +1880,6 @@ describe("raw exchange-head sync", () => {
 				backbone,
 				"commitEntryCoordinatesColumnsBatch",
 			);
-			const backboneOnlyPersistSpy = sinon.spy(
-				(sharedLog as any)._coordinates,
-				"persistBackboneOnlyReceiveCoordinateBatch",
-			);
 			const finishSpy = sinon.spy(
 				(sharedLog as any)._coordinates,
 				"finishBackboneOnlyReceiveCoordinateBatch",
@@ -1959,7 +1915,6 @@ describe("raw exchange-head sync", () => {
 				expect(combinedCommitSpy.callCount).to.equal(0);
 				expect(blockGraphCommitSpy.callCount).to.equal(0);
 				expect(coordinateCommitSpy.callCount).to.equal(0);
-				expect(backboneOnlyPersistSpy.callCount).to.equal(0);
 				expect(finishSpy.callCount).to.equal(1);
 				expect(backbone.getEntryCoordinateHashes()).to.have.length(
 					hashes.length,
@@ -1969,7 +1924,6 @@ describe("raw exchange-head sync", () => {
 				).to.be.greaterThan(backbone.coordinateJournalHeader().byteLength);
 			} finally {
 				finishSpy.restore();
-				backboneOnlyPersistSpy.restore();
 				coordinateCommitSpy.restore();
 				blockGraphCommitSpy.restore();
 				combinedCommitSpy.restore();
@@ -2190,12 +2144,6 @@ describe("raw exchange-head sync", () => {
 					const receivePlanProfile = profileEvents.find(
 						(event) => event.name === "sharedLog.receive.plan",
 					);
-					const coordinateProfile = profileEvents.find(
-						(event) => event.name === "sharedLog.receive.coordinatePersist",
-					);
-					const lowerLogJoinProfile = profileEvents.find(
-						(event) => event.name === "sharedLog.receive.lowerLogJoin",
-					);
 					const committedProfile = profileEvents.find(
 						(event) => event.name === "log.joinPreparedFacts.committed",
 					);
@@ -2261,11 +2209,6 @@ describe("raw exchange-head sync", () => {
 								committedProfile?.details.nativePreparedCommitted,
 								row.name,
 							).to.equal(true);
-							expect(
-								lowerLogJoinProfile?.details
-									.nativePreparedCoordinatesFinished,
-								row.name,
-							).to.equal(true);
 							expect(coordinateIndexBatchPutSpy?.callCount ?? 0, row.name).to.equal(
 								0,
 							);
@@ -2276,10 +2219,6 @@ describe("raw exchange-head sync", () => {
 								coordinateStore!.files.get("coordinates.wal")?.byteLength,
 								row.name,
 							).to.be.greaterThan(backbone.coordinateJournalHeader().byteLength);
-							expect(
-								coordinateProfile?.details.nativeBackboneOnly,
-								row.name,
-							).to.equal(hashes.length);
 						} else {
 							expect(coordinateColumns, row.name).to.equal(undefined);
 							expect(finishBackboneOnlyCoordinateSpy.callCount, row.name).to.equal(
@@ -2288,12 +2227,6 @@ describe("raw exchange-head sync", () => {
 						}
 					} else {
 						expect(finishBackboneOnlyCoordinateSpy.callCount, row.name).to.equal(
-							0,
-						);
-						expect(
-							coordinateProfile?.details.nativeBackboneOnly ?? 0,
-							row.name,
-						).to.equal(
 							0,
 						);
 					}

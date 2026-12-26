@@ -510,7 +510,7 @@ describe("coordinate persistence rollback and receive-batch pins", function () {
 		}
 	});
 
-	it("batches parent-coordinate deletion while preserving mixed native commit flags", async () => {
+	it("deletes the rows of parents in the same batch, and leaves out rows the backbone already has", async () => {
 		await store!.close();
 		store = await client!.open(new EventStore<string, any>(), {
 			args: {
@@ -546,9 +546,7 @@ describe("coordinate persistence rollback and receive-batch pins", function () {
 		);
 		const items = await Promise.all(children.map(makeItem));
 		const index = log.entryCoordinatesIndex;
-		const nativeState = log._nativeSharedLogState;
 		const backbone = log._nativeBackbone;
-		expect(nativeState, "real native shared-log state").to.exist;
 		const probes = sinon.createSandbox();
 		try {
 			const batch = probes.spy(
@@ -559,17 +557,12 @@ describe("coordinate persistence rollback and receive-batch pins", function () {
 				index,
 				"putSharedLogCoordinateFieldsAndDeleteHashesNoReturn",
 			);
-			const nativeBatch = probes.spy(
-				nativeState,
-				"commitEntryCoordinatesBatch",
-			);
-			const nativeSingle = probes.spy(nativeState, "commitEntryCoordinates");
 			const backboneBatch = probes.spy(backbone, "commitEntryCoordinatesBatch");
 			const backboneSingle = probes.spy(backbone, "commitEntryCoordinates");
 
 			expect(
 				await internals.persistCoordinatesBatch([
-					{ ...items[0], commitNative: false },
+					items[0],
 					{ ...items[1], commitNativeBackbone: false },
 				]),
 			).to.deep.equal([true, true]);
@@ -586,15 +579,10 @@ describe("coordinate persistence rollback and receive-batch pins", function () {
 					deleteHashes: [parents[i]!.hash],
 				})),
 			);
-			expect(nativeBatch.callCount).to.equal(1);
-			expect(
-				nativeBatch.firstCall.args[0].map((row: any) => row.hash),
-			).to.deep.equal([children[1]!.hash]);
 			expect(backboneBatch.callCount).to.equal(1);
 			expect(
 				backboneBatch.firstCall.args[0].map((row: any) => row.hash),
 			).to.deep.equal([children[0]!.hash]);
-			expect(nativeSingle.callCount).to.equal(0);
 			expect(backboneSingle.callCount).to.equal(0);
 			const heads = children.map((entry) => entry.hash);
 			expect(
@@ -604,10 +592,6 @@ describe("coordinate persistence rollback and receive-batch pins", function () {
 				heads,
 			);
 			expect(backbone.graph.heads()).to.have.members(heads);
-			expect(nativeState.getEntryCoordinateHashes()).to.have.members([
-				parents[0]!.hash,
-				children[1]!.hash,
-			]);
 			expect(backbone.getEntryCoordinateHashes()).to.have.members([
 				children[0]!.hash,
 				parents[1]!.hash,
@@ -616,83 +600,10 @@ describe("coordinate persistence rollback and receive-batch pins", function () {
 			probes.restore();
 		}
 	});
-
-	it("P4: the backbone-only receive batch commits exactly the planned rows and rolls back atomically", async () => {
-		const log = store!.log as any;
-		const internals = coordinateInternals(log);
-		const entries = [
-			(await store!.add("p4-a", { meta: { next: [] } })).entry,
-			(await store!.add("p4-b", { meta: { next: [] } })).entry,
-		];
-		const hashes = entries.map((entry) => entry.hash);
-		await internals.deleteCoordinatesForHashes(hashes);
-
-		const makeItems = async () => {
-			const items: any[] = [];
-			for (const entry of entries) {
-				const coordinates = await log.createCoordinates(entry, 1);
-				const prepared = internals.createCoordinatePersistenceEntry({
-					coordinates,
-					entry,
-					leaders: false,
-					replicas: 1,
-				});
-				expect(prepared).to.not.equal(false);
-				items.push({
-					coordinates,
-					entry,
-					leaders: false,
-					replicas: 1,
-					prepared,
-				});
-			}
-			return items;
-		};
-
-		// Happy path: finish commits exactly the planned rows.
-		const persisted = await internals.persistBackboneOnlyReceiveCoordinateBatch(
-			await makeItems(),
-		);
-		expect(persisted, "backbone-only batch must be active for this pin").to
-			.exist;
-		expect([...persisted!].sort()).to.deep.equal([...hashes].sort());
-		for (const hash of hashes) {
-			expect(log._residentEntryCoordinatesByHash.has(hash)).to.be.true;
-			expect(backboneHas(log, hash)).to.be.true;
-		}
-
-		// Atomicity: a failed native columns-commit leaves zero resident
-		// entries (and no backbone coordinates) for the batch.
-		await internals.deleteCoordinatesForHashes(hashes);
-		for (const hash of hashes) {
-			expect(log._residentEntryCoordinatesByHash.has(hash)).to.be.false;
-		}
-		const backbone = log._nativeBackbone;
-		const originalCommit =
-			backbone.commitEntryCoordinatesColumnsBatch.bind(backbone);
-		backbone.commitEntryCoordinatesColumnsBatch = () => {
-			throw new Error("pinned native columns-commit failure");
-		};
-		let error: any;
-		try {
-			await internals.persistBackboneOnlyReceiveCoordinateBatch(
-				await makeItems(),
-			);
-		} catch (caught) {
-			error = caught;
-		} finally {
-			backbone.commitEntryCoordinatesColumnsBatch = originalCommit;
-		}
-		expect(error?.message).to.equal("pinned native columns-commit failure");
-		for (const hash of hashes) {
-			expect(log._residentEntryCoordinatesByHash.has(hash)).to.be.false;
-			expect(backboneHas(log, hash)).to.be.false;
-		}
-	});
 });
 
 describe("coordinate persistence delete ordering pins", () => {
-	it("P3: forgets native mirrors and the resident cache before the index delete, and re-checks ownership after", async () => {
+	it("P3: forgets the native mirror and the resident cache before the index delete, and re-checks ownership after", async () => {
 		const session = await TestSession.disconnected(1);
 		try {
 			const db = await session.peers[0].open(new EventStore<string, any>(), {
@@ -712,25 +623,18 @@ describe("coordinate persistence delete ordering pins", () => {
 				log._residentEntryCoordinatesByHash = new Map([
 					[hash, { hash } as any],
 				]);
-				log._nativeSharedLogState = {
-					deleteEntryCoordinatesBatch: () => events.push("native-state"),
-				};
 				log._nativeBackbone = {
 					deleteEntryCoordinatesBatch: () => events.push("native-backbone"),
 				};
 				coordinateIndex.delIdsNoReturn = async (_values: string[]) => {
-					// Both native mirrors and the resident cache must already be
+					// The native mirror and the resident cache must already be
 					// forgotten when the index delete runs.
 					expect(log._residentEntryCoordinatesByHash.has(hash)).to.be.false;
 					events.push("index-delete");
 				};
 
 				await internals.deleteCoordinatesForHashes([hash]);
-				expect(events).to.deep.equal([
-					"native-state",
-					"native-backbone",
-					"index-delete",
-				]);
+				expect(events).to.deep.equal(["native-backbone", "index-delete"]);
 
 				// The ownership lifecycle is re-checked AFTER the index delete
 				// settles: a lifecycle stopped while the delete was in flight
@@ -754,7 +658,6 @@ describe("coordinate persistence delete ordering pins", () => {
 				} else {
 					delete coordinateIndex.delIdsNoReturn;
 				}
-				log._nativeSharedLogState = undefined;
 				log._nativeBackbone = undefined;
 				log._residentEntryCoordinatesByHash = undefined;
 			}

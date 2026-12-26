@@ -1,5 +1,5 @@
 use indexmap::{IndexMap, IndexSet};
-use js_sys::{Array, BigUint64Array, Uint8Array};
+use js_sys::{Array, BigUint64Array};
 use peerbit_wasm_allocator as _;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -1967,7 +1967,6 @@ impl SharedLogStateInner {
     }
 }
 
-#[wasm_bindgen]
 pub struct NativeSharedLogState {
     inner: SharedLogStateInner,
 }
@@ -2477,6 +2476,19 @@ impl NativeRangePlanner {
         Ok(strings_to_array(local_hashes))
     }
 
+    pub fn full_replica_candidates_for(
+        &self,
+        min_replicas: usize,
+        self_hash: String,
+        include_strict: bool,
+    ) -> Array {
+        strings_to_array(self.inner.full_replica_candidates_for(
+            min_replicas,
+            &self_hash,
+            include_strict,
+        ))
+    }
+
     pub fn get_grid(&self, from: String, count: usize) -> Result<Array, JsValue> {
         Ok(numbers_to_rows(
             self.inner.get_grid(parse_u64(&from)?, count),
@@ -2689,17 +2701,11 @@ pub fn commit_local_appends_for_gids_compact_core(
     Ok(facts)
 }
 
-#[wasm_bindgen]
 impl NativeSharedLogState {
-    #[wasm_bindgen(constructor)]
     pub fn new(resolution: String) -> Self {
         Self {
             inner: SharedLogStateInner::new(resolution),
         }
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.range_planner.len()
     }
 
     pub fn clear(&mut self) {
@@ -3090,66 +3096,6 @@ impl NativeSharedLogState {
         Ok(())
     }
 
-    pub fn commit_entry_coordinates_batch(
-        &mut self,
-        hashes: Array,
-        gids: Array,
-        hash_numbers: Array,
-        coordinate_batches: Array,
-        next_hash_batches: Array,
-        assigned_to_range_boundaries: Uint8Array,
-        requested_replicas: Array,
-    ) -> Result<(), JsValue> {
-        let hashes = strings_from_array(hashes)?;
-        let gids = strings_from_array(gids)?;
-        let hash_numbers = strings_from_array(hash_numbers)?;
-        let coordinate_batches = cursor_batches_from_array(coordinate_batches)?;
-        let next_hash_batches = string_batches_from_array(next_hash_batches, "next hash batch")?;
-        let requested_replicas = usize_from_array(requested_replicas)?;
-        ensure_same_len(hashes.len(), gids.len(), "coordinate commit gid")?;
-        ensure_same_len(
-            hashes.len(),
-            hash_numbers.len(),
-            "coordinate commit hash number",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            coordinate_batches.len(),
-            "coordinate commit coordinates",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            next_hash_batches.len(),
-            "coordinate commit next hashes",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            assigned_to_range_boundaries.length() as usize,
-            "coordinate commit assigned flags",
-        )?;
-        ensure_same_len(
-            hashes.len(),
-            requested_replicas.len(),
-            "coordinate commit replica counts",
-        )?;
-
-        let mut entries = Vec::with_capacity(hashes.len());
-        for index in 0..hashes.len() {
-            entries.push(EntryCoordinateCommit {
-                hash: hashes[index].clone(),
-                gid: gids[index].clone(),
-                hash_number: parse_u64(&hash_numbers[index])?,
-                coordinates: coordinate_batches[index].clone(),
-                next_hashes: next_hash_batches[index].clone(),
-                assigned_to_range_boundary: assigned_to_range_boundaries.get_index(index as u32)
-                    != 0,
-                requested_replicas: requested_replicas[index],
-            });
-        }
-        self.commit_entry_coordinates_batch_core(entries);
-        Ok(())
-    }
-
     pub fn count_entry_coordinates_in_ranges(
         &self,
         start1: Array,
@@ -3352,75 +3298,6 @@ impl NativeSharedLogState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn plan_local_append_for_gid(
-        &mut self,
-        entry_hash: String,
-        gid: String,
-        entry_hash_number: String,
-        next_hashes: Array,
-        replicas: usize,
-        role_age_ms: f64,
-        now: String,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: String,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Array, JsValue> {
-        let entry_hash_number = parse_u64(&entry_hash_number)?;
-        let next_hashes = strings_from_array(next_hashes)?;
-        let coordinates = self.inner.range_planner.get_gid_coordinates(&gid, replicas);
-        let options = find_leader_options(role_age_ms, &now, peer_filter)?;
-        let leaders = self.inner.range_planner.find_leaders(
-            &coordinates,
-            replicas,
-            &options,
-            expand_peer_filter,
-            &self_hash,
-            include_self,
-            full_replica_fallback,
-            include_strict_full_replica,
-        );
-        let is_leader = leaders.iter().any(|leader| leader.hash == self_hash);
-        let assigned_to_range_boundary = should_assign_to_range_boundary(&leaders, replicas);
-        let coordinate_plan_row = append_coordinate_plan_to_row(
-            &entry_hash,
-            entry_hash_number,
-            &gid,
-            coordinates.clone(),
-            assigned_to_range_boundary,
-            replicas,
-            self.inner.range_planner.resolution,
-        );
-
-        self.inner.put_entry_coordinate_state(
-            entry_hash.clone(),
-            EntryCoordinateState {
-                gid: gid.clone(),
-                hash_number: entry_hash_number,
-                coordinates: coordinates.clone(),
-                assigned_to_range_boundary,
-                requested_replicas: replicas,
-            },
-        );
-        for next_hash in next_hashes {
-            self.inner.delete_entry_coordinate_state(&next_hash);
-        }
-
-        let out = Array::new();
-        out.push(&numbers_to_rows(
-            coordinates,
-            self.inner.range_planner.resolution,
-        ));
-        out.push(&samples_to_rows(leaders));
-        out.push(&JsValue::from_bool(is_leader));
-        out.push(&JsValue::from_bool(assigned_to_range_boundary));
-        out.push(&coordinate_plan_row);
-        Ok(out)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn plan_local_append_for_gid_compact(
         &mut self,
         entry_hash: String,
@@ -3567,45 +3444,6 @@ impl NativeSharedLogState {
         out.push(&JsValue::from_bool(assigned_to_range_boundary));
         out.push(&coordinate_plan_row);
         Ok(out)
-    }
-
-    pub fn plan_append_leaders_for_delivery(
-        &self,
-        leaders: Array,
-        full_replica_candidates: Array,
-        min_replicas: usize,
-    ) -> Result<Array, JsValue> {
-        Ok(samples_to_rows(expand_append_leaders(
-            leader_samples_from_rows(leaders)?,
-            strings_from_array(full_replica_candidates)?,
-            min_replicas,
-        )))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn plan_append_delivery(
-        &self,
-        leaders: Array,
-        fallback_recipients: Array,
-        min_replicas: usize,
-        self_hash: String,
-        is_leader: bool,
-        delivery_enabled: bool,
-        reliability_ack: bool,
-        min_acks: JsValue,
-        require_recipients: bool,
-    ) -> Result<Array, JsValue> {
-        Ok(append_delivery_plan_to_row(plan_append_delivery(
-            leader_samples_from_rows(leaders)?,
-            strings_from_array(fallback_recipients)?,
-            min_replicas,
-            self_hash,
-            is_leader,
-            delivery_enabled,
-            reliability_ack,
-            optional_usize(min_acks)?,
-            require_recipients,
-        )))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4061,61 +3899,6 @@ impl NativeSharedLogState {
 
         Ok(true)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn local_leader_flags_for_gids_batch(
-        &self,
-        gids: &[String],
-        replica_counts: &[usize],
-        role_age_ms: f64,
-        now: &str,
-        peer_filter: JsValue,
-        expand_peer_filter: bool,
-        self_hash: &str,
-        include_self: bool,
-        full_replica_fallback: bool,
-        include_strict_full_replica: bool,
-    ) -> Result<Vec<bool>, SharedLogError> {
-        ensure_same_len(gids.len(), replica_counts.len(), "gid leader batch")?;
-        let options = find_leader_options(role_age_ms, now, peer_filter)?;
-        let mut prepared_options_by_replicas = HashMap::new();
-        let mut full_replica_self_leader_by_replicas = HashMap::new();
-        let mut out = Vec::with_capacity(gids.len());
-
-        for (gid, replicas) in gids.iter().zip(replica_counts.iter().copied()) {
-            if let Some(is_local_leader) = full_replica_self_leader_with_batch_caches(
-                &self.inner.range_planner,
-                replicas,
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_self_leader_by_replicas,
-                expand_peer_filter,
-                self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            ) {
-                out.push(is_local_leader);
-                continue;
-            }
-            let coordinates = self.inner.range_planner.get_gid_coordinates(gid, replicas);
-            out.push(contains_leader_with_batch_caches(
-                &self.inner.range_planner,
-                &coordinates,
-                replicas,
-                &options,
-                &mut prepared_options_by_replicas,
-                &mut full_replica_self_leader_by_replicas,
-                expand_peer_filter,
-                self_hash,
-                include_self,
-                full_replica_fallback,
-                include_strict_full_replica,
-            ));
-        }
-
-        Ok(out)
-    }
 }
 
 fn role_age_ms_from_f64(value: f64) -> u64 {
@@ -4250,24 +4033,6 @@ fn strings_to_array(values: Vec<String>) -> Array {
         out.push(&JsValue::from_str(&value));
     }
     out
-}
-
-fn leader_samples_from_rows(rows: Array) -> Result<Vec<LeaderSample>, SharedLogError> {
-    let mut out = Vec::with_capacity(rows.length() as usize);
-    for row in rows.iter() {
-        if !Array::is_array(&row) {
-            return Err(SharedLogError::ExpectedLeaderSampleRow);
-        }
-        let row = Array::from(&row);
-        let Some(hash) = row.get(0).as_string() else {
-            return Err(SharedLogError::ExpectedLeaderHashString);
-        };
-        let Some(intersecting) = row.get(1).as_bool() else {
-            return Err(SharedLogError::ExpectedLeaderIntersectingBool);
-        };
-        out.push(LeaderSample { hash, intersecting });
-    }
-    Ok(out)
 }
 
 fn number_to_row(value: u64, resolution: Resolution) -> JsValue {

@@ -288,7 +288,6 @@ type Profile = {
 	nativeLogCryptoStorageBytes: number;
 	nativeLogCryptoChecksum: number;
 	nativeGraphPrepareEntryCommitMs: number;
-	nativeSharedLogCommitCoordinatesMs: number;
 	nativeBackboneCommitCoordinatesMs: number;
 	logAppendMs: number;
 	logAppendNativeCommitOnlyMs: number;
@@ -481,7 +480,6 @@ const deepProfileKeys = new Set<keyof Profile>([
 	"nativeLogCryptoStorageBytes",
 	"nativeLogCryptoChecksum",
 	"nativeGraphPrepareEntryCommitMs",
-	"nativeSharedLogCommitCoordinatesMs",
 	"nativeBackboneCommitCoordinatesMs",
 	"logAppendNativeCommitOnlyMs",
 	"logAppendNativeKnownNoNextCommitOnlyMs",
@@ -612,7 +610,6 @@ const emptyProfile = (): Profile => ({
 	nativeLogCryptoStorageBytes: 0,
 	nativeLogCryptoChecksum: 0,
 	nativeGraphPrepareEntryCommitMs: 0,
-	nativeSharedLogCommitCoordinatesMs: 0,
 	nativeBackboneCommitCoordinatesMs: 0,
 	logAppendMs: 0,
 	logAppendNativeCommitOnlyMs: 0,
@@ -1246,7 +1243,7 @@ const runScenario = async (name: string): Promise<BenchRow> => {
 				),
 				patchAsyncMethod(
 					store.docs.log as any,
-					"processNativePreparedTargetNoneAppendTransaction",
+					"processNativePreparedTargetNoneAppend",
 					profile,
 					"sharedProcessLocalAppendMs",
 				),
@@ -1258,7 +1255,7 @@ const runScenario = async (name: string): Promise<BenchRow> => {
 				),
 				patchAsyncMethod(
 					store.docs.log as any,
-					"planEntryLeaders",
+					"planAppendEntries",
 					profile,
 					"sharedPlanEntryLeadersMs",
 				),
@@ -1313,12 +1310,6 @@ const runScenario = async (name: string): Promise<BenchRow> => {
 				patchAsyncMethod(
 					(store.docs.log as any)._coordinates,
 					"persistPreparedCoordinate",
-					profile,
-					"sharedPersistCoordinateMs",
-				),
-				patchAsyncMethod(
-					(store.docs.log as any)._coordinates,
-					"persistPreparedCoordinateNativeTransaction",
 					profile,
 					"sharedPersistCoordinateMs",
 				),
@@ -1433,12 +1424,6 @@ const runScenario = async (name: string): Promise<BenchRow> => {
 					"prepareEntryV0PlainEntryCommit",
 					profile,
 					"nativeGraphPrepareEntryCommitMs",
-				),
-				patchSyncMethod(
-					(store.docs.log as any)._nativeSharedLogState ?? {},
-					"commitEntryCoordinates",
-					profile,
-					"nativeSharedLogCommitCoordinatesMs",
 				),
 				patchSyncMethod(
 					(store.docs.log as any)._nativeBackbone ?? {},

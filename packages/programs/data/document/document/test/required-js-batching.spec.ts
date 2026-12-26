@@ -165,7 +165,7 @@ describe("required JS-authorized document batching", function () {
 		const processing = sinon.spy(store.docs.log as any, "processLocalAppend");
 		const ownedPlanning = sinon.spy(
 			store.docs.log as any,
-			"planAndPersistNativeAppendEntries",
+			"planAndPersistAppendEntries",
 		);
 		const planning = sinon.spy(
 			store.docs.log as any,
