@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -25,8 +26,8 @@ const LOG_RUST_URL = new URL(
 	"../../packages/log/rust/dist/src/index.js",
 	import.meta.url,
 );
-const SHARED_LOG_RUST_URL = new URL(
-	"../../packages/programs/data/shared-log/rust/dist/src/index.js",
+const NATIVE_BACKBONE_URL = new URL(
+	"../../packages/utils/native-backbone/dist/src/index.js",
 	import.meta.url,
 );
 
@@ -97,8 +98,17 @@ const measureNativeGraph = async (scenario, count) => {
 };
 
 const measureCoordinateFrontier = async (count) => {
-	const { createSharedLogState } = await import(SHARED_LOG_RUST_URL);
-	const state = await createSharedLogState("u32");
+	const { createNativePeerbitBackbone } = await import(NATIVE_BACKBONE_URL);
+	const { d, x } = generateKeyPairSync("ed25519").privateKey.export({
+		format: "jwk",
+	});
+	const publicKey = Buffer.from(x, "base64url");
+	const state = await createNativePeerbitBackbone({
+		clockId: publicKey,
+		privateKey: Buffer.from(d, "base64url"),
+		publicKey,
+		resolution: "u32",
+	});
 	collectGarbage();
 	const empty = memorySnapshot();
 	const started = performance.now();

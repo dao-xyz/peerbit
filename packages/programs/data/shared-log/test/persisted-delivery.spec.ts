@@ -3741,12 +3741,15 @@ describe("append delivery options — persisted receipts", function () {
 		const nativePlan = sinon
 			.stub(log, "planNativeAppendFacts")
 			.resolves(undefined);
-		const plan = sinon.stub(log, "planEntryLeaders");
-		plan.resolves({
-			coordinates: [1],
-			leaders: initialLeaders,
-			isLeader: true,
-		});
+		const planAppendEntries = log.planAppendEntries.bind(log);
+		const plan = sinon
+			.stub(log, "planAppendEntries")
+			.callsFake(async (...args: any[]) =>
+				(await planAppendEntries(...args)).map((plan: object) => ({
+					...plan,
+					leaders: initialLeaders,
+				})),
+			);
 		const extras = sinon
 			.stub(log, "collectDeferredAppendBackfillExtras")
 			.callsFake(async () => ({
@@ -3819,7 +3822,7 @@ describe("append delivery options — persisted receipts", function () {
 		const selfHash = writer.node.identity.publicKey.hashcode();
 		const lifecycle = log.captureReplicationOwnershipLifecycle();
 		const fullReplicas = sinon
-			.stub(log, "getNativeFullReplicaDeliveryCandidates")
+			.stub(log, "getFullReplicaCandidates")
 			.resolves(new Set([selfHash, "full-replica"]));
 		const references = sinon
 			.stub(log, "_mergeLeadersFromGidReferences")
@@ -3846,7 +3849,7 @@ describe("append delivery options — persisted receipts", function () {
 		expect(extras.extrasOwnershipRevision).to.equal(
 			log._instanceLifecycle._receiveOwnershipRevision,
 		);
-		expect(fullReplicas.calledOnceWith(2, selfHash)).to.equal(true);
+		expect(fullReplicas.calledOnceWithExactly(2)).to.equal(true);
 		expect(references.called).to.equal(true);
 		expect(references.lastCall.args[4]).to.deep.equal({
 			freshLeaderPlan: true,

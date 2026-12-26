@@ -39,6 +39,11 @@ const contextOnlyNativeDocumentSchema = (): Uint8Array => {
 	return Uint8Array.from(out);
 };
 
+const nativeMode = {
+	nativeGraph: true,
+	nativeBackbone: { optional: false },
+};
+
 describe("append", () => {
 	let session: TestSession;
 
@@ -115,14 +120,15 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: false,
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const batchSpy = sinon.spy(nativeState, "planAppendForGidsBatch");
-		const singleSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const batchSpy = sinon.spy(backbone, "planAppendForGidsBatch");
+		const singleSpy = sinon.spy(backbone, "planAppendForGid");
 		try {
 			await store.addMany(["a", "b", "c"], {
 				delivery: true,
@@ -141,15 +147,16 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: false,
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const batchSpy = sinon.spy(nativeState, "planAppendForGidsBatch");
-		const localSingleSpy = sinon.spy(nativeState, "planLocalAppendForGid");
-		const deliverySingleSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const batchSpy = sinon.spy(backbone, "planAppendForGidsBatch");
+		const localSingleSpy = sinon.spy(backbone, "planLocalAppendForGidCompact");
+		const deliverySingleSpy = sinon.spy(backbone, "planAppendForGid");
 		try {
 			await store.addMany(["a", "b", "c"], {
 				target: "none",
@@ -169,14 +176,15 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: false,
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const batchSpy = sinon.spy(nativeState, "planAppendForGidsBatch");
-		const singleSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const batchSpy = sinon.spy(backbone, "planAppendForGidsBatch");
+		const singleSpy = sinon.spy(backbone, "planAppendForGid");
 		try {
 			const result = await store.addMany(["a", "b", "c"], {
 				replicate: false,
@@ -199,11 +207,12 @@ describe("append", () => {
 		session = await TestSession.disconnected(1);
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		expect((store.log as any)._nativeSharedLogState).to.exist;
+		expect((store.log as any)._nativeBackbone).to.exist;
 		const entryHashNumberSpy = sinon.spy(
 			store.log as any,
 			"getEntryHashNumber",
@@ -235,6 +244,7 @@ describe("append", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 			},
@@ -318,7 +328,7 @@ describe("append", () => {
 				(store.log as any).getEntryHashNumber(result.entry),
 			);
 			expect(fields.coordinates).to.deep.equal(
-				(store.log as any)._nativeSharedLogState.getEntryCoordinates(
+				(store.log as any)._nativeBackbone.getEntryCoordinates(
 					result.entry.hash,
 				),
 			);
@@ -357,13 +367,14 @@ describe("append", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 				trim: { type: "length", to: 1 },
 			},
 		});
 		const coordinateIndex = store.log.entryCoordinatesIndex as any;
-		const nativeState = (store.log as any)._nativeSharedLogState;
+		const backbone = (store.log as any)._nativeBackbone;
 		const putDeleteSpy = sinon.spy(
 			coordinateIndex,
 			"putSharedLogCoordinateFieldsAndDeleteHashesNoReturn",
@@ -377,10 +388,7 @@ describe("append", () => {
 			"putSharedLogCoordinateFieldsAndDeleteIds",
 		);
 		const delIdsSpy = sinon.spy(coordinateIndex, "delIds");
-		const nativeDeleteSpy = sinon.spy(
-			nativeState,
-			"deleteEntryCoordinatesBatch",
-		);
+		const nativeDeleteSpy = sinon.spy(backbone, "deleteEntryCoordinatesBatch");
 		try {
 			const first = await (store.log as any).appendLocallyPrepared(
 				{ op: "ADD", value: "a" },
@@ -407,9 +415,7 @@ describe("append", () => {
 			expect(returningPutDeleteSpy.callCount).equal(0);
 			expect(genericPutDeleteSpy.callCount).equal(0);
 			expect(nativeDeleteSpy.callCount).equal(0);
-			expect(nativeState.getEntryCoordinates(first.entry.hash)).equal(
-				undefined,
-			);
+			expect(backbone.getEntryCoordinates(first.entry.hash)).equal(undefined);
 		} finally {
 			nativeDeleteSpy.restore();
 			delIdsSpy.restore();
@@ -753,78 +759,6 @@ describe("append", () => {
 		}
 	});
 
-	it("uses the prepared payload native transaction without eager entry materialization", async () => {
-		session = await TestSession.disconnected(1, {
-			indexer: (directory) => createRustIndexer(directory),
-		});
-		const store = await session.peers[0].open(new EventStore<string, any>(), {
-			args: {
-				replicate: { factor: 1 },
-				timeUntilRoleMaturity: 0,
-			},
-		});
-		const transactionSpy = sinon.spy(
-			store.log as any,
-			"finishPreparedPayloadNativeAppendTransaction",
-		);
-		const processTransactionSpy = sinon.spy(
-			store.log as any,
-			"processNativePreparedTargetNoneAppendTransaction",
-		);
-		const genericProcessSpy = sinon.spy(
-			store.log as any,
-			"processNativePreparedTargetNoneAppend",
-		);
-		const nativePersistSpy = sinon.spy(
-			(store.log as any)._coordinates,
-			"persistPreparedCoordinateNativeTransaction",
-		);
-		const coordinateIndex = store.log.entryCoordinatesIndex as any;
-		const encodedCoordinatePersistSpy = sinon.spy(
-			coordinateIndex,
-			"putSharedLogCoordinateFieldsEncodedAndDeleteHashesNoReturn",
-		);
-		const genericPersistSpy = sinon.spy(
-			(store.log as any)._coordinates,
-			"persistPreparedCoordinate",
-		);
-		const materializeSpy = sinon.spy(
-			store.log as any,
-			"materializePreparedAppendResultEntry",
-		);
-		try {
-			const result = await (
-				store.log as any
-			).appendLocallyPreparedPayloadCommitOnly(new Uint8Array([1, 2, 3]), {
-				replicate: false,
-				target: "none",
-			});
-
-			if (!result) {
-				throw new Error("Expected native transaction result");
-			}
-			expect(transactionSpy.callCount).equal(1);
-			expect(processTransactionSpy.callCount).equal(1);
-			expect(genericProcessSpy.callCount).equal(0);
-			expect(nativePersistSpy.callCount).equal(1);
-			expect(encodedCoordinatePersistSpy.callCount).equal(1);
-			expect(genericPersistSpy.callCount).equal(0);
-			expect(materializeSpy.callCount).equal(0);
-			expect(result.appendCommit.hash).to.be.a("string");
-			expect(materializeSpy.callCount).equal(0);
-			expect(result.entry.hash).equal(result.appendCommit.hash);
-			expect(materializeSpy.callCount).equal(1);
-		} finally {
-			materializeSpy.restore();
-			genericPersistSpy.restore();
-			encodedCoordinatePersistSpy.restore();
-			nativePersistSpy.restore();
-			genericProcessSpy.restore();
-			processTransactionSpy.restore();
-			transactionSpy.restore();
-		}
-	});
-
 	it("uses cached self replicator state for native prepared append planning", async () => {
 		session = await TestSession.disconnected(1, {
 			indexer: (directory) => createRustIndexer(directory),
@@ -860,13 +794,14 @@ describe("append", () => {
 		});
 		const store = await session.peers[0].open(new EventStore<string, any>(), {
 			args: {
+				...nativeMode,
 				replicate: { factor: 1 },
 				timeUntilRoleMaturity: 0,
 			},
 		});
-		const nativeState = (store.log as any)._nativeSharedLogState;
-		expect(nativeState).to.exist;
-		const nativePlanSpy = sinon.spy(nativeState, "planAppendForGid");
+		const backbone = (store.log as any)._nativeBackbone;
+		expect(backbone).to.exist;
+		const nativePlanSpy = sinon.spy(backbone, "planAppendForGid");
 		const subscribersStub = sinon
 			.stub(store.log as any, "_getTopicSubscribers")
 			.resolves([]);

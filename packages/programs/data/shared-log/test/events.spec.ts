@@ -3057,13 +3057,13 @@ describe("events", () => {
 
 	it("uses resident native owners for append full-replica candidates", async () => {
 		const { db, log } = await openDisconnectedLog(1);
-		const nativePlanner = log._nativeBackbone ?? log._nativeSharedLogState;
+		const nativePlanner = log._nativeBackbone ?? log._nativeRangePlanner;
 		expect(nativePlanner).to.exist;
 		const nativeCandidates = sinon
 			.stub(nativePlanner, "fullReplicaCandidatesFor")
 			.returns([]);
 		const indexCandidates = sinon
-			.stub(log, "getFullReplicaRepairCandidates")
+			.stub(log, "getRangeSummaries")
 			.rejects(new Error("replication index scan should not run"));
 
 		try {
@@ -3107,7 +3107,7 @@ describe("events", () => {
 			).to.equal(1);
 		}
 
-		const originalNative = log._nativeBackbone ?? log._nativeSharedLogState;
+		const originalNative = log._nativeBackbone ?? log._nativeRangePlanner;
 		expect(originalNative).to.exist;
 		await db.close();
 		const reopened = await session.peers[0].open(db, {
@@ -3115,7 +3115,7 @@ describe("events", () => {
 		});
 		const reopenedLog = reopened.log as any;
 		const nativePlanner =
-			reopenedLog._nativeBackbone ?? reopenedLog._nativeSharedLogState;
+			reopenedLog._nativeBackbone ?? reopenedLog._nativeRangePlanner;
 		expect(nativePlanner).to.exist.and.not.equal(originalNative);
 		const selfHash = session.peers[0].identity.publicKey.hashcode();
 		const hydratedCandidates = nativePlanner.fullReplicaCandidatesFor(
@@ -3133,7 +3133,7 @@ describe("events", () => {
 			"fullReplicaCandidatesFor",
 		);
 		const indexCandidates = sinon
-			.stub(reopenedLog, "getFullReplicaRepairCandidates")
+			.stub(reopenedLog, "getRangeSummaries")
 			.rejects(new Error("replication index scan should not run after reopen"));
 		try {
 			const { entry } = await reopened.add("native-append-hydrated-candidates");
@@ -3147,28 +3147,27 @@ describe("events", () => {
 		}
 	});
 
-	it("fences native append planning across its second await and reopen", async () => {
+	it("fences native append planning across its await and reopen", async () => {
 		const { db, log } = await openDisconnectedLog(1);
 		const { entry } = await db.add("native-append-planner-generation");
-		const candidatesStarted = pDefer<void>();
-		const releaseCandidates = pDefer<void>();
+		const contextStarted = pDefer<void>();
+		const releaseContext = pDefer<void>();
 		const originalBackbone = log._nativeBackbone;
 		const staleNativePlanner = {
 			planAppendForGid: sinon.stub(),
 		};
 		const canPlan = sinon.stub(log, "canPlanNativeHashGid").returns(true);
-		const context = sinon.stub(log, "createLeaderSelectionContext").resolves({
-			roleAge: 0,
-			selfHash: session.peers[0].identity.publicKey.hashcode(),
-			selfReplicating: false,
-			peerFilter: undefined,
-		});
-		const candidates = sinon
-			.stub(log, "getFullReplicaRepairCandidates")
+		const context = sinon
+			.stub(log, "createLeaderSelectionContext")
 			.callsFake(async () => {
-				candidatesStarted.resolve();
-				await releaseCandidates.promise;
-				return new Set<string>();
+				contextStarted.resolve();
+				await releaseContext.promise;
+				return {
+					roleAge: 0,
+					selfHash: session.peers[0].identity.publicKey.hashcode(),
+					selfReplicating: false,
+					peerFilter: undefined,
+				};
 			});
 		log._nativeBackbone = staleNativePlanner;
 		let restored = false;
@@ -3179,7 +3178,6 @@ describe("events", () => {
 			restored = true;
 			canPlan.restore();
 			context.restore();
-			candidates.restore();
 			if (log._nativeBackbone === staleNativePlanner) {
 				log._nativeBackbone = originalBackbone;
 			}
@@ -3187,7 +3185,7 @@ describe("events", () => {
 
 		try {
 			const planning = log.planNativeAppendEntry(entry, 1, false);
-			await candidatesStarted.promise;
+			await contextStarted.promise;
 			restoreAdmissionStubs();
 
 			log.poisonReplicationOwnership(new Error("forced ownership poison"));
@@ -3196,13 +3194,13 @@ describe("events", () => {
 				args: { replicate: false, timeUntilRoleMaturity: 0 },
 			});
 
-			releaseCandidates.resolve();
+			releaseContext.resolve();
 			await expect(planning).to.be.rejectedWith(
 				"Replication ownership lifecycle is no longer active",
 			);
 			expect(staleNativePlanner.planAppendForGid.called).to.be.false;
 		} finally {
-			releaseCandidates.resolve();
+			releaseContext.resolve();
 			restoreAdmissionStubs();
 			log._replicationRangeMutationFailure = undefined;
 		}
@@ -3311,10 +3309,8 @@ describe("events", () => {
 		const iterateStarted = pDefer<void>();
 		const releaseIterate = pDefer<void>();
 		const originalBackbone = log._nativeBackbone;
-		const originalNativeState = log._nativeSharedLogState;
 		log._nativeBackbone = undefined;
-		log._nativeSharedLogState = undefined;
-		let nativeStateRestored = false;
+		let backboneRestored = false;
 		const coordinateIndex = log.entryCoordinatesIndex;
 		const iterate = sinon.stub(coordinateIndex, "iterate").returns({
 			all: async () => {
@@ -3329,8 +3325,7 @@ describe("events", () => {
 			await iterateStarted.promise;
 			iterate.restore();
 			log._nativeBackbone = originalBackbone;
-			log._nativeSharedLogState = originalNativeState;
-			nativeStateRestored = true;
+			backboneRestored = true;
 
 			log.poisonReplicationOwnership(new Error("forced ownership poison"));
 			await db.close();
@@ -3360,10 +3355,7 @@ describe("events", () => {
 			if ((iterate as any).wrappedMethod) {
 				iterate.restore();
 			}
-			if (!nativeStateRestored) {
-				log._nativeBackbone = originalBackbone;
-				log._nativeSharedLogState = originalNativeState;
-			}
+			if (!backboneRestored) log._nativeBackbone = originalBackbone;
 			log._replicationRangeMutationFailure = undefined;
 		}
 	});

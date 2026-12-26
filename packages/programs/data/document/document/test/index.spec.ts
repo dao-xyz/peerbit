@@ -522,15 +522,6 @@ describe("index", () => {
 					store.docs as any,
 					"commitNativeDocumentAppendMany",
 				);
-				const nativeState = (store.docs.log as any)._nativeSharedLogState;
-				const nativeLocalPlanSpy = sinon.spy(
-					nativeState,
-					"planLocalAppendForGid",
-				);
-				const nativeBatchPlanSpy = sinon.spy(
-					nativeState,
-					"planAppendForGidsBatch",
-				);
 
 				try {
 					const docs = [
@@ -552,8 +543,6 @@ describe("index", () => {
 					expect(documentBatchIndexSpy.callCount).equal(1);
 					expect(documentGenericBatchIndexSpy.callCount).equal(1);
 					expect(documentIndexPutSpy.callCount).equal(0);
-					expect(nativeBatchPlanSpy.callCount).equal(1);
-					expect(nativeLocalPlanSpy.callCount).equal(0);
 					expect(appended.entries).to.have.length(3);
 					expect(
 						new Set(appended.entries.map((entry) => entry.meta.gid)).size,
@@ -607,8 +596,6 @@ describe("index", () => {
 						expect((await store.docs.get(doc.id))?.name).equal(doc.name);
 					}
 				} finally {
-					nativeBatchPlanSpy.restore();
-					nativeLocalPlanSpy.restore();
 					nativeBatchCommitSpy.restore();
 					documentIndexPutSpy.restore();
 					documentGenericBatchIndexSpy.restore();
@@ -732,42 +719,6 @@ describe("index", () => {
 				}
 			});
 
-			it("uses native shared-log planning for replicated target-none puts", async () => {
-				store = new TestStore({
-					docs: new Documents<Document>(),
-				});
-				await session.peers[0].open(store, {
-					args: {
-						replicate: { factor: 1 },
-						timeUntilRoleMaturity: 0,
-					},
-				});
-				const nativeState = (store.docs.log as any)._nativeSharedLogState;
-				expect(nativeState).to.exist;
-				const nativePlanSpy = sinon.spy(
-					nativeState,
-					"planLocalAppendForGidCompact",
-				);
-				const planEntryLeadersSpy = sinon.spy(
-					store.docs.log as any,
-					"planEntryLeaders",
-				);
-
-				try {
-					await store.docs.put(new Document({ id: uuid(), name: "native" }), {
-						unique: true,
-						replicate: false,
-						target: "none",
-					});
-
-					expect(nativePlanSpy.callCount).equal(1);
-					expect(planEntryLeadersSpy.callCount).equal(0);
-				} finally {
-					planEntryLeadersSpy.restore();
-					nativePlanSpy.restore();
-				}
-			});
-
 			it("uses commit-only local puts when coordinate persistence is deferred", async () => {
 				const rustSession = await TestSession.connected(
 					1,
@@ -849,7 +800,6 @@ describe("index", () => {
 				});
 				const sharedLog = store.docs.log as any;
 				expect(sharedLog._nativeBackbone).to.exist;
-				expect(sharedLog._nativeSharedLogState).equal(undefined);
 				expect(sharedLog._nativeRangePlanner).equal(undefined);
 				const backboneCommitSpy = sinon.spy(
 					store.docs.log.log as any,
@@ -1403,7 +1353,7 @@ describe("index", () => {
 				);
 				const genericCoordinatePersistSpy = sinon.spy(
 					sharedLog._coordinates,
-					"persistPreparedCoordinateNativeTransaction",
+					"persistPreparedCoordinate",
 				);
 				const backendIndex = store.docs.index.index as any;
 				const backboneDocumentPutSpy = sinon.spy(
@@ -1503,7 +1453,7 @@ describe("index", () => {
 				);
 				const genericCoordinatePersistSpy = sinon.spy(
 					sharedLog._coordinates,
-					"persistPreparedCoordinateNativeTransaction",
+					"persistPreparedCoordinate",
 				);
 				const backboneCoordinatePersistSpy = sinon.spy(
 					sharedLog._coordinates,
@@ -1511,7 +1461,6 @@ describe("index", () => {
 				);
 
 				try {
-					expect(sharedLog._nativeSharedLogState).equal(undefined);
 					expect(sharedLog._residentEntryCoordinatesByHash).to.be.instanceOf(
 						Map,
 					);
@@ -10247,7 +10196,7 @@ describe("index", () => {
 				const appendSpy = sinon.spy(store.docs.log, "append");
 				const nativeTransactionSpy = sinon.spy(
 					store.docs.log as any,
-					"finishPreparedPayloadNativeAppendTransaction",
+					"finishPreparedPayloadCommitOnlyAppend",
 				);
 
 				try {

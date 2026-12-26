@@ -701,7 +701,6 @@ type NativePeerbitBackboneHandle = {
 	clear: () => void;
 	clear_shared_log: () => void;
 	clear_entry_coordinates: () => void;
-	/** @internal */
 	full_replica_candidates_for: (
 		minReplicas: number,
 		selfHash: string,
@@ -2266,7 +2265,7 @@ type NativeBackboneFindLeaderOptions = {
 	includeStrictFullReplica?: boolean;
 };
 
-type NativeBackboneAppendDeliveryPlan = {
+export type NativeBackboneAppendDeliveryPlan = {
 	hasRemoteRecipients: boolean;
 	noPeerError: boolean;
 	defaultSendSilent: boolean;
@@ -2277,7 +2276,7 @@ type NativeBackboneAppendDeliveryPlan = {
 	authoritativeRecipients: string[];
 };
 
-type NativeBackboneCoordinatePlan = {
+export type NativeBackboneCoordinatePlan = {
 	hash: string;
 	hashNumber: number | bigint;
 	hashNumberString: string;
@@ -7330,7 +7329,6 @@ export class NativePeerbitBackbone {
 		this.native.clear_shared_log();
 	}
 
-	/** @internal */
 	fullReplicaCandidatesFor(
 		minReplicas: number,
 		selfHash: string,
