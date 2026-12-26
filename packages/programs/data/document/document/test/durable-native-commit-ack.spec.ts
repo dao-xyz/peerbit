@@ -3573,7 +3573,16 @@ describe("durable native commit acknowledgement", function () {
 			"partial-new-2",
 			"partial-new-3",
 		]);
-		expect(changes[0]!.removed).deep.equal([]);
+		expect(changes[0]!.removed.map((document) => document.id)).deep.equal([
+			"partial-old",
+			"partial-new-1",
+			"partial-new-2",
+		]);
+		expect(
+			(
+				await store.docs.index.iterate({}, { local: true, remote: false }).all()
+			).map((document) => document.id),
+		).deep.equal(["partial-new-3"]);
 		expect(wrapper.pendingNativeDeleteCleanup.size).to.be.greaterThan(0);
 		expect(wrapper.nativeCommitOwnerships.size).equal(0);
 
