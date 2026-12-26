@@ -20,6 +20,7 @@ const STREAM_SUITE_SPECS = [
 	"stream-before-stop.spec.js",
 	"stream-replacement.spec.js",
 	"alternate-route-disconnect.spec.js",
+	"repeated-delivery.spec.js",
 	"routes.spec.js",
 	"priority-lanes.spec.js",
 	"it-pushable.spec.js",
