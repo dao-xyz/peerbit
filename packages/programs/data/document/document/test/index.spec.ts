@@ -4219,10 +4219,8 @@ describe("index", () => {
 						store.docs.index.valueEncoding,
 						"decoder",
 					);
-					const backbone = (store.docs.log as any)._nativeBackbone as any;
-					const originalDocumentContext = backbone.documentContext;
 					const nativeContextSpy = sinon.spy(
-						backbone.native,
+						((store.docs.log as any)._nativeBackbone as any).native,
 						"document_context",
 					);
 					const nativeIndex = (store.docs.index as any).index as {
@@ -4246,23 +4244,15 @@ describe("index", () => {
 							});
 						try {
 							decoderSpy.resetHistory();
+							nativeContextSpy.resetHistory();
 							expect(await (store.docs as any).canAppend(replayEntry)).equal(
 								true,
 							);
 							expect(decoderSpy.callCount).equal(0);
 							expect(getPayloadValueSpy.callCount).equal(0);
-							expect(nativeContextSpy.callCount).greaterThan(0);
-							expect(contextLookupSpy?.callCount ?? 0).equal(0);
-							nativeContextSpy.resetHistory();
-							contextLookupSpy?.resetHistory();
-							backbone.documentContext = undefined;
-							expect(await (store.docs as any).canAppend(replayEntry)).equal(
-								false,
-							);
 							expect(nativeContextSpy.callCount).equal(0);
 							expect(contextLookupSpy?.callCount ?? 0).equal(0);
 						} finally {
-							backbone.documentContext = originalDocumentContext;
 							getPayloadValueSpy.restore();
 						}
 					} finally {
@@ -4530,12 +4520,13 @@ describe("index", () => {
 							});
 						try {
 							decoderSpy.resetHistory();
+							nativeContextSpy.resetHistory();
 							expect(await (store.docs as any).canAppend(replayEntry)).equal(
 								true,
 							);
 							expect(decoderSpy.callCount).equal(0);
 							expect(getPayloadValueSpy.callCount).equal(0);
-							expect(nativeContextSpy.callCount).greaterThan(0);
+							expect(nativeContextSpy.callCount).equal(0);
 							expect(contextLookupSpy?.callCount ?? 0).equal(0);
 						} finally {
 							getPayloadValueSpy.restore();
@@ -10792,6 +10783,28 @@ describe("index", () => {
 					const documentFetched = await store.docs.index.get(doc.id);
 					expect(documentFetched.name).to.eq("Goodbye");
 				});
+
+				for (const strictHistory of [false, true]) {
+					it(`${strictHistory ? "looks" : "does not look"} up the existing document when ${strictHistory ? "enabled" : "disabled"}`, async () => {
+						store = new TestStore({
+							docs: new Documents<Document>(),
+						});
+						await session.peers[0].open(store, {
+							args: {
+								replicate: 1,
+								strictHistory,
+							},
+						});
+						const lookups = sinon.spy(
+							store.docs as any,
+							"getLocalIndexedContext",
+						);
+						await store.docs.put(new Document({ id: uuid(), name: "Hello" }), {
+							unique: true,
+						});
+						expect(lookups.callCount).to.equal(strictHistory ? 1 : 0);
+					});
+				}
 			});
 		});
 

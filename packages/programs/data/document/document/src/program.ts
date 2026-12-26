@@ -3197,7 +3197,7 @@ export class Documents<
 
 				const key = indexerTypes.toId(keyValue);
 
-				if (this.immutable && !this.isNativeMode()) {
+				if (this.immutable) {
 					const responses = await this.index.getDetailed(key, {
 						resolve: false,
 						local: true,
@@ -3218,57 +3218,18 @@ export class Documents<
 							}
 						}
 					}
-					return this.acceptPutOperation(
-						putOperation,
-						decodedDocumentForCanPerform,
-						hasDecodedDocumentForCanPerform,
-					);
-				}
-
-				const existingDocument = this.isNativeMode()
-					? this.hasNativeDocumentContextLookup()
-						? this.getNativeIndexedContext(key)
-						: undefined
-					: await this.getLocalIndexedContext(key);
-				if (this.isNativeMode() && !this.hasNativeDocumentContextLookup()) {
-					return false;
-				}
-				const existingContext = this.getExistingContext(existingDocument);
-				if (existingContext && existingContext.head !== entry.hash) {
-					// This can happen if we reset the operation log without resetting the index, for example during recover.
-					if (this.immutable) {
-						// key already exist but pick the oldest entry
-						// this is because we can not overwrite same id if immutable
-						if (existingContext.created < entry.meta.clock.timestamp.wallTime) {
+				} else if (this.strictHistory) {
+					const existingHead = this.getExistingContext(
+						await this.getLocalIndexedContext(key),
+					)?.head;
+					// The head can be this entry if we reset the operation log without resetting the index, for example during recover.
+					if (existingHead && existingHead !== entry.hash) {
+						// make sure that the next pointer exist and points to the existing documents
+						if (entry.meta.next.length !== 1) {
 							return false;
 						}
-
-						if (entry.meta.next.length > 0) {
-							return false; // can not append to immutable document
-						}
-
-						return this.acceptPutOperation(
-							putOperation,
-							decodedDocumentForCanPerform,
-							hasDecodedDocumentForCanPerform,
-						);
-					} else {
-						if (this.strictHistory) {
-							// make sure that the next pointer exist and points to the existing documents
-							if (entry.meta.next.length !== 1) {
-								return false;
-							}
-							if (entry.meta.next[0] === existingContext.head) {
-								return this.acceptPutOperation(
-									putOperation,
-									decodedDocumentForCanPerform,
-									hasDecodedDocumentForCanPerform,
-								);
-							}
-
-							const prevEntry = await this.log.log.entryIndex.get(
-								existingContext.head,
-							);
+						if (entry.meta.next[0] !== existingHead) {
+							const prevEntry = await this.log.log.entryIndex.get(existingHead);
 							if (!prevEntry) {
 								logger.error(
 									"Failed to find previous entry for document edit: " +
@@ -3276,25 +3237,11 @@ export class Documents<
 								);
 								return false;
 							}
-							const referenceHistoryCorrectly =
-								await pointsToHistory(prevEntry);
-							return referenceHistoryCorrectly
-								? this.acceptPutOperation(
-										putOperation,
-										decodedDocumentForCanPerform,
-										hasDecodedDocumentForCanPerform,
-									)
-								: false;
-						} else {
-							return this.acceptPutOperation(
-								putOperation,
-								decodedDocumentForCanPerform,
-								hasDecodedDocumentForCanPerform,
-							);
+							if (!(await pointsToHistory(prevEntry))) {
+								return false;
+							}
 						}
 					}
-				} else {
-					// Keep existing behavior: next pointers may express document dependencies.
 				}
 				return this.acceptPutOperation(
 					putOperation,
