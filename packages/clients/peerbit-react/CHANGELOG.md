@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.81
+
+### Patch Changes
+
+- Updated dependencies [[`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555)]:
+  - @peerbit/indexer-interface@4.0.0
+  - peerbit@5.4.17
+  - @peerbit/program@6.0.74
+  - @peerbit/canonical-client@1.1.77
+  - @peerbit/program-react@0.4.78
+
 ## 1.1.80
 
 ### Patch Changes

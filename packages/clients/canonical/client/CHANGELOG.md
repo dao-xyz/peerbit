@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.77
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @peerbit/program@6.0.74
+
 ## 1.1.76
 
 ### Patch Changes

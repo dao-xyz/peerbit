@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.143
+
+### Patch Changes
+
+- Updated dependencies [[`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`5c035eb`](https://github.com/dao-xyz/peerbit/commit/5c035ebb836163d22a4e4fffdc0039f564165cfd), [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2), [`0cb1444`](https://github.com/dao-xyz/peerbit/commit/0cb1444ed3215567daabc5831b0954a0e48a75e7), [`12082e7`](https://github.com/dao-xyz/peerbit/commit/12082e789039d17e06bfc386044645c83820f455), [`c630aa8`](https://github.com/dao-xyz/peerbit/commit/c630aa890b8ecedbce7672341bd688a68196a127), [`e753a67`](https://github.com/dao-xyz/peerbit/commit/e753a67b17f76114651bc0bfb535c1dd5c274d97), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555), [`5cc0db0`](https://github.com/dao-xyz/peerbit/commit/5cc0db0407e0894f48b63e653aef9c4867cb2b16), [`7394379`](https://github.com/dao-xyz/peerbit/commit/7394379fa2c5cb797aa4d52ad4a41aae0c52d3fe)]:
+  - @peerbit/document@16.0.0
+  - @peerbit/indexer-interface@4.0.0
+  - @peerbit/document-interface@3.2.92
+  - @peerbit/shared-log-proxy@2.0.136
+  - @peerbit/program@6.0.74
+  - @peerbit/canonical-host@1.0.97
+  - @peerbit/canonical-client@1.1.77
+
 ## 2.0.142
 
 ### Patch Changes

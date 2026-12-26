@@ -1,5 +1,16 @@
 # Changelog
 
+## 5.4.18
+
+### Patch Changes
+
+- [#1586](https://github.com/dao-xyz/peerbit/pull/1586) [`3c9310a`](https://github.com/dao-xyz/peerbit/commit/3c9310ab219fed9bda0f19988f23ff13ec2a90d2) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep pending persisted-receipt readiness confirmations alive across unchanged replication snapshots. Batch one-shot provider announcements on negotiated fanout streams, with individual announcements for older trackers.
+
+- [#1572](https://github.com/dao-xyz/peerbit/pull/1572) [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Recover a live topic root after a relay reconnects by checking for a fresh signed reply before joining the shard. This avoids waiting for the next lease renewal when peers disagree on the root.
+
+- Updated dependencies [[`d4b12d0`](https://github.com/dao-xyz/peerbit/commit/d4b12d0cd045973063236360f645de9d03599b8f), [`7e5463d`](https://github.com/dao-xyz/peerbit/commit/7e5463d4377a218b40de69a869e7000c15563d0f)]:
+  - @peerbit/stream@5.2.8
+
 ## 5.4.17
 
 ### Patch Changes

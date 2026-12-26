@@ -1,5 +1,68 @@
 # Changelog
 
+## 16.0.0
+
+### Major Changes
+
+- [#1622](https://github.com/dao-xyz/peerbit/pull/1622) [`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Look up and write the documents of a received message together, with one query and one transaction. A new device syncs 21,000 entries in 4.3 instead of 5.0 seconds with the default engine.
+  - When two versions of a document were written without knowing of each other, a device that got both in one message, or at the same time, could show the older one and never corrected that. Changes to one document are now applied one after another, and the newest version wins.
+  - A document that can not be transformed or stored does not keep the others of a message out of the index.
+  - Every index has `getMany(ids, options?)`, which reads several rows by id. It replaces `withOrderedWriteSession`, which only the SQLite index had.
+  - `putBatch` of the SQLite index writes all rows or none. Before, it committed every 64 rows.
+  - `DocumentIndex.putManyWithContext` returns an outcome for each document. `DocumentIndex.put` is gone, use `putWithContext`.
+
+- [#1624](https://github.com/dao-xyz/peerbit/pull/1624) [`e753a67`](https://github.com/dao-xyz/peerbit/commit/e753a67b17f76114651bc0bfb535c1dd5c274d97) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Remove a document only together with the entry that it shows.
+
+  When an entry left the log, because of `trim` or `log.remove`, the document store loaded the entry, took the id from its content and deleted the document with that id. That was wrong in several cases, which are fixed:
+  - A document disappeared when an old version of it was trimmed or removed, although a newer version was still in the log.
+  - A document that was deleted and put again disappeared when the old delete was trimmed.
+  - `del` failed when it made the log drop entries that were too old, because they could not be loaded any more.
+  - In native mode documents stayed behind when a delete pushed their entries out of the log, and with a change listener also when a batch did.
+
+  Now the store deletes the rows that show one of the removed entries, and never loads those entries. The lookups that the old way needed are gone from `DocumentIndex` (`del`, `delMany`, `delManyMaybe` and the ones that find a key or a document by head) and from the Rust index (`getByContextHeadBatch`, `getIdByContextHead`).
+
+- [#1620](https://github.com/dao-xyz/peerbit/pull/1620) [`5cc0db0`](https://github.com/dao-xyz/peerbit/commit/5cc0db0407e0894f48b63e653aef9c4867cb2b16) Thanks [@peerbit-org](https://github.com/peerbit-org)! - The synchronizers `SimpleSyncronizer` and `RatelessIBLTSynchronizer` are gone. Nothing has used them since peers are offered the entries they lack.
+
+  A device no longer keeps a list of every entry that each of its peers has. After 105,020 entries were synced, that frees about 110 MB on both sides.
+  - These options are gone: `syncronizer`, also in `setup`, and `sync.priority`, `sync.maxSimpleEntries`, `sync.maxRatelessReceiveRangeEntries`, `sync.maxSimpleHashesPerMessage`, `sync.maxSimpleCoordinatesPerMessage`, `sync.maxConvergentTrackedHashes` and `sync.repairSweepTargetBufferSize`.
+  - `log.syncronizer` and the types of its interface are gone.
+  - The Rust planner and the native backbone no longer mirror which peers know an entry or a gid, and no longer plan repairs. `planRequestPruneAllConfirmed` takes no peer and returns the gids or undefined.
+
+### Minor Changes
+
+- [#1589](https://github.com/dao-xyz/peerbit/pull/1589) [`c630aa8`](https://github.com/dao-xyz/peerbit/commit/c630aa890b8ecedbce7672341bd688a68196a127) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Add a receiver-local `batchIndependentPuts` option for Documents in auto mode with persistent native storage. Distinct signed PUT roots in plain exchange frames can share durable writes. Enable it only when authorization and projection do not need to observe earlier entries in the same frame and a grouped change event is acceptable. The default remains off.
+
+### Patch Changes
+
+- [#1600](https://github.com/dao-xyz/peerbit/pull/1600) [`5c035eb`](https://github.com/dao-xyz/peerbit/commit/5c035ebb836163d22a4e4fffdc0039f564165cfd) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Coalesce small standalone persisted appends to raw peers that opt into independent PUT grouping. Check signed roots on the receiver, isolate admission decisions and keep confirmations and repairs per hash. Avoid redundant subscriber discovery for native persisted appends when a complete zero-maturity replica plan is available.
+
+- [#1574](https://github.com/dao-xyz/peerbit/pull/1574) [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep log counts and heads consistent when a single index write fails and its outcome can be verified. Preserve the committed hash for a one-item batch. Check the indexed head before returning a cached document so a rejected update cannot replace the last readable value.
+
+- [#1627](https://github.com/dao-xyz/peerbit/pull/1627) [`0cb1444`](https://github.com/dao-xyz/peerbit/commit/0cb1444ed3215567daabc5831b0954a0e48a75e7) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Stop remembering which peers already have which entries. When ranges change, entries are offered to the peers that lead them, and those answer which ones they lack. When every replicator covers everything, a peer that joins or leaves moves no entry, so the rows are no longer read to find that out. `addPeersToGidPeerHistory` and the `clearCache` option of `rebalanceAll` are gone, and so are the engine functions that reported the graph ids of trimmed entries.
+
+- [#1617](https://github.com/dao-xyz/peerbit/pull/1617) [`12082e7`](https://github.com/dao-xyz/peerbit/commit/12082e789039d17e06bfc386044645c83820f455) Thanks [@peerbit-org](https://github.com/peerbit-org)! - There is one way to bring a peer up to date: offer entries to it, send those it lacks, and offer them again unless it confirms them. When a peer connects or starts to replicate, both sides first compare the sums of small groups of entries, and only groups that differ are offered. This replaces the warmup and repair after a join, the inventory recovery after a reconnect and the timed repeats, including the changes to them that other notes of this release describe.
+  - Entries are sent once. Before, a new device received most entries two or three times, and a device that came back received all entries again although it already had them.
+  - All devices that share a log need this version, because older ones do not answer offers.
+  - The first open of an existing store writes the placement of all entries again, about 17 seconds for 100,000 entries. Stores that an older version wrote with the native Rust engine can not be opened.
+  - A device that restarts counts as a replicator from the start, so entries that arrive while it opens are kept.
+  - Entries outside the ranges of all devices move to another device when its range becomes the closest one. Before, some stayed behind.
+  - Document stores with `mode: "native"` send their writes to the other replicas. Before, writes only spread during the first seconds after a device joined.
+  - In document stores, a device with a strict range is no longer sent every write, only those in its range.
+
+- [#1619](https://github.com/dao-xyz/peerbit/pull/1619) [`7394379`](https://github.com/dao-xyz/peerbit/commit/7394379fa2c5cb797aa4d52ad4a41aae0c52d3fe) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Look up the existing version of a received document only when `strictHistory` is enabled, which is the only case that uses it. For other stores this saves one index query for each document, on every device that receives it.
+
+- Updated dependencies [[`80b997b`](https://github.com/dao-xyz/peerbit/commit/80b997b44c8f74c9f71724512632e89d4e6bf50c), [`afa38a1`](https://github.com/dao-xyz/peerbit/commit/afa38a1050d7d33d27e4825ba78f0d028e8192ec), [`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`2083d92`](https://github.com/dao-xyz/peerbit/commit/2083d9237a14b8781025929d0ee0d90f86cb4282), [`229d46e`](https://github.com/dao-xyz/peerbit/commit/229d46ec3112140acefa370f7c25d8643bfb1b6e), [`b369193`](https://github.com/dao-xyz/peerbit/commit/b3691934770ea1c3826644135dd5094fecea2ee5), [`5c035eb`](https://github.com/dao-xyz/peerbit/commit/5c035ebb836163d22a4e4fffdc0039f564165cfd), [`f034b20`](https://github.com/dao-xyz/peerbit/commit/f034b2056a0018ab3d2269459453692d91af974e), [`606dba2`](https://github.com/dao-xyz/peerbit/commit/606dba2bbc1c3721aac3beaa5720b68409e6c372), [`e863562`](https://github.com/dao-xyz/peerbit/commit/e8635620a956388f8f0aa3db6eb917b21d6d9996), [`01306eb`](https://github.com/dao-xyz/peerbit/commit/01306eb9bf77e371eaad47ace34b28a5f866f0c6), [`9eb6bb2`](https://github.com/dao-xyz/peerbit/commit/9eb6bb2d1d75fb2d91e275f940ddfed45b9addd3), [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2), [`e868636`](https://github.com/dao-xyz/peerbit/commit/e868636ecd9ba9d392a7dbbf9981e094bfdfee6b), [`377bb7b`](https://github.com/dao-xyz/peerbit/commit/377bb7b1051b08813ecfd40ceabb45dfa82849d5), [`005685e`](https://github.com/dao-xyz/peerbit/commit/005685eacb4758ae7cf7ad656d1170230699ad13), [`c2bbde9`](https://github.com/dao-xyz/peerbit/commit/c2bbde99c2227da11c8da13dad643505968b98bf), [`691538c`](https://github.com/dao-xyz/peerbit/commit/691538cc2a3fe4affb1d4fd81ffddf6e86ef39d9), [`0cb1444`](https://github.com/dao-xyz/peerbit/commit/0cb1444ed3215567daabc5831b0954a0e48a75e7), [`afa38a1`](https://github.com/dao-xyz/peerbit/commit/afa38a1050d7d33d27e4825ba78f0d028e8192ec), [`12082e7`](https://github.com/dao-xyz/peerbit/commit/12082e789039d17e06bfc386044645c83820f455), [`00f20eb`](https://github.com/dao-xyz/peerbit/commit/00f20eba57dd9bd5dfd6eea638ba031d457bf87d), [`5d3291c`](https://github.com/dao-xyz/peerbit/commit/5d3291c2b581c79d03ae909d872931466e0f8210), [`008abad`](https://github.com/dao-xyz/peerbit/commit/008abad2aa2d43d095f4e9455814a05f09f04f78), [`c630aa8`](https://github.com/dao-xyz/peerbit/commit/c630aa890b8ecedbce7672341bd688a68196a127), [`a48b088`](https://github.com/dao-xyz/peerbit/commit/a48b0883722f2f45c55641d65b12d3fead8cc7fd), [`acfe4ad`](https://github.com/dao-xyz/peerbit/commit/acfe4ad2f90014e754a4c1473f6cd815c0f1e8a4), [`8ac0265`](https://github.com/dao-xyz/peerbit/commit/8ac02659d96d3d5faa13bd36440991f4d536403c), [`3c9310a`](https://github.com/dao-xyz/peerbit/commit/3c9310ab219fed9bda0f19988f23ff13ec2a90d2), [`5b8e521`](https://github.com/dao-xyz/peerbit/commit/5b8e5218c337bc417f539ff980bb5b994efb18ca), [`8950a4c`](https://github.com/dao-xyz/peerbit/commit/8950a4cf906f79df8af26385a03d7024dda8ec18), [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58), [`932760d`](https://github.com/dao-xyz/peerbit/commit/932760d7cbbb320d80625f5c5411c23a61e0bb9a), [`e753a67`](https://github.com/dao-xyz/peerbit/commit/e753a67b17f76114651bc0bfb535c1dd5c274d97), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555), [`5cc0db0`](https://github.com/dao-xyz/peerbit/commit/5cc0db0407e0894f48b63e653aef9c4867cb2b16), [`8bf6e18`](https://github.com/dao-xyz/peerbit/commit/8bf6e1857251d6ce1b04e7d005b5ce8a79894a76), [`11cf9b3`](https://github.com/dao-xyz/peerbit/commit/11cf9b34e9abef283a78e64751a203d9f667ba36), [`42fe464`](https://github.com/dao-xyz/peerbit/commit/42fe4642d4cafbeea93e72491e4dd997044fdbc4), [`51c5ab6`](https://github.com/dao-xyz/peerbit/commit/51c5ab694f6827771a13dab53b58e112498185bd), [`a0e54b8`](https://github.com/dao-xyz/peerbit/commit/a0e54b85451fcd7a063f1f7153e106a430326a74), [`1121f51`](https://github.com/dao-xyz/peerbit/commit/1121f51c8310995e14fd5502cd3d9b845f2823b3), [`bbe75c6`](https://github.com/dao-xyz/peerbit/commit/bbe75c63fc0dde267b223e153d93b9b755a2805e), [`a0e54b8`](https://github.com/dao-xyz/peerbit/commit/a0e54b85451fcd7a063f1f7153e106a430326a74), [`0910a6b`](https://github.com/dao-xyz/peerbit/commit/0910a6b9e020f744e966e6dd41246d27f102dcff), [`f770593`](https://github.com/dao-xyz/peerbit/commit/f77059327a8a8f76b5464b6a1f0e1826e170363a), [`049ca95`](https://github.com/dao-xyz/peerbit/commit/049ca958a26db31f0d68738222478bd683a2cd44)]:
+  - @peerbit/log@6.2.48
+  - @peerbit/shared-log@17.0.0
+  - @peerbit/indexer-cache@0.4.0
+  - @peerbit/indexer-interface@4.0.0
+  - @peerbit/indexer-simple@2.0.0
+  - @peerbit/indexer-sqlite3@4.0.0
+  - @peerbit/pubsub@5.4.18
+  - @peerbit/document-interface@3.2.92
+  - @peerbit/program@6.0.74
+  - @peerbit/rpc@6.2.10
+
 ## 15.1.21
 
 ### Patch Changes

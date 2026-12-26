@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.2.8
+
+### Patch Changes
+
+- [#1618](https://github.com/dao-xyz/peerbit/pull/1618) [`d4b12d0`](https://github.com/dao-xyz/peerbit/commit/d4b12d0cd045973063236360f645de9d03599b8f) Thanks [@peerbit-org](https://github.com/peerbit-org)! - When a new stream to a peer opens, repeat the messages that this peer has not acknowledged yet. Before, a message that was sent before that stream existed could be lost, and its sender waited 10 seconds before it tried again.
+
+- [#1581](https://github.com/dao-xyz/peerbit/pull/1581) [`7e5463d`](https://github.com/dao-xyz/peerbit/commit/7e5463d4377a218b40de69a869e7000c15563d0f) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Track active outbound queue bytes incrementally so fanout admission no longer scans every peer for every recipient. Recheck node capacity after waiting for a peer, release cancelled or closed writes, and reject payloads that cannot fit even an empty queue at their priority.
+
 ## 5.2.7
 
 ### Patch Changes

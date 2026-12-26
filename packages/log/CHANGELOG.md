@@ -1,5 +1,48 @@
 # Changelog
 
+## 6.2.48
+
+### Patch Changes
+
+- [#1575](https://github.com/dao-xyz/peerbit/pull/1575) [`80b997b`](https://github.com/dao-xyz/peerbit/commit/80b997b44c8f74c9f71724512632e89d4e6bf50c) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep recursive deletion within the indexed log. A delayed CUT or stale removal request can no longer delete an ancestor through an entry that has left the log.
+
+- [#1588](https://github.com/dao-xyz/peerbit/pull/1588) [`229d46e`](https://github.com/dao-xyz/peerbit/commit/229d46ec3112140acefa370f7c25d8643bfb1b6e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Apply linked appends in causal order when program admission depends on earlier commits, and avoid retaining obsolete heads when a batch arrives newest first. This keeps replicated document overwrites and their indexes consistent after restart.
+
+- [#1604](https://github.com/dao-xyz/peerbit/pull/1604) [`b369193`](https://github.com/dao-xyz/peerbit/commit/b3691934770ea1c3826644135dd5094fecea2ee5) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Reduce CPU spent rechecking independent root entries after admission callbacks while still comparing the entire stored entry against its snapshot.
+
+- [#1600](https://github.com/dao-xyz/peerbit/pull/1600) [`5c035eb`](https://github.com/dao-xyz/peerbit/commit/5c035ebb836163d22a4e4fffdc0039f564165cfd) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Coalesce small standalone persisted appends to raw peers that opt into independent PUT grouping. Check signed roots on the receiver, isolate admission decisions and keep confirmations and repairs per hash. Avoid redundant subscriber discovery for native persisted appends when a complete zero-maturity replica plan is available.
+
+- [#1577](https://github.com/dao-xyz/peerbit/pull/1577) [`f034b20`](https://github.com/dao-xyz/peerbit/commit/f034b2056a0018ab3d2269459453692d91af974e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Count plaintext payload bytes consistently on append, ordinary replay and prepared replication when trimming by byte length. Newly indexed entries exclude the five-byte V0 payload wrapper. Existing index rows retain their stored sizes until rebuilt. Encrypted payload sizes are unchanged.
+
+- [#1598](https://github.com/dao-xyz/peerbit/pull/1598) [`606dba2`](https://github.com/dao-xyz/peerbit/commit/606dba2bbc1c3721aac3beaa5720b68409e6c372) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Allow non-durable inventory probes to confirm entries while unrelated joins and native append coordinate writes are in progress. Overlapping pages and new mutations still invalidate the probe.
+
+- [#1574](https://github.com/dao-xyz/peerbit/pull/1574) [`206d961`](https://github.com/dao-xyz/peerbit/commit/206d961d69b6c6877d5663d964c1ad48aa662af2) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep log counts and heads consistent when a single index write fails and its outcome can be verified. Preserve the committed hash for a one-item batch. Check the indexed head before returning a cached document so a rejected update cannot replace the last readable value.
+
+- [#1594](https://github.com/dao-xyz/peerbit/pull/1594) [`005685e`](https://github.com/dao-xyz/peerbit/commit/005685eacb4758ae7cf7ad656d1170230699ad13) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Reduce receiver work for join repair and reconnect inventory by checking pending or indexed hash membership without loading full entry and replication metadata.
+
+- [#1627](https://github.com/dao-xyz/peerbit/pull/1627) [`0cb1444`](https://github.com/dao-xyz/peerbit/commit/0cb1444ed3215567daabc5831b0954a0e48a75e7) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Stop remembering which peers already have which entries. When ranges change, entries are offered to the peers that lead them, and those answer which ones they lack. When every replicator covers everything, a peer that joins or leaves moves no entry, so the rows are no longer read to find that out. `addPeersToGidPeerHistory` and the `clearCache` option of `rebalanceAll` are gone, and so are the engine functions that reported the graph ids of trimmed entries.
+
+- [#1617](https://github.com/dao-xyz/peerbit/pull/1617) [`12082e7`](https://github.com/dao-xyz/peerbit/commit/12082e789039d17e06bfc386044645c83820f455) Thanks [@peerbit-org](https://github.com/peerbit-org)! - There is one way to bring a peer up to date: offer entries to it, send those it lacks, and offer them again unless it confirms them. When a peer connects or starts to replicate, both sides first compare the sums of small groups of entries, and only groups that differ are offered. This replaces the warmup and repair after a join, the inventory recovery after a reconnect and the timed repeats, including the changes to them that other notes of this release describe.
+  - Entries are sent once. Before, a new device received most entries two or three times, and a device that came back received all entries again although it already had them.
+  - All devices that share a log need this version, because older ones do not answer offers.
+  - The first open of an existing store writes the placement of all entries again, about 17 seconds for 100,000 entries. Stores that an older version wrote with the native Rust engine can not be opened.
+  - A device that restarts counts as a replicator from the start, so entries that arrive while it opens are kept.
+  - Entries outside the ranges of all devices move to another device when its range becomes the closest one. Before, some stayed behind.
+  - Document stores with `mode: "native"` send their writes to the other replicas. Before, writes only spread during the first seconds after a device joined.
+  - In document stores, a device with a strict range is no longer sent every write, only those in its range.
+
+- [#1589](https://github.com/dao-xyz/peerbit/pull/1589) [`c630aa8`](https://github.com/dao-xyz/peerbit/commit/c630aa890b8ecedbce7672341bd688a68196a127) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Add a receiver-local `batchIndependentPuts` option for Documents in auto mode with persistent native storage. Distinct signed PUT roots in plain exchange frames can share durable writes. Enable it only when authorization and projection do not need to observe earlier entries in the same frame and a grouped change event is acceptable. The default remains off.
+
+- [#1585](https://github.com/dao-xyz/peerbit/pull/1585) [`0910a6b`](https://github.com/dao-xyz/peerbit/commit/0910a6b9e020f744e966e6dd41246d27f102dcff) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Stream large appendMany histories in bounded batches to current leaders. Avoid redundant parent fetches while a batch is arriving, prefer the active sending author on a missing-parent read, and keep only current head coordinates during overlapping receives.
+
+- Updated dependencies [[`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`01306eb`](https://github.com/dao-xyz/peerbit/commit/01306eb9bf77e371eaad47ace34b28a5f866f0c6), [`a1ef410`](https://github.com/dao-xyz/peerbit/commit/a1ef41059d9912e4aecf2a1f8a62493e40eda00f), [`be81710`](https://github.com/dao-xyz/peerbit/commit/be81710f66e8fd21d661514505971c10c41ba915), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555), [`a0e54b8`](https://github.com/dao-xyz/peerbit/commit/a0e54b85451fcd7a063f1f7153e106a430326a74), [`1121f51`](https://github.com/dao-xyz/peerbit/commit/1121f51c8310995e14fd5502cd3d9b845f2823b3), [`bbe75c6`](https://github.com/dao-xyz/peerbit/commit/bbe75c63fc0dde267b223e153d93b9b755a2805e), [`a0e54b8`](https://github.com/dao-xyz/peerbit/commit/a0e54b85451fcd7a063f1f7153e106a430326a74)]:
+  - @peerbit/indexer-interface@4.0.0
+  - @peerbit/indexer-simple@2.0.0
+  - @peerbit/indexer-sqlite3@4.0.0
+  - @peerbit/any-store@2.2.22
+  - @peerbit/blocks@4.3.9
+  - @peerbit/keychain@1.2.22
+
 ## 6.2.47
 
 ### Patch Changes
