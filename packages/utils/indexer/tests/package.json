@@ -1,6 +1,6 @@
 {
 	"name": "@peerbit/indexer-tests",
-	"version": "3.0.17",
+	"version": "4.0.0",
 	"description": "Tests document store index engines",
 	"repository": {
 		"type": "git",

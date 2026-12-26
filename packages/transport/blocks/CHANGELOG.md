@@ -1,5 +1,15 @@
 # Changelog
 
+## 4.3.9
+
+### Patch Changes
+
+- [#1579](https://github.com/dao-xyz/peerbit/pull/1579) [`be81710`](https://github.com/dao-xyz/peerbit/commit/be81710f66e8fd21d661514505971c10c41ba915) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Share lookup, provider discovery and optional replication for repeated CIDs in a remote getMany batch. Preserve input order and return independent bytes for repeated hits.
+
+- Updated dependencies [[`a1ef410`](https://github.com/dao-xyz/peerbit/commit/a1ef41059d9912e4aecf2a1f8a62493e40eda00f), [`d4b12d0`](https://github.com/dao-xyz/peerbit/commit/d4b12d0cd045973063236360f645de9d03599b8f), [`7e5463d`](https://github.com/dao-xyz/peerbit/commit/7e5463d4377a218b40de69a869e7000c15563d0f)]:
+  - @peerbit/any-store@2.2.22
+  - @peerbit/stream@5.2.8
+
 ## 4.3.8
 
 ### Patch Changes

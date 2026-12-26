@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.97
+
+### Patch Changes
+
+- Updated dependencies []:
+  - peerbit@5.4.17
+
 ## 1.0.96
 
 ### Patch Changes

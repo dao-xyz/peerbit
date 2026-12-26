@@ -1,5 +1,15 @@
 # Changelog
 
+## 6.0.74
+
+### Patch Changes
+
+- Updated dependencies [[`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`3c9310a`](https://github.com/dao-xyz/peerbit/commit/3c9310ab219fed9bda0f19988f23ff13ec2a90d2), [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58), [`be81710`](https://github.com/dao-xyz/peerbit/commit/be81710f66e8fd21d661514505971c10c41ba915), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555)]:
+  - @peerbit/indexer-interface@4.0.0
+  - @peerbit/pubsub@5.4.18
+  - @peerbit/blocks@4.3.9
+  - @peerbit/keychain@1.2.22
+
 ## 6.0.73
 
 ### Patch Changes

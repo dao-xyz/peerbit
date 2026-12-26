@@ -1,5 +1,13 @@
 # Changelog
 
+## 6.2.10
+
+### Patch Changes
+
+- Updated dependencies [[`3c9310a`](https://github.com/dao-xyz/peerbit/commit/3c9310ab219fed9bda0f19988f23ff13ec2a90d2), [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58)]:
+  - @peerbit/pubsub@5.4.18
+  - @peerbit/program@6.0.74
+
 ## 6.2.9
 
 ### Patch Changes
