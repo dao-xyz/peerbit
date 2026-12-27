@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	NativeBackboneBufferedCoordinatePersistenceStore,
+	NativeBackboneNodeCoordinatePersistence,
 	NativeBackboneNodeCoordinatePersistenceStore,
 } from "../src/index.js";
 
@@ -195,6 +196,73 @@ describe("Node coordinate persistence sync access", () => {
 			await store.remove(name);
 			await append();
 			await serial();
+		});
+	}
+
+	it("orders a manual buffer drain before close and refuses late drains", async () => {
+		const gate = Promise.withResolvers<void>();
+		let syncs = 0;
+		const persistence = new NativeBackboneNodeCoordinatePersistence(directory, {
+			writeBufferMaxBytes: 1024,
+			fs: {
+				...fs,
+				open: async () => ({
+					write: async (bytes) => ({ bytesWritten: bytes.byteLength }),
+					sync: async () => {
+						if (++syncs === 1) await gate.promise;
+					},
+					close: async () => {},
+				}),
+			},
+		});
+		const drain = persistence.flushJournalWriteBuffer();
+		const close = persistence.close();
+		const late = persistence.flushJournalWriteBuffer().catch((error) => error);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		const started = syncs;
+		gate.resolve();
+		await Promise.all([drain, close]);
+		expect(started).to.equal(1);
+		expect(String(await late)).to.contain("while closing");
+	});
+
+	for (const failing of ["sync", "close"] as const) {
+		it(`drains all WAL handles before reporting a ${failing} failure`, async () => {
+			const gate = Promise.withResolvers<void>();
+			const failure = new Error(failing);
+			const started: string[] = [];
+			store = new NativeBackboneNodeCoordinatePersistenceStore(directory, {
+				...fs,
+				open: async (path) => {
+					const step = async (operation: string) => {
+						if (operation !== failing || path === directory) return;
+						started.push(path);
+						if (started.length === 1) throw failure;
+						await gate.promise;
+					};
+					return {
+						write: async (bytes) => ({ bytesWritten: bytes.byteLength }),
+						sync: () => step("sync"),
+						close: () => step("close"),
+					};
+				},
+			});
+			await store.append("coordinates.wal", new Uint8Array([1]));
+			await store.append("documents.wal", new Uint8Array([2]));
+			let settled = false;
+			const result = (
+				failing === "sync" ? store.durableBarrier!() : store.close()
+			)
+				.catch((error) => error)
+				.finally(() => {
+					settled = true;
+				});
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			const early = settled;
+			gate.resolve();
+			expect(await result).to.equal(failure);
+			expect(started).to.have.length(2);
+			expect(early).to.equal(false);
 		});
 	}
 
