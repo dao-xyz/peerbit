@@ -9244,6 +9244,13 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 const nodeCoordinateStoreFlush =
 	NativeBackboneNodeCoordinatePersistenceStore.prototype.flush;
 
+// A threshold drain can fail after writing. Both the buffer and the
+// persistence queue must reject subsequent work, including queued hydrate.
+const bufferedAppendFailures = new WeakMap<
+	NativeBackboneCoordinatePersistenceStore,
+	{ reason: unknown }
+>();
+
 export class NativeBackboneBufferedCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
@@ -9371,6 +9378,8 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 	}
 
 	async append(name: string, bytes: Uint8Array): Promise<void> {
+		const failed = bufferedAppendFailures.get(this);
+		if (failed) throw failed.reason;
 		// Ownership of `bytes` is handed over by the persistence store
 		// contract, so the chunk is buffered without a defensive copy.
 		this.buffer(name).push(bytes);
@@ -9379,7 +9388,14 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 			this.options.maxBufferedBytes != null &&
 			this.bufferedBytes >= this.options.maxBufferedBytes
 		) {
-			await this.flush();
+			try {
+				await this.flush();
+			} catch (reason) {
+				// A threshold flush can fail *after* the inner append succeeded.
+				// Never append a retry behind an indeterminate prefix or header.
+				bufferedAppendFailures.set(this, { reason });
+				throw reason;
+			}
 		}
 	}
 
@@ -9690,6 +9706,8 @@ export class NativeBackboneCoordinatePersistence {
 		if (this.persistenceFailure !== undefined) {
 			throw this.persistenceFailure;
 		}
+		const failed = bufferedAppendFailures.get(this.store);
+		if (failed) throw failed.reason;
 	}
 
 	private resetJournalTracking(): void {
@@ -9869,6 +9887,8 @@ export class NativeBackboneCoordinatePersistence {
 		this.persistenceLifecycle = "hydrating";
 		return this.enqueuePersistence(async () => {
 			try {
+				// A barrier ahead of this queued hydrate may have failed since admission.
+				this.assertPersistenceHealthy();
 				this.assertHydrating();
 				await this.resumeDropInternal("hydrating");
 				this.assertHydrating();
@@ -10267,21 +10287,25 @@ export class NativeBackboneCoordinatePersistence {
 	}
 
 	private enqueuePersistence<T>(fn: () => Promise<T>): Promise<T> {
-		// Runs `fn` immediately when no other persistence operation is in
-		// flight so the common uncontended flush starts synchronously; queued
-		// operations still run strictly one at a time, in order.
-		const next = this.persistenceQueue ? this.persistenceQueue.then(fn) : fn();
-		const tail: Promise<void> = next.then(
-			() => undefined,
-			() => undefined,
-		);
+		// Reserve before calling into a store: even the first synchronous
+		// append may enqueue a suffix. Only yield if a prior cut owns the queue.
+		const previous = this.persistenceQueue;
+		let release!: () => void;
+		const tail = new Promise<void>((resolve) => {
+			release = () => resolve();
+		});
 		this.persistenceQueue = tail;
 		void tail.then(() => {
-			if (this.persistenceQueue === tail) {
-				this.persistenceQueue = undefined;
-			}
+			if (this.persistenceQueue === tail) this.persistenceQueue = undefined;
 		});
-		return next;
+		try {
+			const next = previous ? previous.then(fn) : fn();
+			void next.then(release, release);
+			return next;
+		} catch (error) {
+			release();
+			throw error;
+		}
 	}
 
 	private shouldCompactJournal(
