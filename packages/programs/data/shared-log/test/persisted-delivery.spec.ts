@@ -4383,6 +4383,170 @@ describe("append delivery options — persisted receipts", function () {
 		});
 	}
 
+	for (const kind of ["block", "coordinate", "rollback", "untracked put"]) {
+		it(`excludes a pending ${kind} from an earlier durable receipt`, async () => {
+			const { writer, receiver } = await openPair(true, undefined, true);
+			await waitForPersistedCapability(writer, receiver);
+			const addHead = async (value: string) => {
+				const { entry } = await writer.add(value, {
+					target: "replicators",
+					meta: { next: [] },
+					delivery: { reliability: "persisted", minAcks: 1 },
+				});
+				return entry.hash;
+			};
+			const a = await addHead("unchanged");
+			const b = await addHead("reinserted");
+			const log = receiver.log as any;
+			const blocks = receiver.log.log.blocks;
+			const bytes = await blocks.get(b);
+			const local = log.remoteBlocks.localStore;
+			const durable = local.durable;
+			const storage = log.resolvePersistedReceiptStorage();
+			sinon.stub(log, "resolvePersistedReceiptStorage").returns(storage);
+			const barrier = storage.block.barrier.bind(storage.block);
+			const fenced = pDefer<void>();
+			const resume = pDefer<void>();
+			if (kind === "block") {
+				// Pause after the last read has already observed both hashes.
+				const read = log.readPersistedReceiptRows.bind(log);
+				let reads = 0;
+				sinon
+					.stub(log, "readPersistedReceiptRows")
+					.callsFake(async (...args: any[]) => {
+						const rows = await read(...args);
+						if (++reads === 3) {
+							fenced.resolve();
+							await resume.promise;
+						}
+						return rows;
+					});
+			} else if (kind !== "untracked put") {
+				sinon.stub(storage.block, "barrier").callsFake(async () => {
+					await barrier();
+					fenced.resolve();
+					await resume.promise;
+				});
+			}
+			const request = (): Promise<ConfirmEntriesMessage | undefined> =>
+				log.enqueuePersistedReceipt(
+					{ hashes: [a, b], current: () => true },
+					log.captureReplicationOwnershipLifecycle(),
+				);
+			const writing = pDefer<void>();
+			const release = pDefer<void>();
+			if (kind === "untracked put") {
+				await blocks.rm(b);
+				await barrier();
+				// Generic put has installed hot bytes but is still waiting on
+				// an older cleanup before registering its durable mirror.
+				sinon.stub(local, "waitForNativeDeleteCleanup").callsFake(async () => {
+					writing.resolve();
+					await release.promise;
+				});
+				const put = local.put({ cid: b, block: { bytes } });
+				try {
+					await Promise.race([writing.promise, put]);
+					expect(await blocks.has(b)).to.equal(true);
+					expect(await durable.has(b)).to.equal(false);
+					expect((await request())?.hashes).to.deep.equal([a]);
+				} finally {
+					release.resolve();
+					await put;
+				}
+				expect((await request())?.hashes).to.deep.equal([a, b]);
+				return;
+			}
+			const receipt = request();
+			let replacement: Promise<unknown> | undefined;
+			try {
+				await Promise.race([
+					fenced.promise,
+					receipt.then(() => {
+						throw new Error("receipt settled before its block barrier");
+					}),
+				]);
+				if (kind === "rollback") {
+					const coords = log._coordinates;
+					const index = log.log.entryIndex;
+					const owner = await index.acquireHashMutationLocks([b]);
+					const snapshot = coords.snapshotResidentCoordinateEntries([b], owner);
+					replacement = (async () => {
+						try {
+							await coords.deleteCoordinatesForHashes([b], undefined, owner);
+							await coords.flushNativeBackboneCoordinateJournal();
+							coords.rollbackNativeBackboneCoordinateAppend(b, snapshot);
+							writing.resolve();
+							await release.promise;
+							await coords.flushNativeBackboneCoordinateJournal();
+						} finally {
+							coords.settleResidentCoordinateSnapshot(snapshot);
+							index.releaseHashMutationLocks(owner);
+						}
+					})();
+					await Promise.race([writing.promise, replacement]);
+					expect(
+						log._nativeBackbone.coordinatePendingJournalLength,
+					).to.be.greaterThan(0);
+				} else if (kind === "coordinate") {
+					const coords = log._coordinates;
+					const entry =
+						await coords.getAuthoritativeCoordinateEntryForReceipt(b);
+					await coords.deleteCoordinatesForHashes([b]);
+					await coords.flushNativeBackboneCoordinateJournal();
+					const flush =
+						coords.flushNativeBackboneCoordinateJournalOnAppend.bind(coords);
+					sinon
+						.stub(coords, "flushNativeBackboneCoordinateJournalOnAppend")
+						.callsFake(async (...args: any[]) => {
+							writing.resolve();
+							await release.promise;
+							return flush(...args);
+						});
+					replacement = coords.persistHeads([
+						{
+							entry,
+							coordinates: entry.coordinates,
+							replicas: entry.coordinates.length,
+							leaders: false,
+							assignedToRangeBoundary: entry.assignedToRangeBoundary,
+						},
+					]);
+					await Promise.race([writing.promise, replacement!]);
+					expect(
+						(await coords.getAuthoritativeCoordinateEntryForReceipt(b))?.hash,
+					).to.equal(b);
+					expect(
+						log._nativeBackbone.coordinatePendingJournalLength,
+					).to.be.greaterThan(0);
+				} else {
+					await blocks.rm(b);
+					await barrier();
+					const put = durable.putKnown.bind(durable);
+					sinon.stub(durable, "putKnown").callsFake(async (...args: any[]) => {
+						if (args[0] === b) {
+							writing.resolve();
+							await release.promise;
+						}
+						return put(...args);
+					});
+					replacement = Promise.resolve(blocks.putKnown!(b, bytes!));
+					await Promise.race([writing.promise, replacement]);
+					expect(await blocks.has(b)).to.equal(true);
+					expect(await durable.has(b)).to.equal(false);
+				}
+				resume.resolve();
+				expect((await receipt)?.hashes).to.deep.equal([a]);
+			} finally {
+				resume.resolve();
+				release.resolve();
+				await Promise.allSettled([receipt, replacement]);
+			}
+			await replacement;
+			expect((await request())?.hashes).to.deep.equal([a, b]);
+		});
+	}
+
 	it("reissues an idempotent receipt after the first durable response is lost", async () => {
 		const { writer, receiver } = await openPair(true);
 		await waitForPersistedCapability(writer, receiver);

@@ -22926,10 +22926,13 @@ export class SharedLog<
 
 	// Read the actual storage rows on each side of the barriers and again
 	// after leader selection. Pending index writes are not durable evidence.
-	private async readPersistedReceiptRows(hashes: string[]) {
+	private async readPersistedReceiptRows(
+		hashes: string[],
+		blockPresence?: Promise<boolean[]>,
+	) {
 		if (!hashes.length) return [];
 		const [blocks, rows] = await Promise.all([
-			this.remoteBlocks.localStore.hasMany(hashes),
+			blockPresence ?? this.remoteBlocks.localStore.hasMany(hashes),
 			Promise.all(
 				hashes.map(async (hash) => {
 					const [lower, coordinate] = await Promise.all([
@@ -22970,7 +22973,19 @@ export class SharedLog<
 					: undefined,
 			);
 		await this.log.entryIndex.flushPendingWrites(hashes);
-		const candidates = await this.readPersistedReceiptRows(hashes);
+		// Pin the native block incarnation before the first asynchronous read.
+		// A delete + reinsert can leave hasMany() true on both sides of the
+		// barrier while the replacement still exists only in the hot store.
+		const local = this.remoteBlocks.localStore;
+		const native =
+			local instanceof NativeBackboneWriteThroughBlockStore ? local : undefined;
+		const currentBlock = native?.captureReceiptBlocks(hashes);
+		const currentCoordinate =
+			this._coordinates.captureReceiptCoordinates(hashes);
+		const candidates = await this.readPersistedReceiptRows(
+			hashes,
+			native?.hasManyDurable(hashes),
+		);
 		if (!candidates.length) return reply();
 
 		// Cut the native journal *after* observing its resident rows. A row
@@ -23037,12 +23052,17 @@ export class SharedLog<
 		if (!confirmed.length || !stable()) return reply();
 		const finalRows = await this.readPersistedReceiptRows(confirmed);
 		this.throwIfNativeDurableCommitFailed();
-		if (!stable()) return reply();
+		if (!stable() || local !== this.remoteBlocks.localStore) return reply();
 		return reply(
 			new Set(
 				finalRows
 					.map(({ hash }) => hash)
-					.filter((hash) => !this._checkedPrune.hasActiveWork(hash)),
+					.filter(
+						(hash) =>
+							(!currentBlock || currentBlock(hash)) &&
+							(!currentCoordinate || currentCoordinate(hash)) &&
+							!this._checkedPrune.hasActiveWork(hash),
+					),
 			),
 		);
 	}

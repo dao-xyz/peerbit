@@ -1252,6 +1252,23 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			: this.createCoordinateEntryFromNativeFields(entry);
 	}
 
+	// Pin the actual resident rows, not their freshly materialized wrappers.
+	// The receipt's journal cut can certify only these bindings. A later
+	// replacement must wait for its own cut, even if its hash is identical.
+	captureReceiptCoordinates(hashes: string[]) {
+		if (!this.canUseBackboneOnlyCoordinatePersistence()) return;
+		const persistence = this._nativeBackboneCoordinatePersistence;
+		const resident = this._residentEntryCoordinatesByHash!;
+		const rows = new Map(hashes.map((hash) => [hash, resident.get(hash)]));
+		return (hash: string) =>
+			this._nativeBackboneCoordinatePersistence === persistence &&
+			this._residentEntryCoordinatesByHash === resident &&
+			// A rollback can restore the original object before syncing it.
+			!this._nativeCoordinateMutationGenerations?.has(hash) &&
+			rows.get(hash) !== undefined &&
+			rows.get(hash) === resident.get(hash);
+	}
+
 	/**
 	 * Read the coordinate row from the state that is authoritative for receipt
 	 * presence. Native backbone-only receives deliberately do not duplicate their

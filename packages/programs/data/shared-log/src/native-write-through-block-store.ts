@@ -84,6 +84,9 @@ export class NativeBackboneWriteThroughBlockStore {
 	private stopCompleted = false;
 	private readonly nativeDeleteTombstones = new Map<string, number>();
 	private nativeDeleteEpoch = 0;
+	// design-note: A delete and reinsert can happen in the same live session.
+	// Allocate IDs across the store so retiring a CID cannot reuse its ID.
+	private nextBlockWriteGeneration = 0;
 	private readonly nativeBlockWriteGenerations = new Map<string, number>();
 	private readonly pendingNativeDeleteCleanup = new Map<string, number>();
 	private readonly stagedNativeDeleteCleanups = new Map<
@@ -191,6 +194,35 @@ export class NativeBackboneWriteThroughBlockStore {
 		return this.nativeDeleteTombstones.has(cid);
 	}
 
+	// Hot puts may be waiting for trim cleanup before they register a
+	// mirror write. Only admit bytes seen in durable storage to a receipt.
+	hasManyDurable(cids: string[]) {
+		return this.durable.hasMany(cids);
+	}
+
+	private receiptGeneration(cid: string): number | undefined {
+		if (
+			this.isNativeDeletePending(cid) ||
+			this.nativeCommitOwnershipsByCid.has(cid)
+		)
+			return undefined;
+		// Reopened blocks have no live write generation. A deletion can
+		// retire their tombstone between reads, so fence those by delete epoch.
+		return this.nativeBlockWriteGenerations.get(cid) ?? -this.nativeDeleteEpoch;
+	}
+
+	captureReceiptBlocks(cids: string[]) {
+		const generations = new Map(
+			cids.map((cid) => [cid, this.receiptGeneration(cid)]),
+		);
+		return (cid: string) => {
+			const generation = generations.get(cid);
+			return (
+				generation !== undefined && generation === this.receiptGeneration(cid)
+			);
+		};
+	}
+
 	// A CID can be legitimately re-added after a native trim (content addressing
 	// makes the bytes identical, but its liveness is new). Cancel any queued trim
 	// for that CID and advance its generation before the write is exposed. An
@@ -200,7 +232,8 @@ export class NativeBackboneWriteThroughBlockStore {
 	private noteNativeBlockWrite(cids: string[]): Map<string, number> {
 		const generations = new Map<string, number>();
 		for (const cid of new Set(cids)) {
-			const generation = (this.nativeBlockWriteGenerations.get(cid) ?? 0) + 1;
+			// Deletion retires the map entry, not the sequence number.
+			const generation = ++this.nextBlockWriteGeneration;
 			this.nativeBlockWriteGenerations.set(cid, generation);
 			generations.set(cid, generation);
 			if (this.pendingNativeDeleteCleanup.delete(cid)) {

@@ -4765,6 +4765,91 @@ describe("native peerbit backbone", () => {
 		);
 	});
 
+	it("does not hydrate over a pending suffix after a queued barrier fails", async () => {
+		const f = await openAppendCut();
+		const first = f.append("a");
+		await f.entered;
+		f.put("b");
+		const results = Promise.allSettled([
+			first,
+			f.persistence.hydrate(f.source),
+		]);
+		const failure = new Error("failed before hydrate");
+		f.fail(failure);
+		for (const result of await results) {
+			expect(result).to.deep.equal({ status: "rejected", reason: failure });
+		}
+		expect(f.source.coordinatePendingJournalLength).equal(2);
+		await f.persistence.drop();
+		expect(f.memory.files.size).equal(0);
+	});
+
+	it("does not replay the first WAL header after a buffered threshold flush fails", async () => {
+		const source = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+		});
+		const memory = new NativeBackboneMemoryCoordinatePersistenceStore();
+		const persistence = createNativeBackboneCoordinatePersistence({
+			store: memory,
+			buffered: { maxBufferedBytes: 1 },
+		});
+		await persistence.hydrate(source);
+		const failure = new Error("flush failed after appending the first prefix");
+		const flush = memory.flush.bind(memory);
+		memory.flush = async () => {
+			memory.flush = flush;
+			expect(memory.files.has("coordinates.wal")).equal(true);
+			throw failure;
+		};
+		source.putEntryCoordinates("a", "a", [1n], false, 1, 1n);
+		const first = persistence.flushJournal(source);
+		source.putEntryCoordinates("b", "b", [2n], false, 1, 2n);
+		const results = await Promise.allSettled([
+			first,
+			persistence.flushJournal(source),
+			persistence.hydrate(source),
+		]);
+		for (const result of results) {
+			expect(result).to.deep.equal({ status: "rejected", reason: failure });
+		}
+		expect(source.coordinatePendingJournalLength).equal(2);
+		const restored = await createNativePeerbitBackbone({
+			clockId: publicKey,
+			privateKey,
+			publicKey,
+		});
+		const recovery = new NativeBackboneCoordinatePersistence(memory);
+		expect(await recovery.hydrate(restored)).equal(1);
+		expect(restored.getEntryCoordinateHashes()).deep.equal(["a"]);
+	});
+
+	it("reserves an explicit WAL cut before the store can synchronously reenter flush", async () => {
+		const f = await openAppendCut();
+		const append = f.memory.append.bind(f.memory);
+		let suffix: Promise<number> | undefined;
+		f.memory.append = (name, bytes) => {
+			f.memory.append = append;
+			const writing = append(name, bytes);
+			f.put("b");
+			suffix = f.persistence.flushJournal(f.source);
+			return writing;
+		};
+		f.put("a");
+		const first = f.persistence.flushJournal(f.source);
+		expect(suffix).to.exist;
+		await f.entered;
+		f.release();
+		for (const bytes of await Promise.all([first, suffix!])) {
+			expect(bytes).to.be.greaterThan(0);
+		}
+		expect(f.synced).deep.equal([2, 1]);
+		expect(f.source.coordinatePendingJournalLength).equal(0);
+		expect(await f.persistence.hydrate(f.source)).equal(2);
+		expect(f.source.getEntryCoordinateHashes()).deep.equal(["a", "b"]);
+	});
+
 	it("reserves the strict append turn before close and blocks later appends", async () => {
 		const f = await openAppendCut();
 		const first = f.append("a");
