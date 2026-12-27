@@ -8598,6 +8598,10 @@ export class NativeBackboneMemoryCoordinatePersistenceStore
 	async flush(_name?: string): Promise<void> {}
 }
 
+// A rejected promise can carry undefined. Track failure independently of its
+// reason so even a reasonless failure prevents appending behind a torn tail.
+type CoordinatePersistenceFailure = { reason: unknown };
+
 export class NativeBackboneNodeCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
@@ -8610,7 +8614,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 	>();
 	private readonly filePaths = new Map<string, string>();
 	private directoryEnsured = false;
-	private appendFailure: unknown;
+	private appendFailure?: CoordinatePersistenceFailure;
 	readonly readLimited?: (
 		name: string,
 		maxBytes: number,
@@ -8679,12 +8683,20 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		if (!fs.open) {
 			return undefined;
 		}
-		let handle = this.appendHandles.get(path);
-		if (!handle) {
-			handle = fs.open(path, "a");
-			this.appendHandles.set(path, handle);
+		const cached = this.appendHandles.get(path);
+		if (cached) return cached;
+		const handle = fs.open(path, "a");
+		this.appendHandles.set(path, handle);
+		try {
+			return await handle;
+		} catch (error) {
+			// No bytes were submitted. Allow a later retry without evicting a
+			// replacement opened after this handle was retired.
+			if (this.appendHandles.get(path) === handle) {
+				this.appendHandles.delete(path);
+			}
+			throw error;
 		}
-		return handle;
 	}
 
 	async read(name: string): Promise<Uint8Array | undefined> {
@@ -8868,7 +8880,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 
 	async append(name: string, bytes: Uint8Array): Promise<void> {
 		if (this.appendFailure !== undefined) {
-			throw this.appendFailure;
+			throw this.appendFailure.reason;
 		}
 		const fs = await this.ensureDirectory();
 		const path = await this.filePath(name);
@@ -8882,8 +8894,8 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 				} catch (error) {
 					// FileHandle.write does not expose progress on rejection, even for the
 					// first call, so a partial tail can not be ruled out.
-					this.appendFailure ??= error;
-					throw this.appendFailure;
+					this.appendFailure ??= { reason: error };
+					throw this.appendFailure.reason;
 				}
 				try {
 					offset += validateCoordinatePersistenceWriteProgress(
@@ -8892,8 +8904,8 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 						"Node coordinate WAL",
 					);
 				} catch (error) {
-					this.appendFailure ??= error;
-					throw this.appendFailure;
+					this.appendFailure ??= { reason: error };
+					throw this.appendFailure.reason;
 				}
 			}
 			return;
@@ -8903,8 +8915,8 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		} catch (error) {
 			// appendFile does not report partial progress. Conservatively prevent a
 			// later append from landing behind a possibly torn tail.
-			this.appendFailure ??= error;
-			throw this.appendFailure;
+			this.appendFailure ??= { reason: error };
+			throw this.appendFailure.reason;
 		}
 	}
 
@@ -9044,7 +9056,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 export class NativeBackboneOPFSCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
-	private appendFailure: unknown;
+	private appendFailure?: CoordinatePersistenceFailure;
 
 	constructor(private readonly directory: NativeBackboneOPFSDirectoryHandle) {}
 
@@ -9150,7 +9162,7 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 
 	async append(name: string, bytes: Uint8Array): Promise<void> {
 		if (this.appendFailure !== undefined) {
-			throw this.appendFailure;
+			throw this.appendFailure.reason;
 		}
 		const handle = await this.directory.getFileHandle(
 			validateCoordinatePersistenceName(name),
@@ -9185,8 +9197,8 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 					} catch {
 						// The sticky error below prevents appending behind a torn tail.
 					}
-					this.appendFailure ??= error;
-					throw this.appendFailure;
+					this.appendFailure ??= { reason: error };
+					throw this.appendFailure.reason;
 				} finally {
 					access.close();
 				}
@@ -9205,8 +9217,8 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 				// Preserve the first error; the adapter is terminal either way.
 			}
 			// Async OPFS reports no write progress, so failure may leave a torn tail.
-			this.appendFailure ??= error;
-			throw this.appendFailure;
+			this.appendFailure ??= { reason: error };
+			throw this.appendFailure.reason;
 		}
 	}
 
@@ -9516,7 +9528,7 @@ export class NativeBackboneCoordinatePersistence {
 		| "closing"
 		| "closed" = "active";
 	private dropInitiatedOnGeneration = false;
-	private persistenceFailure: unknown;
+	private persistenceFailure?: CoordinatePersistenceFailure;
 	private closeMode: "flush" | "withoutFlush" | undefined;
 	private closeFlushCompleted = false;
 	private closeStoreCompleted = false;
@@ -9712,9 +9724,14 @@ export class NativeBackboneCoordinatePersistence {
 		}
 	}
 
+	private failPersistence(reason: unknown): never {
+		this.persistenceFailure ??= { reason };
+		throw this.persistenceFailure.reason;
+	}
+
 	private assertPersistenceHealthy(): void {
 		if (this.persistenceFailure !== undefined) {
-			throw this.persistenceFailure;
+			throw this.persistenceFailure.reason;
 		}
 		const failed = bufferedAppendFailures.get(this.store);
 		if (failed) throw failed.reason;
@@ -9924,8 +9941,7 @@ export class NativeBackboneCoordinatePersistence {
 							);
 						}
 					} catch (error) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 				}
 				this.checkpointHighwater = checkpointState?.highwater ?? 0n;
@@ -9946,8 +9962,7 @@ export class NativeBackboneCoordinatePersistence {
 							promotePendingCheckpoint = true;
 						}
 					} catch (error) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 				}
 
@@ -10017,8 +10032,7 @@ export class NativeBackboneCoordinatePersistence {
 						documentJournal = valueJournal;
 						documentSignerJournal = signerJournal;
 					} catch (error) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 				} else {
 					[
@@ -10056,8 +10070,7 @@ export class NativeBackboneCoordinatePersistence {
 					validateCoordinateJournal(documentJournal, journalNames.document);
 					validateCoordinateJournal(documentSignerJournal, journalNames.signer);
 				} catch (error) {
-					this.persistenceFailure ??= error;
-					throw this.persistenceFailure;
+					this.failPersistence(error);
 				}
 				if (checkpointAuthority && !promotePendingCheckpoint) {
 					try {
@@ -10067,8 +10080,7 @@ export class NativeBackboneCoordinatePersistence {
 						await this.requireLegacyMigrationSentinel();
 						this.assertHydrating();
 					} catch (error) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 				}
 				let operations: number;
@@ -10097,8 +10109,7 @@ export class NativeBackboneCoordinatePersistence {
 						documentJournal?.byteLength ||
 						documentSignerJournal?.byteLength
 					) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 					throw error;
 				}
@@ -10122,8 +10133,7 @@ export class NativeBackboneCoordinatePersistence {
 						this.checkpointPending = undefined;
 						this.assertHydrating();
 					} catch (error) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 				}
 				if (this.checkpointCompleted || this.checkpointPending) {
@@ -10131,8 +10141,7 @@ export class NativeBackboneCoordinatePersistence {
 						await this.cleanupRetiredCheckpointFiles();
 						this.assertHydrating();
 					} catch (error) {
-						this.persistenceFailure ??= error;
-						throw this.persistenceFailure;
+						this.failPersistence(error);
 					}
 				}
 				this.assertHydrating();
@@ -10206,9 +10215,8 @@ export class NativeBackboneCoordinatePersistence {
 		} catch (error) {
 			// Corruption must never hydrate stale files, but an explicit drop must
 			// remain available to overwrite the bad marker and erase the namespace.
-			this.persistenceFailure ??= error;
 			this.persistenceLifecycle = this.closePromise ? "closing" : "active";
-			throw this.persistenceFailure;
+			this.failPersistence(error);
 		}
 		if (expandedFiles.length !== tombstone.files.length) {
 			// Older valid markers only knew the six snapshot/WAL files. Widen the
@@ -10656,8 +10664,7 @@ export class NativeBackboneCoordinatePersistence {
 			return written;
 		} catch (error) {
 			if (persistenceMutationStarted) {
-				this.persistenceFailure ??= error;
-				throw this.persistenceFailure;
+				this.failPersistence(error);
 			}
 			throw error;
 		}

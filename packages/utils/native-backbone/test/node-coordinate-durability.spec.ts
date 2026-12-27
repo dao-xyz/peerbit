@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	NativeBackboneBufferedCoordinatePersistenceStore,
+	NativeBackboneCoordinatePersistence,
 	NativeBackboneNodeCoordinatePersistence,
 	NativeBackboneNodeCoordinatePersistenceStore,
 } from "../src/index.js";
@@ -11,12 +12,14 @@ import {
 describe("Node coordinate persistence sync access", () => {
 	let directory: string;
 	let store: NativeBackboneNodeCoordinatePersistenceStore;
+	let appendOpenError: Error | undefined;
 	let regularFileSyncError: Error | undefined;
 	let opened: { path: string; flags: string; syncs: number; closed: boolean }[];
 	let directorySyncs: number;
 
 	beforeEach(async () => {
 		directory = await fs.mkdtemp(join(tmpdir(), "peerbit-coordinate-sync-"));
+		appendOpenError = undefined;
 		regularFileSyncError = undefined;
 		opened = [];
 		directorySyncs = 0;
@@ -37,6 +40,7 @@ describe("Node coordinate persistence sync access", () => {
 						close: async () => {},
 					};
 				}
+				if (flags === "a" && appendOpenError) throw appendOpenError;
 				const handle = await fs.open(path, flags);
 				const record = { path, flags, syncs: 0, closed: false };
 				opened.push(record);
@@ -65,6 +69,30 @@ describe("Node coordinate persistence sync access", () => {
 	afterEach(async () => {
 		await store.close();
 		await fs.rm(directory, { recursive: true, force: true });
+	});
+
+	it("allows retry and clean shutdown after failed WAL opens", async () => {
+		const name = "coordinates.wal";
+		const append = (file: string) => store.append(file, new Uint8Array([1]));
+		appendOpenError = new Error("failed WAL open");
+		expect(await append(name).catch((error) => error)).to.equal(
+			appendOpenError,
+		);
+		appendOpenError = undefined;
+		await append(name);
+		await append(name);
+		expect(Array.from(await fs.readFile(join(directory, name)))).to.deep.equal([
+			1, 1,
+		]);
+
+		// A second file that never opened must not strand the healthy handle.
+		appendOpenError = new Error("failed sibling WAL open");
+		expect(await append("documents.wal").catch((error) => error)).to.equal(
+			appendOpenError,
+		);
+		await new NativeBackboneCoordinatePersistence(store).close();
+		expect(opened).to.have.length(1);
+		expect(opened[0]).to.include({ syncs: 1, closed: true });
 	});
 
 	it("syncs a reopened coordinate WAL without truncating its bytes", async () => {
