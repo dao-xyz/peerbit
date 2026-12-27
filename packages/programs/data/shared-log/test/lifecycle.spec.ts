@@ -82,7 +82,88 @@ describe("lifecycle", () => {
 		});
 	});
 
+	it("keeps overlapping program policies protected after one append rejects", async () => {
+		session = await TestSession.disconnected(1);
+		const entered = pDefer<void>();
+		const release = pDefer<void>();
+		let first = true;
+		const db = await session.peers[0].open(new EventStore(), {
+			args: {
+				canAppend: async () => {
+					if (!first) throw new Error("policy failure");
+					first = false;
+					entered.resolve();
+					await release.promise;
+					return true;
+				},
+			},
+		});
+		const pending = db.add("first", { meta: { next: [] } });
+		try {
+			await entered.promise;
+			await expect(db.add("second", { meta: { next: [] } })).to.be.rejectedWith(
+				"policy failure",
+			);
+			await expect(db.log.close()).to.be.rejectedWith(
+				TerminalOperationNotStartedError,
+			);
+		} finally {
+			release.resolve();
+			await pending;
+		}
+		expect(await db.close()).to.be.true;
+	});
+
+	it("does not enter a local observer after close wins admission", async () => {
+		session = await TestSession.disconnected(1);
+		const db = await session.peers[0].open(new EventStore());
+		const observer = sinon.spy();
+		const entered = pDefer<void>();
+		const release = pDefer<void>();
+		sinon.stub(db.log, "onChange").callsFake(() => {
+			entered.resolve();
+			return release.promise;
+		});
+		const append = db.add("first", { onChange: observer });
+		await entered.promise;
+		release.resolve();
+		const closing = db.log.close(db);
+		await expect(append).to.be.rejectedWith(TerminalOperationNotStartedError);
+		expect(await closing).to.be.true;
+		expect(observer.called).to.be.false;
+	});
+
 	for (const operation of ["close", "drop"] as const) {
+		for (const hook of ["canAppend", "onChange"] as const) {
+			it(`rejects ${operation} during a local ${hook} before touching live storage`, async () => {
+				session = await TestSession.disconnected(1);
+				const db = await session.peers[0].open(new EventStore());
+				const { entry } = await db.add("first");
+				const log = db.log;
+				const stop = sinon.spy((log as any).remoteBlocks, "stop");
+				const drop = sinon.spy(log.entryCoordinatesIndex, "drop");
+				const callback = async () => {
+					await Promise.resolve();
+					await expect(log[operation]()).to.be.rejectedWith(
+						TerminalOperationNotStartedError,
+					);
+					expect(log.closed).to.be.false;
+					expect(log.log.closed).to.be.false;
+					expect(stop.called || drop.called).to.be.false;
+					return true;
+				};
+				const append = sinon.spy(callback);
+				const result = await db.add("second", {
+					meta: { next: [entry] },
+					[hook]: append,
+				});
+				expect(append.calledOnce).to.be.true;
+				expect(await log.log.blocks.has(result.entry.hash)).to.be.true;
+				expect(await db[operation]()).to.be.true;
+				expect(stop.called).to.be.true;
+			});
+		}
+
 		it(`${operation} drains an admitted subscription callback before retiring replication state`, async () => {
 			session = await TestSession.connected(2);
 			const db = await session.peers[0].open(new EventStore(), {

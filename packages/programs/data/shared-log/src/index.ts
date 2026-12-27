@@ -2534,6 +2534,7 @@ export class SharedLog<
 	// that yields before re-entering is still part of the same deadlock cycle.
 	// Remote/internal mutations bypass these public-operation admission checks.
 	private _checkedPruneRemovalCallbackInvocationDepth = 0;
+	private _localAppendCallbacks = 0;
 	// The local replication role sub-generation lives on the per-open
 	// InstanceLifecycle (roleGeneration): explicit role changes invalidate
 	// adaptive planners admitted under the previous role, because the ownership
@@ -12248,10 +12249,8 @@ export class SharedLog<
 			this.markLocalAppendActivity();
 		}
 
-		const { appendOptions, minReplicasValue } = this.createLogAppendOptions(
-			options,
-			ownershipLifecycleController,
-		);
+		const { appendOptions, minReplicasValue } =
+			this.createLogAppendOptions(options);
 		appendOptions.__peerbitCanAppendAlreadyValidated = true;
 		appendOptions.onChange = (change) =>
 			this.onChange(change, ownershipLifecycleController);
@@ -15548,6 +15547,20 @@ export class SharedLog<
 		});
 	}
 
+	private async runLocalAppendCallback<V>(
+		controller: AbortController,
+		callback: () => V | Promise<V>,
+	): Promise<V> {
+		// The preceding canAppend/onChange await can race a terminal fence.
+		this.throwIfReplicationOwnershipLifecycleInactive(controller);
+		this._localAppendCallbacks++;
+		try {
+			return await callback();
+		} finally {
+			this._localAppendCallbacks--;
+		}
+	}
+
 	private createLogAppendOptions(
 		options?: SharedAppendOptions<T>,
 		ownershipLifecycleController?: AbortController,
@@ -15566,22 +15579,33 @@ export class SharedLog<
 		} else {
 			appendOptions.meta.data = minReplicasData;
 		}
-		if (options?.canAppend) {
+		// Local overrides replace program policy. Trusted prevalidated paths
+		// omit the controller and must not acquire an implicit policy hook.
+		const policy = options?.canAppend
+			? options
+			: ownershipLifecycleController && this._logProperties;
+		if (policy?.canAppend) {
+			const controller =
+				ownershipLifecycleController ??
+				this.captureReplicationOwnershipLifecycle();
 			appendOptions.canAppend = async (entry) => {
 				if (!(await this.canAppend(entry))) {
 					return false;
 				}
-				return options.canAppend!(entry);
+				return this.runLocalAppendCallback(controller, () =>
+					policy.canAppend!(entry),
+				);
 			};
 		}
 
 		if (ownershipLifecycleController) {
 			appendOptions.onChange = async (change) => {
 				await this.onChange(change, ownershipLifecycleController);
-				if (options?.onChange) {
-					return options.onChange(change);
-				}
-				return this._logProperties?.onChange?.(change);
+				const observer = options?.onChange ? options : this._logProperties;
+				if (!observer?.onChange) return;
+				return this.runLocalAppendCallback(ownershipLifecycleController, () =>
+					observer.onChange!(change),
+				);
 			};
 		} else if (options?.onChange) {
 			appendOptions.onChange = async (change) => {
@@ -16666,6 +16690,7 @@ export class SharedLog<
 		// between this point and that creation invokes invokeProgramOnChange
 		// (its only reader) or any log mutation.
 		this._checkedPruneRemovalCallbackInvocationDepth = 0;
+		this._localAppendCallbacks = 0;
 		// The legacy `_receiveOwnershipRevision = 0` and
 		// `_receiveOwnershipMutationAdmissions = 0` resets that sat here come
 		// free with the fresh InstanceLifecycle created below: the counters
@@ -20001,11 +20026,23 @@ export class SharedLog<
 			: "terminal";
 	}
 
+	// Log refuses terminal reentrancy from mutation callbacks. By the time
+	// close/drop reaches Log, we may already have retired live storage. Reject
+	// before fencing this instance; receive callbacks have their own drain.
+	private assertLocalAppendCallbacksIdle(operation: "close" | "drop") {
+		if (this._localAppendCallbacks > 0) {
+			throw new TerminalOperationNotStartedError(
+				`${operation} cannot start during a local append callback`,
+			);
+		}
+	}
+
 	async close(from?: Program): Promise<boolean> {
 		if (this.classifyTerminalOwnership(from) === "nonterminal") {
 			return super.close(from);
 		}
 		this.throwIfCheckedPruneRemoveBlocksLocalOperation("close");
+		this.assertLocalAppendCallbacksIdle("close");
 		// Match Program.end()'s synchronous terminal admission fence before any
 		// SharedLog-specific await or observable teardown can admit a new owner.
 		this.preventParentAttachments();
@@ -20126,6 +20163,7 @@ export class SharedLog<
 			return super.drop(from);
 		}
 		this.throwIfCheckedPruneRemoveBlocksLocalOperation("drop");
+		this.assertLocalAppendCallbacksIdle("drop");
 		this.ensureNativeDurabilityRuntimeState();
 		const nativePersistence =
 			this._coordinates._nativeBackboneCoordinatePersistence;
