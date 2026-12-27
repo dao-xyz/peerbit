@@ -187,6 +187,13 @@ let create = async (
 						crashSafe: true,
 						barrier: () => {
 							if (!db) throw new Error("Database not open");
+							// A failed rollback can leave a savepoint open. Releasing
+							// later, nested savepoints does not commit their writes.
+							if (db.inTransaction) {
+								throw new Error(
+									"SQLite durability barrier inside an open transaction",
+								);
+							}
 							// Nothing left to do: a FULL commit returns once the WAL is synced.
 						},
 					}
