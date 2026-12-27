@@ -5739,6 +5739,57 @@ describe("native peerbit backbone", () => {
 		expect(source.coordinatePendingJournalLength).equal(1);
 	});
 
+	for (const name of ["coordinates.wal", undefined]) {
+		it(`keeps a manual ${name ?? "all-file"} drain behind the strict journal write`, async () => {
+			const source = await createNativePeerbitBackbone({
+				clockId: publicKey,
+				privateKey,
+				publicKey,
+			});
+			const failure = new Error("failed suffix write");
+			let fail = false;
+			const persistence = new NativeBackboneNodeCoordinatePersistence(
+				"coordinate-directory",
+				{
+					writeBufferMaxBytes: 1024 * 1024,
+					fs: {
+						mkdir: async () => {},
+						readFile: async () => {
+							throw Object.assign(new Error("not found"), { code: "ENOENT" });
+						},
+						writeFile: async () => {},
+						appendFile: async () => {},
+						rm: async () => {},
+						open: async () => ({
+							write: async (bytes) => {
+								if (fail) throw failure;
+								return { bytesWritten: bytes.byteLength };
+							},
+							sync: async () => {},
+							close: async () => {},
+						}),
+					},
+				},
+			);
+			await persistence.hydrate(source);
+			source.putEntryCoordinates("seed", "gid", [1n], false, 1, 1n);
+			expect(await persistence.flushJournal(source)).to.be.greaterThan(0);
+			// Start from an idle queue with the WAL header already persisted.
+			await Promise.resolve();
+			fail = true;
+			source.putEntryCoordinates("suffix", "gid", [2n], false, 1, 2n);
+			const results = await Promise.allSettled([
+				persistence.flushJournal(source),
+				persistence.flushJournalWriteBuffer(name),
+			]);
+			await persistence.close();
+			for (const result of results) {
+				expect(result).to.deep.equal({ status: "rejected", reason: failure });
+			}
+			expect(source.coordinatePendingJournalLength).to.equal(1);
+		});
+	}
+
 	it("persists native coordinate WAL through the direct node adapter", async () => {
 		const [{ mkdtemp, rm }, { tmpdir }, { join }] = await Promise.all([
 			import("node:fs/promises"),

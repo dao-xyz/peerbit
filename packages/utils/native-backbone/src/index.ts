@@ -8937,6 +8937,14 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		}
 	}
 
+	// A failed flush or close can be retried as soon as it rejects. Never
+	// release that turn with another WAL operation still in flight.
+	private async drainHandles(operations: Promise<unknown>[]): Promise<void> {
+		for (const result of await Promise.allSettled(operations)) {
+			if (result.status === "rejected") throw result.reason;
+		}
+	}
+
 	private async syncDurably(name?: string): Promise<void> {
 		const fs = await this.nodeFs();
 		if (!fs.open) {
@@ -9014,7 +9022,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 				}
 			}
 		} else {
-			await Promise.all(
+			await this.drainHandles(
 				[...this.appendHandles.entries()].map(async ([path, handle]) =>
 					syncHandle(await handle, `file ${path}`),
 				),
@@ -9027,7 +9035,9 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		this.directoryEnsured = false;
 		const handles = [...this.appendHandles.values()];
 		this.appendHandles.clear();
-		await Promise.all(handles.map(async (handle) => (await handle).close()));
+		await this.drainHandles(
+			handles.map(async (handle) => (await handle).close()),
+		);
 	}
 }
 
@@ -10286,6 +10296,20 @@ export class NativeBackboneCoordinatePersistence {
 		});
 	}
 
+	protected async flushWriteBuffer(fileName?: string): Promise<void> {
+		const store = this.store;
+		if (!(store instanceof NativeBackboneBufferedCoordinatePersistenceStore)) {
+			return;
+		}
+		this.assertActive("flush write buffer");
+		// Draining removes chunks before the underlying append settles. A manual
+		// drain must not take them out from under a strict journal barrier.
+		await this.enqueuePersistence(() => {
+			this.assertPersistenceHealthy();
+			return store.flush(fileName);
+		});
+	}
+
 	private enqueuePersistence<T>(fn: () => Promise<T>): Promise<T> {
 		// Reserve before calling into a store: even the first synchronous
 		// append may enqueue a suffix. Only yield if a prior cut owns the queue.
@@ -10713,8 +10737,6 @@ const resolveNodeWriteBufferMaxBytes = (
 			: undefined;
 
 export class NativeBackboneNodeCoordinatePersistence extends NativeBackboneCoordinatePersistence {
-	private readonly writeBuffer?: NativeBackboneBufferedCoordinatePersistenceStore;
-
 	constructor(
 		directory: string,
 		options: NativeBackboneNodeCoordinatePersistenceOptions = {},
@@ -10731,14 +10753,13 @@ export class NativeBackboneNodeCoordinatePersistence extends NativeBackboneCoord
 					})
 				: undefined;
 		super(writeBuffer ?? nodeStore, options);
-		this.writeBuffer = writeBuffer;
 	}
 
 	async flushJournalWriteBuffer(fileName?: string): Promise<void> {
 		if (fileName) {
 			validateCoordinatePersistenceName(fileName);
 		}
-		await this.writeBuffer?.flush(fileName);
+		await this.flushWriteBuffer(fileName);
 	}
 }
 
