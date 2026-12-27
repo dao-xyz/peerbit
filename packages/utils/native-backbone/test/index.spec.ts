@@ -4670,7 +4670,7 @@ describe("native peerbit backbone", () => {
 			enter = resolve;
 		});
 		let release!: () => void;
-		let fail!: (error: Error) => void;
+		let fail!: (error: Error | undefined) => void;
 		const gate = new Promise<void>((resolve, reject) => {
 			release = resolve;
 			fail = reject;
@@ -4763,6 +4763,30 @@ describe("native peerbit backbone", () => {
 		expect(() => f.persistence.flushJournalOnAppend(f.source)).to.throw(
 			failure,
 		);
+	});
+
+	it("keeps an undefined sync rejection sticky for queued and later flushes", async () => {
+		const f = await openAppendCut();
+		const first = f.append("a");
+		await f.entered;
+		const prefix = f.memory.files.get("coordinates.wal")!.slice();
+		const results = Promise.allSettled([
+			first,
+			f.append("b"),
+			f.persistence.flushJournal(f.source),
+		]);
+		f.fail(undefined);
+		const rejected = { status: "rejected", reason: undefined };
+		for (const result of await results) {
+			expect(result).to.deep.equal(rejected);
+		}
+		const retry = Promise.resolve().then(() =>
+			f.persistence.flushJournal(f.source),
+		);
+		expect(await Promise.allSettled([retry])).to.deep.equal([rejected]);
+		expect(f.synced).to.deep.equal([1]);
+		expect(f.source.coordinatePendingJournalLength).equal(2);
+		expect(f.memory.files.get("coordinates.wal")).to.deep.equal(prefix);
 	});
 
 	it("does not hydrate over a pending suffix after a queued barrier fails", async () => {
@@ -5600,8 +5624,19 @@ describe("native peerbit backbone", () => {
 		}
 	});
 
+	const expectStickyUndefinedWrite = async (
+		store: NativeBackboneCoordinatePersistenceStore,
+	) => {
+		for (const length of [2, 1]) {
+			const append = store.append("coordinates.wal", new Uint8Array(length));
+			expect(await Promise.allSettled([append])).to.deep.equal([
+				{ status: "rejected", reason: undefined },
+			]);
+		}
+	};
+
 	it("completes short Node WAL writes and poisons zero-progress writes", async () => {
-		const createStore = (writeCounts: number[]) => {
+		const createStore = (writeCounts: (number | "reject")[]) => {
 			const files = new Map<string, Uint8Array>();
 			let writeCalls = 0;
 			const store = new NativeBackboneNodeCoordinatePersistenceStore(
@@ -5628,6 +5663,7 @@ describe("native peerbit backbone", () => {
 						write: async (data) => {
 							writeCalls++;
 							const bytesWritten = writeCounts.shift() ?? data.byteLength;
+							if (bytesWritten === "reject") return Promise.reject();
 							if (bytesWritten > 0 && bytesWritten <= data.byteLength) {
 								files.set(
 									path,
@@ -5656,6 +5692,11 @@ describe("native peerbit backbone", () => {
 		expect([...short.files.values()][0]).deep.equal(
 			new Uint8Array([1, 2, 3, 4]),
 		);
+
+		const torn = createStore([1, "reject"]);
+		await expectStickyUndefinedWrite(torn.store);
+		expect(torn.writeCalls()).equal(2);
+		expect([...torn.files.values()][0]).deep.equal(new Uint8Array(1));
 
 		const zero = createStore([0]);
 		let firstError: unknown;
@@ -7398,6 +7439,18 @@ describe("native peerbit backbone", () => {
 		expect(await shortStore.read("coordinates.wal")).deep.equal(
 			new Uint8Array([1, 2, 3, 4]),
 		);
+
+		const torn = new FakeOPFSDirectoryHandle(true);
+		let writes = 0;
+		torn.nextSyncWriteCount = () => {
+			if (++writes === 2) throw undefined;
+			return 1;
+		};
+		await expectStickyUndefinedWrite(
+			new NativeBackboneOPFSCoordinatePersistenceStore(torn),
+		);
+		expect(torn.syncAccessCount).equal(1);
+		expect(torn.fileBytes("coordinates.wal").byteLength).equal(0);
 
 		const zeroDirectory = new FakeOPFSDirectoryHandle(true, [0]);
 		const zeroStore = new NativeBackboneOPFSCoordinatePersistenceStore(
