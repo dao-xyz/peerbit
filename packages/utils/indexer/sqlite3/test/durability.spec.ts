@@ -1,9 +1,12 @@
 import { field, variant, vec } from "@dao-xyz/borsh";
 import { id, toId } from "@peerbit/indexer-interface";
-import { expect } from "chai";
+import { expect, use } from "chai";
+import chaiAsPromised from "chai-as-promised";
 import { v4 as uuid } from "uuid";
 import type { SQLiteIndex, SQLiteIndices } from "../src/engine.js";
 import { create } from "../src/index.js";
+
+use(chaiAsPromised);
 
 const isNode = typeof process !== "undefined" && !!process.versions?.node;
 const describeNode = isNode ? describe : describe.skip;
@@ -226,6 +229,54 @@ describeNode("SQLite crash-safe durability", () => {
 				statement.get = originalGet;
 			}
 			expect(await documents.getSize()).to.equal(2);
+		} finally {
+			await indices.stop();
+			removeDirectory(directory);
+		}
+	});
+
+	it("does not confirm a sibling write inside a failed put's open savepoint", async () => {
+		const { createDirectory, removeDirectory } = await loadNodeFileHelpers();
+		const directory = createDirectory();
+		const indices = await create(directory);
+		try {
+			await indices.start();
+			const open = async (scope: string) =>
+				(await indices.scope(scope)).init<DurableDocument, never>({
+					schema: DurableDocument,
+					indexBy: ["id"],
+				});
+			const documents = await open("documents");
+			const entries = await open("entries");
+			const durability = entries.crashSafeDurability!;
+			const db = indices.properties.db;
+			const exec = db.exec;
+			db.exec = (sql) => {
+				if (
+					sql.startsWith("RELEASE SAVEPOINT") ||
+					sql.startsWith("ROLLBACK TO SAVEPOINT")
+				) {
+					throw new Error(sql);
+				}
+				return exec(sql);
+			};
+			try {
+				await expect(
+					documents.put(new DurableDocument("failed")),
+				).to.be.rejectedWith(AggregateError);
+			} finally {
+				db.exec = exec;
+			}
+
+			// Releasing a nested savepoint makes the row visible, not durable.
+			await entries.put(new DurableDocument("nested"));
+			expect(await entries.getSize()).to.equal(1);
+			await expect(durability.barrier()).to.be.rejectedWith(/transaction/);
+			await db.exec("ROLLBACK");
+			expect(await entries.getSize()).to.equal(0);
+
+			await entries.put(new DurableDocument("committed"));
+			await durability.barrier();
 		} finally {
 			await indices.stop();
 			removeDirectory(directory);
