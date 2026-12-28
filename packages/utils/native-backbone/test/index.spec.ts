@@ -4310,6 +4310,76 @@ describe("native peerbit backbone", () => {
 		expect(closeCalls).equal(1);
 	});
 
+	for (const checkpoint of [false, true]) {
+		it(`drains outstanding ${checkpoint ? "checkpoint" : "legacy"} reads on hydrate failure before close`, async () => {
+			const target = await createNativePeerbitBackbone({
+				clockId: publicKey,
+				privateKey,
+				publicKey,
+			});
+			const memory = new NativeBackboneMemoryCoordinatePersistenceStore();
+			const store: NativeBackboneCoordinatePersistenceStore = {
+				read: (name) => memory.read(name),
+				write: (name, bytes) => memory.write(name, bytes),
+				append: (name, bytes) => memory.append(name, bytes),
+				remove: (name) => memory.remove(name),
+				atomicReplace: (name, bytes) => memory.write(name, bytes),
+				durableBarrier: async () => {},
+			};
+			if (checkpoint) {
+				const seed = new NativeBackboneCoordinatePersistence(store);
+				await seed.hydrate(target);
+				await seed.compact(target);
+				await seed.close();
+			}
+			const suffix = checkpoint ? ".checkpoint-a" : "";
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const events: string[] = [];
+			const failure = checkpoint ? new Error("sync read failure") : undefined;
+			store.read = (name) => {
+				if (name === "coordinates.bin" + suffix) {
+					return gate.then(() => {
+						events.push("read done");
+						return memory.read(name);
+					});
+				}
+				if (name === "coordinates.wal" + suffix) {
+					events.push("failure");
+					if (checkpoint) throw failure;
+					return Promise.reject(failure);
+				}
+				return memory.read(name);
+			};
+			store.close = async () => {
+				events.push("close");
+			};
+			const persistence = new NativeBackboneCoordinatePersistence(store);
+			const result = persistence.hydrate(target).catch((error) => {
+				events.push("rejected");
+				return error;
+			});
+			const closing = persistence.close();
+			try {
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect([...events]).to.deep.equal(["failure"]);
+			} finally {
+				release();
+				await closing;
+			}
+			expect(await result).to.equal(failure);
+			expect(events).to.have.members([
+				"failure",
+				"read done",
+				"close",
+				"rejected",
+			]);
+			expect(events[1]).to.equal("read done");
+		});
+	}
+
 	it("serializes close behind all hydrate data reads and backbone loads", async () => {
 		const target = await createNativePeerbitBackbone({
 			clockId: publicKey,
