@@ -14573,30 +14573,27 @@ export class SharedLog<
 									nativeTrimmedCids: nativeTrimmedHashSet,
 								})
 							: Promise.resolve();
-					return Promise.allSettled([durableMirror]).then(async (settled) => {
+					return Promise.allSettled([durableMirror]).then(async ([mirror]) => {
 						this.throwIfReplicationOwnershipLifecycleInactive(
 							ownershipLifecycleController,
 						);
-						const rejected =
-							settled[0]?.status === "rejected"
-								? (settled[0] as PromiseRejectedResult).reason
-								: undefined;
+						// A mirror can reject without a reason before writing any blocks.
 						if (
 							missingCommittedHash ||
 							missingCommittedCids.length > 0 ||
-							rejected !== undefined
+							mirror.status === "rejected"
 						) {
 							durableWrapper.cancelNativeDeleteCleanup?.(
 								nativeDeleteCleanupToken,
 							);
 							const cause =
-								rejected === undefined
-									? new Error(
+								mirror.status === "rejected"
+									? mirror.reason
+									: new Error(
 											missingCommittedHash
 												? "Native batch commit returned an entry with no CID to mirror"
 												: `Native committed blocks are missing from the hot store: ${missingCommittedCids.join(", ")}`,
-										)
-									: rejected;
+										);
 							const rejectedCids =
 								cause instanceof NativeDurableCommitError
 									? cause.failedCids.filter((cid) =>
@@ -14611,11 +14608,9 @@ export class SharedLog<
 							}
 							return rollbackCommitted(cause);
 						}
-						const nativeCommitOwnershipToken =
-							settled[0]?.status === "fulfilled" ? settled[0].value : undefined;
 						return preparedRows.map((row) => ({
 							...row,
-							nativeCommitOwnershipToken,
+							nativeCommitOwnershipToken: mirror.value,
 						}));
 					});
 				},
