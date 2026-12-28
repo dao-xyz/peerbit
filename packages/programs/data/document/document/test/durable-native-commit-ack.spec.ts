@@ -3054,6 +3054,44 @@ describe("durable native commit acknowledgement", function () {
 	}
 
 	for (const batching of [undefined, "required"] as const) {
+		it(`rejects a native batch when the durable presence check rejects without a reason (${batching ?? "default"})`, async () => {
+			const { store, wrapper, durable } = await openStore();
+			const mirror = sinon.spy(wrapper, "mirrorManyToDurable");
+			const write = sinon.spy(durable, "putKnownMany");
+			const presence = sinon.stub(durable, "hasMany").callThrough();
+			presence.onFirstCall().callsFake(() => Promise.reject());
+			try {
+				const result = await store.docs
+					.putMany(
+						["first", "second"].map((id) => new Document({ id, name: id })),
+						{ batching, unique: true, target: "none" },
+					)
+					.then(
+						() => undefined,
+						(error: unknown) => error,
+					);
+				expect(mirror.calledOnce).equal(true);
+				expect(write.called).equal(false);
+				let failure = result;
+				if (batching === "required") {
+					expect(result).instanceOf(DocumentBatchCommitError);
+					expect((result as DocumentBatchCommitError).retrySafe).equal(false);
+					failure = (result as DocumentBatchCommitError).cause;
+				}
+				expect(failure).instanceOf(NativeDurableCommitError);
+				expect((failure as NativeDurableCommitError).cause).equal(undefined);
+				expect((failure as NativeDurableCommitError).failedCids).deep.equal(
+					presence.firstCall.args[0],
+				);
+				expect(store.docs.log.log.length).equal(0);
+				expect(await store.docs.index.getSize()).equal(0);
+			} finally {
+				presence.restore();
+				write.restore();
+				mirror.restore();
+			}
+		});
+
 		it(`uses one durable barrier for a native batch and reports its failure (${batching ?? "default"})`, async () => {
 			const { store, wrapper, durable, backbone } = await openStore();
 			const docs = [
