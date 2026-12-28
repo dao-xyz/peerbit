@@ -22969,26 +22969,44 @@ export class SharedLog<
 		blockPresence?: Promise<boolean[]>,
 	) {
 		if (!hashes.length) return [];
-		const [blocks, rows] = await Promise.all([
-			blockPresence ?? this.remoteBlocks.localStore.hasMany(hashes),
-			Promise.all(
-				hashes.map(async (hash) => {
-					const [lower, coordinate] = await Promise.all([
-						this.log.entryIndex.properties.index.get(toId(hash), {
-							shape: { hash: true },
-						}),
-						this._coordinates.getAuthoritativeCoordinateEntryForReceipt(hash),
-					]);
-					return lower && coordinate && coordinate.gid === coordinate.meta.gid
-						? { hash, coordinate }
-						: undefined;
-				}),
-			),
-		]);
-		return rows.filter(
-			(row, i): row is NonNullable<typeof row> =>
-				row != null && blocks[i] === true,
-		);
+		const blocks =
+			blockPresence ?? this.remoteBlocks.localStore.hasMany(hashes);
+		const lower = [];
+		const coordinates = [];
+		try {
+			for (const hash of hashes) {
+				lower.push(
+					this.log.entryIndex.properties.index.get(toId(hash), {
+						shape: { hash: true },
+					}),
+				);
+				coordinates.push(
+					this._coordinates.getAuthoritativeCoordinateEntryForReceipt(hash),
+				);
+			}
+			const [present, entries, positions] = await Promise.all([
+				blocks,
+				Promise.all(lower),
+				Promise.all(coordinates),
+			]);
+			const rows = [];
+			for (const [i, coordinate] of positions.entries()) {
+				if (
+					present[i] === true &&
+					entries[i] &&
+					coordinate &&
+					coordinate.gid === coordinate.meta.gid
+				) {
+					rows.push({ hash: hashes[i]!, coordinate });
+				}
+			}
+			return rows;
+		} catch (error) {
+			// A rejected read (or synchronous adapter throw) must not release
+			// the mutation queue and its terminal fence with sibling reads in flight.
+			await Promise.allSettled([blocks, ...lower, ...coordinates]);
+			throw error;
+		}
 	}
 
 	private async commitPersistedReceipts(

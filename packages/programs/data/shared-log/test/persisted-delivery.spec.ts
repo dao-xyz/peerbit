@@ -5124,6 +5124,68 @@ describe("append delivery options — persisted receipts", function () {
 		expect(calls).to.equal(3);
 	});
 
+	for (const failingRead of [
+		"same row",
+		"other row",
+		"blocks",
+		"lower",
+	] as const) {
+		it(`drains outstanding receipt reads before releasing a failed turn (${failingRead})`, async () => {
+			const { log, a, b, block, request, waitQueued, release } =
+				await openReceiptReceiver();
+			const failure = new Error("failed receipt read");
+			const slow = pDefer<void>();
+			const started = pDefer<void>();
+			const lower = log.log.entryIndex.properties.index;
+			const hold = async () => {
+				started.resolve();
+				await slow.promise;
+			};
+			const get = sinon.stub(lower, "get").callThrough();
+			if (failingRead === "lower") get.onFirstCall().rejects(failure);
+			else get.onFirstCall().callsFake(hold);
+			if (failingRead === "blocks" || failingRead === "lower") {
+				// The first call is the admission preflight, outside the queue.
+				const store = log.remoteBlocks.localStore;
+				const probe = sinon.stub(store, "hasMany").callThrough().onSecondCall();
+				if (failingRead === "blocks") probe.rejects(failure);
+				else probe.callsFake(hold);
+			} else {
+				const read = sinon
+					.stub(log._coordinates, "getAuthoritativeCoordinateEntryForReceipt")
+					.callThrough();
+				if (failingRead === "same row") read.onFirstCall().throws(failure);
+				else read.onSecondCall().rejects(failure);
+			}
+			const result = Promise.allSettled([request("first", [a, b])]);
+			const next = sinon.spy(async () => {});
+			try {
+				await waitQueued(1);
+				await release();
+				await started.promise;
+				const follower = log.withReplicationRangeMutationQueue(next);
+				const drained = sinon.spy();
+				const fence = log.drainReplicationRangeMutationQueue().then(drained);
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				expect(next.called).to.equal(false);
+				expect(drained.called).to.equal(false);
+				expect(log._persistedReceiptRequestsInFlightTotal).to.equal(1);
+				slow.resolve();
+				expect(await result).to.deep.equal([
+					{ status: "rejected", reason: failure },
+				]);
+				await Promise.all([follower, fence]);
+				expect(next.calledOnce).to.equal(true);
+				expect(block.barrier.called).to.equal(false);
+				expect(log._persistedReceiptRequestsInFlightTotal).to.equal(0);
+			} finally {
+				slow.resolve();
+				await release();
+				await result;
+			}
+		});
+	}
+
 	it("rejects every grouped receipt on barrier failure and frees its ingress slots", async () => {
 		const { log, a, b, block, request, waitQueued, release } =
 			await openReceiptReceiver();
