@@ -8602,6 +8602,29 @@ export class NativeBackboneMemoryCoordinatePersistenceStore
 // reason so even a reasonless failure prevents appending behind a torn tail.
 type CoordinatePersistenceFailure = { reason: unknown };
 
+// An append can reject after changing the WAL, before the persistence queue
+// sees a successful mutation. Fence queued recovery as well as future appends.
+const coordinateAppendFailures = new WeakMap<
+	NativeBackboneCoordinatePersistenceStore,
+	CoordinatePersistenceFailure
+>();
+
+const assertAppendHealthy = (
+	store: NativeBackboneCoordinatePersistenceStore,
+) => {
+	const failed = coordinateAppendFailures.get(store);
+	if (failed) throw failed.reason;
+};
+
+const failCoordinateAppend = (
+	store: NativeBackboneCoordinatePersistenceStore,
+	reason: unknown,
+): never => {
+	assertAppendHealthy(store);
+	coordinateAppendFailures.set(store, { reason });
+	throw reason;
+};
+
 export class NativeBackboneNodeCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
@@ -8614,7 +8637,6 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 	>();
 	private readonly filePaths = new Map<string, string>();
 	private directoryEnsured = false;
-	private appendFailure?: CoordinatePersistenceFailure;
 	readonly readLimited?: (
 		name: string,
 		maxBytes: number,
@@ -8879,33 +8901,23 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 	}
 
 	async append(name: string, bytes: Uint8Array): Promise<void> {
-		if (this.appendFailure !== undefined) {
-			throw this.appendFailure.reason;
-		}
+		assertAppendHealthy(this);
 		const fs = await this.ensureDirectory();
 		const path = await this.filePath(name);
 		const handle = await this.appendHandle(fs, path);
 		if (handle) {
 			let offset = 0;
 			while (offset < bytes.byteLength) {
-				let result: { bytesWritten: number };
 				try {
-					result = await handle.write(bytes.subarray(offset));
-				} catch (error) {
-					// FileHandle.write does not expose progress on rejection, even for the
-					// first call, so a partial tail can not be ruled out.
-					this.appendFailure ??= { reason: error };
-					throw this.appendFailure.reason;
-				}
-				try {
+					const result = await handle.write(bytes.subarray(offset));
 					offset += validateCoordinatePersistenceWriteProgress(
 						result.bytesWritten,
 						bytes.byteLength - offset,
 						"Node coordinate WAL",
 					);
 				} catch (error) {
-					this.appendFailure ??= { reason: error };
-					throw this.appendFailure.reason;
+					// A rejected FileHandle.write does not report partial progress.
+					failCoordinateAppend(this, error);
 				}
 			}
 			return;
@@ -8915,8 +8927,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		} catch (error) {
 			// appendFile does not report partial progress. Conservatively prevent a
 			// later append from landing behind a possibly torn tail.
-			this.appendFailure ??= { reason: error };
-			throw this.appendFailure.reason;
+			failCoordinateAppend(this, error);
 		}
 	}
 
@@ -9056,8 +9067,6 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 export class NativeBackboneOPFSCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
-	private appendFailure?: CoordinatePersistenceFailure;
-
 	constructor(private readonly directory: NativeBackboneOPFSDirectoryHandle) {}
 
 	static async create(options?: {
@@ -9161,9 +9170,7 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 	}
 
 	async append(name: string, bytes: Uint8Array): Promise<void> {
-		if (this.appendFailure !== undefined) {
-			throw this.appendFailure.reason;
-		}
+		assertAppendHealthy(this);
 		const handle = await this.directory.getFileHandle(
 			validateCoordinatePersistenceName(name),
 			{ create: true },
@@ -9176,9 +9183,10 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 				// Main-thread OPFS and some browser contexts do not expose sync handles.
 			}
 			if (access) {
-				const originalSize = access.getSize();
-				let offset = 0;
+				let originalSize: number | undefined;
 				try {
+					originalSize = access.getSize();
+					let offset = 0;
 					while (offset < bytes.byteLength) {
 						offset += validateCoordinatePersistenceWriteProgress(
 							access.write(bytes.subarray(offset), {
@@ -9191,16 +9199,22 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 					access.flush?.();
 					return;
 				} catch (error) {
+					if (originalSize === undefined) throw error;
 					try {
 						access.truncate?.(originalSize);
 						access.flush?.();
 					} catch {
 						// The sticky error below prevents appending behind a torn tail.
 					}
-					this.appendFailure ??= { reason: error };
-					throw this.appendFailure.reason;
+					failCoordinateAppend(this, error);
 				} finally {
-					access.close();
+					try {
+						access.close();
+					} catch (error) {
+						// Keep any earlier failure. If only close failed, the prefix
+						// may already be durable and cannot safely be retried.
+						if (originalSize !== undefined) failCoordinateAppend(this, error);
+					}
 				}
 			}
 		}
@@ -9217,8 +9231,7 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 				// Preserve the first error; the adapter is terminal either way.
 			}
 			// Async OPFS reports no write progress, so failure may leave a torn tail.
-			this.appendFailure ??= { reason: error };
-			throw this.appendFailure.reason;
+			failCoordinateAppend(this, error);
 		}
 	}
 
@@ -9265,13 +9278,6 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 
 const nodeCoordinateStoreFlush =
 	NativeBackboneNodeCoordinatePersistenceStore.prototype.flush;
-
-// A threshold drain can fail after writing. Both the buffer and the
-// persistence queue must reject subsequent work, including queued hydrate.
-const bufferedAppendFailures = new WeakMap<
-	NativeBackboneCoordinatePersistenceStore,
-	{ reason: unknown }
->();
 
 export class NativeBackboneBufferedCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
@@ -9400,8 +9406,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 	}
 
 	async append(name: string, bytes: Uint8Array): Promise<void> {
-		const failed = bufferedAppendFailures.get(this);
-		if (failed) throw failed.reason;
+		assertAppendHealthy(this);
 		// Ownership of `bytes` is handed over by the persistence store
 		// contract, so the chunk is buffered without a defensive copy.
 		this.buffer(name).push(bytes);
@@ -9415,8 +9420,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 			} catch (reason) {
 				// A threshold flush can fail *after* the inner append succeeded.
 				// Never append a retry behind an indeterminate prefix or header.
-				bufferedAppendFailures.set(this, { reason });
-				throw reason;
+				failCoordinateAppend(this, reason);
 			}
 		}
 	}
@@ -9733,8 +9737,7 @@ export class NativeBackboneCoordinatePersistence {
 		if (this.persistenceFailure !== undefined) {
 			throw this.persistenceFailure.reason;
 		}
-		const failed = bufferedAppendFailures.get(this.store);
-		if (failed) throw failed.reason;
+		assertAppendHealthy(this.store);
 	}
 
 	private resetJournalTracking(): void {
