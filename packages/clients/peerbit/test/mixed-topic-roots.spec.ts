@@ -76,6 +76,36 @@ describe("mixed bootstrap and dial topic roots", function () {
 	}
 
 	(isNode ? it : it.skip)(
+		"broadcasts to a neighbour that uses another root",
+		async () => {
+			const { bootstrapped } = await createBootstrappedPeer();
+			const dialOnly = await createPeer();
+			await dialOnly.dial(bootstrapped.getMultiaddrs()[0]!);
+			const topic = "mixed-root-broadcast";
+			const pubsubs = [bootstrapped, dialOnly].map((p) => p.services.pubsub);
+			const received = pubsubs.map((pubsub) => {
+				const messages: number[] = [];
+				pubsub.addEventListener("data", ({ detail }) => {
+					if (detail.data.topics.includes(topic)) {
+						messages.push(detail.data.data[0]!);
+					}
+				});
+				return messages;
+			});
+			await Promise.all(pubsubs.map((pubsub) => pubsub.subscribe(topic)));
+			await waitForResolved(() => {
+				for (const pubsub of pubsubs) {
+					expect(pubsub.getSubscribers(topic)).to.have.length(2);
+				}
+			});
+			for (const [i, pubsub] of pubsubs.entries()) {
+				await pubsub.publish(new Uint8Array([i]), { topics: [topic] });
+				await waitForResolved(() => expect(received[1 - i]).to.deep.equal([i]));
+			}
+		},
+	);
+
+	(isNode ? it : it.skip)(
 		"removes and restores direct subscriptions in both root modes",
 		async () => {
 			const { rootHash, bootstrapped } = await createBootstrappedPeer();

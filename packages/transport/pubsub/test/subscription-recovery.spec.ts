@@ -285,7 +285,7 @@ describe("pubsub (subscription recovery)", function () {
 		const { internals, shardTopic } = channelState(pubsub!, topic);
 		const sameShard: string[] = [];
 		let other = "";
-		for (let i = 0; sameShard.length < 3 || !other; i++) {
+		for (let i = 0; sameShard.length < 2 || !other; i++) {
 			const candidate = `recovery-topic-${i}`;
 			if (internals.getShardTopicForUserTopic(candidate) === shardTopic) {
 				sameShard.push(candidate);
@@ -293,15 +293,13 @@ describe("pubsub (subscription recovery)", function () {
 				other ||= candidate;
 			}
 		}
-		const [second, tracked, pending] = sameShard;
+		const [second, tracked] = sameShard;
 		await Promise.all([
 			pubsub!.subscribe(topic),
 			pubsub!.subscribe(second),
 			pubsub!.subscribe(other),
 		]);
 		internals.initializeTopic(tracked);
-		internals.initializeTopic(pending);
-		internals.pendingSubscriptions.add(pending);
 		const state = channelState(pubsub!, topic).state;
 		const messages: Subscribe[] = [];
 		const published = sinon
@@ -389,7 +387,6 @@ describe("pubsub (subscription recovery)", function () {
 	for (const { changed, reply } of [
 		{ changed: "stops", reply: false },
 		{ changed: "replaces the peer", reply: false },
-		{ changed: "unsubscribes", reply: false },
 		{ changed: "stops", reply: true },
 		{ changed: "replaces the peer", reply: true },
 	] as const) {
@@ -429,7 +426,7 @@ describe("pubsub (subscription recovery)", function () {
 				await entered.promise;
 				if (changed === "stops") {
 					await pubsub!.stop();
-				} else if (changed === "replaces the peer") {
+				} else {
 					await internals._removePeer(remote!.publicKey);
 					const replacement = pubsub!.addPeer(
 						remote!.peerId,
@@ -438,8 +435,6 @@ describe("pubsub (subscription recovery)", function () {
 						"direct-signing-replacement",
 					);
 					expect(replacement).not.to.equal(peer);
-				} else {
-					await pubsub!.unsubscribe(topic);
 				}
 				gate.resolve();
 				await pending;
@@ -480,15 +475,15 @@ describe("pubsub (subscription recovery)", function () {
 		const failedPublish = sinon
 			.stub(failed.state.channel, "publish")
 			.resolves();
-		const error = await internals
-			._subscribe([
-				{ key: failedTopic, counter: 1 },
-				{ key: topic, counter: 1 },
-			])
-			.then(
-				(): undefined => undefined,
-				(error: unknown) => error,
-			);
+		const announce = sinon.spy(internals, "announceChanges");
+		await Promise.all([
+			pubsub!.subscribe(failedTopic),
+			pubsub!.subscribe(topic),
+		]);
+		const error = await (announce.firstCall.returnValue as Promise<void>).then(
+			(): undefined => undefined,
+			(error: unknown) => error,
+		);
 		expect(error).to.equal(expected);
 		expect(successfulPublish.calledOnce).to.equal(true);
 		const message = decodePublish(

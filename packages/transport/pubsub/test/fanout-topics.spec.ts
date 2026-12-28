@@ -297,7 +297,8 @@ describe("pubsub (fanout topics)", function () {
 			configureBootstraps([1, 2]);
 
 			// Direct membership discovery is allowed, but application data must still
-			// travel over the shard overlay instead of the direct pubsub protocol.
+			// travel over the shard overlay instead of the direct pubsub protocol, to
+			// everyone who has been heard there.
 			const subscribesByPeer = new Array<number>(session.peers.length).fill(0);
 			const directDataByPeer = new Array<number>(session.peers.length).fill(0);
 			for (const [i, peer] of session.peers.entries()) {
@@ -342,10 +343,18 @@ describe("pubsub (fanout topics)", function () {
 				});
 			}
 
-			const payload = new Uint8Array([1, 2, 3, 4]);
-			await session.peers[2].services.pubsub.publish(payload, {
-				topics: [TOPIC],
+			const publisher = session.peers[2].services.pubsub;
+			const { topics, subscribersOnOverlay } = publisher as any;
+			await waitForResolved(() => {
+				for (const { services } of session.peers.slice(0, 2)) {
+					const subscriber = topics
+						.get(TOPIC)
+						.get(services.pubsub.publicKeyHash);
+					expect(subscribersOnOverlay.has(subscriber)).to.equal(true);
+				}
 			});
+			const payload = new Uint8Array([1, 2, 3, 4]);
+			await publisher.publish(payload, { topics: [TOPIC] });
 
 			await waitForResolved(() => {
 				expect(subscribesByPeer.some((count) => count > 0)).to.equal(true);
@@ -561,7 +570,7 @@ describe("pubsub (fanout topics)", function () {
 		}
 	});
 
-	it("tracks pending subscribe immediately and cleans up if cancelled before debounce", async () => {
+	it("listens from the moment it subscribes until everyone who did has left", async () => {
 		const { session } = await createSession(1, {
 			pubsub: {
 				subscriptionDebounceDelay: 500,
@@ -572,19 +581,21 @@ describe("pubsub (fanout topics)", function () {
 			const topic = "pending-subscribe-topic";
 			const pubsub = session.peers[0]!.services.pubsub as any;
 
-			const subscribePromise = pubsub.subscribe(topic);
-			expect(pubsub.topics.has(topic)).to.equal(true);
-			expect(pubsub.subscriptions.has(topic)).to.equal(false);
-			expect(pubsub.pendingSubscriptions.has(topic)).to.equal(true);
-			expect(pubsub.getSubscriptionOverlap([topic])).to.deep.equal([topic]);
-
-			const removed = await pubsub.unsubscribe(topic);
-			expect(removed).to.equal(false);
-			expect(pubsub.pendingSubscriptions.has(topic)).to.equal(false);
-			expect(pubsub.subscriptions.has(topic)).to.equal(false);
+			const subscribed = [pubsub.subscribe(topic), pubsub.subscribe(topic)];
+			const listens = () => {
+				expect(pubsub.topics.has(topic)).to.equal(true);
+				expect(pubsub.getSubscribers(topic)).to.deep.equal([pubsub.publicKey]);
+				expect(pubsub.getSubscriptionOverlap([topic])).to.deep.equal([topic]);
+			};
+			listens();
+			expect(await pubsub.unsubscribe(topic)).to.equal(true);
+			listens();
+			expect(await pubsub.unsubscribe(topic)).to.equal(true);
 			expect(pubsub.topics.has(topic)).to.equal(false);
+			expect(pubsub.getSubscribers(topic)).to.equal(undefined);
+			expect(await pubsub.unsubscribe(topic)).to.equal(false);
 
-			await subscribePromise;
+			await Promise.all(subscribed);
 		} finally {
 			await session.stop();
 		}

@@ -119,6 +119,28 @@ describe("rpc", () => {
 			await session.stop();
 		});
 
+		it("opens while pubsub still joins the topic", async () => {
+			const pubsub = session.peers[2].services.pubsub as any;
+			const subscribe = pubsub.subscribe.bind(pubsub);
+			let subscribed: Promise<void> | undefined;
+			pubsub.subscribe = (topic: string) => {
+				subscribed = subscribe(topic);
+				return new Promise(() => {});
+			};
+			const late = deserialize(serialize(responder), RPCTest);
+			await session.peers[2].open(late);
+			expect(subscribed).to.exist;
+			expect([...(await late.getReady()).keys()]).to.include(
+				session.peers[2].identity.publicKey.hashcode(),
+			);
+			await late.waitFor(session.peers[0].peerId);
+			const [result] = await late.query.request(
+				new Body({ arr: new Uint8Array([4]) }),
+				{ amount: 1 },
+			);
+			expect(result.response.arr).to.deep.equal(new Uint8Array([4]));
+		});
+
 		it("any", async () => {
 			const requestEventFromResponder: CustomEvent<RequestEvent<Body>>[] = [];
 			const responseEventsFromResponder: CustomEvent<ResponseEvent<Body>>[] =
@@ -748,7 +770,7 @@ describe("rpc", () => {
 					.get("topic")
 					.get(responder.node.identity.publicKey.hashcode()).data,
 			).equal(undefined);
-			await responder.query.subscribe();
+			responder.query.subscribe();
 			await waitForResolved(
 				() =>
 					expect(
@@ -757,7 +779,7 @@ describe("rpc", () => {
 							.get(responder.node.identity.publicKey.hashcode()),
 					).to.exist,
 			);
-			await responder.query.subscribe();
+			responder.query.subscribe();
 
 			// no change since already subscribed
 			expect(

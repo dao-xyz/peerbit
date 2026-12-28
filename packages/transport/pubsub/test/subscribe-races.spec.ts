@@ -20,7 +20,6 @@ import {
 	type DeliveryMode,
 	MessageHeader,
 	NotStartedError,
-	getMsgId,
 } from "@peerbit/stream-interface";
 import { AbortError, delay, waitForResolved } from "@peerbit/time";
 import { expect } from "chai";
@@ -388,30 +387,24 @@ describe("pubsub (subscribe race regressions)", function () {
 			return { entered: entered.promise, release: release.resolve };
 		};
 
-		it("renews both batches after completed stop/start without restoring old subscriptions", async () => {
+		it("announces after a completed stop/start without restoring old subscriptions", async () => {
 			const { pubsub, internals, topic, shardTopic } = await prepare();
 			await pubsub.subscribe("old-subscription");
-			const subscribe = internals.debounceSubscribeAggregator;
-			const unsubscribe = internals.debounceUnsubscribeAggregator;
 			await pubsub.stop();
 			await pubsub.start();
-			expect(internals.debounceSubscribeAggregator).to.not.equal(subscribe);
-			expect(internals.debounceUnsubscribeAggregator).to.not.equal(unsubscribe);
 			expect(internals.subscriptions.size).to.equal(0);
 			await pubsub.subscribe(topic);
 			expect(internals.subscriptions.get(topic)?.counter).to.equal(1);
-			expect(internals.pendingSubscriptions.size).to.equal(0);
 			const current = internals.fanoutChannels.get(shardTopic);
 			expect(current).to.exist;
 			expect(current.root).to.equal(pubsub.publicKeyHash);
 			expect(internals.shardRefCounts.get(shardTopic)).to.equal(1);
 			const published = sinon.spy(current.channel, "publish");
-			const announced = sinon.spy(internals, "_announceUnsubscribe");
+			const announced = sinon.spy(internals, "announceChanges");
 			expect(await pubsub.unsubscribe(topic)).to.equal(true);
 			expect(internals.subscriptions.has(topic)).to.equal(false);
-			await internals.debounceUnsubscribeAggregator.flush();
+			await waitForResolved(() => expect(published.calledOnce).to.be.true);
 			expect(announced.calledOnce).to.equal(true);
-			expect(published.calledOnce).to.equal(true);
 			const message = DataMessage.from(
 				new Uint8ArrayList(published.firstCall.args[0]),
 			);
@@ -420,16 +413,14 @@ describe("pubsub (subscribe race regressions)", function () {
 			);
 		});
 
-		it("preserves the active pair and queued reference counts on idempotent start", async () => {
+		it("preserves reference counts and what is to be announced on idempotent start", async () => {
 			const { pubsub, internals, topic } = await prepare();
-			const subscribe = internals.debounceSubscribeAggregator;
-			const unsubscribe = internals.debounceUnsubscribeAggregator;
+			const announced = sinon.spy(internals, "announceChanges");
 			const first = pubsub.subscribe(topic);
 			const second = pubsub.subscribe(topic);
 			await pubsub.start();
-			expect(internals.debounceSubscribeAggregator).to.equal(subscribe);
-			expect(internals.debounceUnsubscribeAggregator).to.equal(unsubscribe);
 			await Promise.all([first, second]);
+			expect(announced.calledOnce).to.equal(true);
 			expect(internals.subscriptions.get(topic)?.counter).to.equal(2);
 			expect(await pubsub.unsubscribe(topic)).to.equal(true);
 			expect(internals.subscriptions.get(topic)?.counter).to.equal(1);
@@ -437,7 +428,7 @@ describe("pubsub (subscribe race regressions)", function () {
 
 		it("cancels an old pending batch instead of replaying it after restart", async () => {
 			const { pubsub, internals, topic } = await prepare();
-			const admitted = sinon.spy(internals, "_subscribe");
+			const admitted = sinon.spy(internals, "announceChanges");
 			const pending = pubsub.subscribe("old-pending-subscription");
 			await pubsub.stop();
 			await pending;
@@ -446,7 +437,6 @@ describe("pubsub (subscribe race regressions)", function () {
 			await pubsub.subscribe(topic);
 			expect(admitted.calledOnce).to.equal(true);
 			expect([...internals.subscriptions.keys()]).to.deep.equal([topic]);
-			expect(internals.pendingSubscriptions.size).to.equal(0);
 		});
 
 		it("does not sign an old subscribe after its join crosses a completed restart", async () => {
@@ -456,7 +446,7 @@ describe("pubsub (subscribe race regressions)", function () {
 				"ensureFanoutChannel",
 				([shard]) => shard === shardTopic,
 			);
-			const admitted = sinon.spy(internals, "_subscribe");
+			const admitted = sinon.spy(internals, "announceChanges");
 			const signed = sinon.spy(internals, "createMessage");
 			const pending = pubsub.subscribe(topic);
 			try {
@@ -487,10 +477,7 @@ describe("pubsub (subscribe race regressions)", function () {
 							? message instanceof Subscribe
 							: message instanceof Unsubscribe;
 					});
-					const admitted = sinon.spy(
-						internals,
-						operation === "subscribe" ? "_subscribe" : "_announceUnsubscribe",
-					);
+					const admitted = sinon.spy(internals, "announceChanges");
 					const pending = pubsub[operation](topic);
 					try {
 						await gate.entered;
@@ -531,7 +518,7 @@ describe("pubsub (subscribe race regressions)", function () {
 			await internals.ensureFanoutChannel(shardTopic);
 			const old = internals.fanoutChannels.get(shardTopic).channel;
 			const gate = gateFirst(old, "publish", () => true);
-			const admitted = sinon.spy(internals, "_subscribe");
+			const admitted = sinon.spy(internals, "announceChanges");
 			const pending = pubsub.subscribe(topic);
 			try {
 				await gate.entered;
@@ -555,7 +542,7 @@ describe("pubsub (subscribe race regressions)", function () {
 			it(`retains subscribe signing failure visibility ${restart ? "after completed restart" : "while active"}`, async () => {
 				const { pubsub, internals, topic } = await prepare();
 				const failure = new Error(`subscribe-signing-sentinel-${restart}`);
-				const expected = `Debounced subscribe failed: ${failure.message}`;
+				const expected = `Failed to announce topics: ${failure.message}`;
 				const entered = deferred();
 				const gate = deferred();
 				const logged = deferred();
@@ -625,7 +612,7 @@ describe("pubsub (subscribe race regressions)", function () {
 				skipRecipientValidation: true,
 			});
 			const payload = dataMessageBytes(embedded);
-			const messageId = await getMsgId(payload);
+			const countSeen = sinon.spy(internals, "countSeen");
 			const receive = (state = channelState) =>
 				state.onData(new CustomEvent("data", { detail: { payload } }));
 			const replace = async () => {
@@ -647,9 +634,7 @@ describe("pubsub (subscribe race regressions)", function () {
 					shardTopic,
 					receiver.publicKeyHash,
 				);
-				// Isolate inbound owner revision fencing via an internal channel reopen;
-				// the batching lifecycle suite covers the public subscribe restart contract.
-				await internals._subscribe([{ key: topic, counter: 1 }]);
+				await receiver.subscribe(topic);
 				const replacement = internals.fanoutChannels.get(shardTopic);
 				expect(receiver.started).to.equal(true);
 				expect(replacement.channel).to.not.equal(channelState.channel);
@@ -662,7 +647,7 @@ describe("pubsub (subscribe race regressions)", function () {
 				shardTopic,
 				channelState,
 				payload,
-				messageId,
+				countSeen,
 				receive,
 				replace,
 				restart,
@@ -686,7 +671,7 @@ describe("pubsub (subscribe race regressions)", function () {
 		};
 
 		it("dispatches a verified active payload once across data and unicast", async () => {
-			const { receiver, internals, channelState, payload, messageId, receive } =
+			const { receiver, channelState, payload, countSeen, receive } =
 				await prepare();
 			const dispatched = deferred();
 			const data = sinon.spy(() => dispatched.resolve());
@@ -701,20 +686,20 @@ describe("pubsub (subscribe race regressions)", function () {
 				);
 				await delay(0);
 				expect(data.calledOnce).to.equal(true);
-				expect(internals.seenCache.get(messageId)).to.equal(2);
+				expect(countSeen.callCount).to.equal(2);
 			} finally {
 				receiver.removeEventListener("data", data);
 			}
 		});
 
 		it("does not let an old channel consume a payload while hashing", async () => {
-			const { internals, messageId, receive, replace } = await prepare();
+			const { internals, countSeen, receive, replace } = await prepare();
 			const process = sinon.spy(internals, "processShardPubSubMessage");
 			receive();
 			const replacement = await replace();
 			await delay(0);
 			expect(process.called).to.equal(false);
-			expect(internals.seenCache.get(messageId)).to.equal(undefined);
+			expect(countSeen.called).to.equal(false);
 			receive(replacement);
 			await waitForResolved(() => expect(process.calledOnce).to.equal(true));
 		});
@@ -724,7 +709,7 @@ describe("pubsub (subscribe race regressions)", function () {
 			"internal channel reopen after stop/start",
 		] as const) {
 			it(`fences verification across ${transition} without consuming its replacement's payload`, async () => {
-				const { receiver, internals, messageId, receive, replace, restart } =
+				const { receiver, internals, countSeen, receive, replace, restart } =
 					await prepare();
 				const entered = deferred();
 				const gate = deferred();
@@ -752,7 +737,7 @@ describe("pubsub (subscribe race regressions)", function () {
 					expect(verify.calledOnce).to.equal(true);
 					expect(updateSession.called).to.equal(false);
 					expect(process.called).to.equal(false);
-					expect(internals.seenCache.get(messageId)).to.equal(undefined);
+					expect(countSeen.called).to.equal(false);
 					receive(replacement);
 					await waitForResolved(() =>
 						expect(process.calledOnce).to.equal(true),
@@ -1035,6 +1020,95 @@ describe("pubsub (subscribe race regressions)", function () {
 			expect(aTopics?.has(b.publicKeyHash)).to.equal(true);
 			expect(bTopics?.has(a.publicKeyHash)).to.equal(true);
 		});
+	});
+
+	it("sends a broadcast directly to a neighbour until it is heard on the overlay", async () => {
+		session = await createDisconnectedSession(2);
+		await session.connect();
+		const [sender, receiver] = session.peers.map(
+			({ services }) => services.pubsub,
+		) as [TopicControlPlane, TopicControlPlane];
+		await waitForNeighbour(sender, receiver);
+		const topic = "neighbour-broadcast";
+		const received: number[] = [];
+		receiver.addEventListener("data", ({ detail }) => {
+			if (detail.data.topics.includes(topic)) {
+				received.push(detail.data.data[0]!);
+			}
+		});
+		const directSends = sinon.spy(sender, "publishMessage");
+		const publish = async (value: number) => {
+			const id = await sender.publish(new Uint8Array([value]), {
+				topics: [topic],
+			});
+			return directSends
+				.getCalls()
+				.filter(({ args }) => bytesEqual((args[1] as DataMessage).id, id!))
+				.length;
+		};
+
+		const internals = receiver as any;
+		const ensureFanoutChannel = internals.ensureFanoutChannel.bind(receiver);
+		let join!: () => void;
+		const mayJoin = new Promise<void>((resolve) => (join = resolve));
+		internals.ensureFanoutChannel = async (...args: unknown[]) => {
+			await mayJoin;
+			return ensureFanoutChannel(...args);
+		};
+		await sender.subscribe(topic);
+		const subscribed = receiver.subscribe(topic);
+		const { topics, subscribersOnOverlay } = sender as any;
+		const subscriber = () => topics.get(topic).get(receiver.publicKeyHash);
+		await waitForResolved(() => expect(subscriber()).to.exist);
+		expect(await publish(1)).to.equal(1);
+		await waitForResolved(() => expect(received).to.deep.equal([1]));
+
+		join();
+		await subscribed;
+		await waitForResolved(
+			() => expect(subscribersOnOverlay.has(subscriber())).to.be.true,
+		);
+		expect(await publish(2)).to.equal(0);
+		await waitForResolved(() => expect(received).to.deep.equal([1, 2]));
+
+		// It is on the overlay, but we have not heard it there.
+		subscribersOnOverlay.delete(subscriber());
+		expect(await publish(3)).to.equal(1);
+		expect(await publish(4)).to.equal(1);
+		await waitForResolved(() => expect(received).to.include(4));
+		await delay(100);
+		expect([...received].sort()).to.deep.equal([1, 2, 3, 4]);
+	});
+
+	it("announces a topic while the overlay of an earlier one cannot be joined", async () => {
+		session = await createDisconnectedSession(2);
+		await session.connect();
+		const [sender, receiver] = session.peers.map(
+			({ services }) => services.pubsub,
+		) as [TopicControlPlane, TopicControlPlane];
+		await waitForNeighbour(sender, receiver);
+		const internals = sender as any;
+		const [stuck, reachable] = ["unreachable-topic", "reachable-topic"].map(
+			(topic) => internals.getShardTopicForUserTopic(topic),
+		);
+		expect(stuck).to.not.equal(reachable);
+		const ensureFanoutChannel = internals.ensureFanoutChannel.bind(sender);
+		const joining = deferred();
+		internals.ensureFanoutChannel = async (shard: string, options: any) => {
+			if (shard !== stuck) return ensureFanoutChannel(shard, options);
+			joining.resolve();
+			return new Promise<void>(() => {});
+		};
+		await receiver.subscribe("reachable-topic");
+		void sender.subscribe("unreachable-topic");
+		await joining.promise;
+
+		await sender.subscribe("reachable-topic");
+		await waitForResolved(() =>
+			expect(receiver.topics.get("reachable-topic")).to.have.key(
+				sender.publicKeyHash,
+			),
+		);
 	});
 
 	it("does not drop reconciliation requested during an in-flight pass", async () => {
@@ -4486,8 +4560,7 @@ describe("pubsub (subscribe race regressions)", function () {
 		await waitForNeighbour(a, b);
 
 		const pendingSubscribe = a.subscribe(TOPIC);
-		const removed = await a.unsubscribe(TOPIC);
-		expect(removed).to.equal(false);
+		expect(await a.unsubscribe(TOPIC)).to.equal(true);
 
 		await b.subscribe(TOPIC);
 
