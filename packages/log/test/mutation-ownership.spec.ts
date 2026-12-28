@@ -331,6 +331,53 @@ describe("native mutation ownership", () => {
 		});
 	}
 
+	it("keeps the idle deadline when a queued receipt finds its hashes already flushed", async () => {
+		const entries = await Promise.all(
+			[1, 2].map((value) =>
+				EntryV0.create({
+					store,
+					identity,
+					encoding: NO_ENCODING,
+					data: Uint8Array.of(value),
+					deferStore: true,
+					meta: { next: [] },
+				}),
+			),
+		);
+		const index = log.entryIndex;
+		const clock = sinon.useFakeTimers({
+			now: Date.now(),
+			toFake: ["Date", "setTimeout", "clearTimeout"],
+		});
+		try {
+			for (const entry of entries) {
+				await index.put(entry, {
+					unique: true,
+					isHead: true,
+					toMultiHash: true,
+					deferIndexWrite: true,
+				});
+			}
+			const hashes = [entries[0]!.hash];
+			const owner = await index.acquireHashMutationLocks(hashes);
+			const queued = index.flushPendingWrites(hashes);
+			try {
+				await index.flushPendingWrites(hashes, owner);
+				await clock.tickAsync(100);
+			} finally {
+				index.releaseHashMutationLocks(owner);
+			}
+			await queued;
+			await clock.tickAsync(100);
+			await index.flushPendingWrites(hashes);
+			expect(await index.properties.index.getSize()).to.equal(1);
+			await clock.tickAsync(50);
+			expect(await index.properties.index.getSize()).to.equal(2);
+		} finally {
+			clock.restore();
+		}
+	});
+
 	for (const failFlush of [false, true]) {
 		it(`drains committed pending writes on poisoned close${failFlush ? " after a retryable flush failure" : " without clearing the original failure"}`, async () => {
 			const entry = await EntryV0.create({
