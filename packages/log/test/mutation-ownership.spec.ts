@@ -368,7 +368,7 @@ describe("native mutation ownership", () => {
 		});
 	}
 
-	it("keeps the idle deadline when a queued receipt finds its hashes already flushed", async () => {
+	const deferTwoHeads = async () => {
 		const entries = await Promise.all(
 			[1, 2].map((value) =>
 				EntryV0.create({
@@ -382,20 +382,60 @@ describe("native mutation ownership", () => {
 			),
 		);
 		const index = log.entryIndex;
+		for (const entry of entries) {
+			await index.put(entry, {
+				unique: true,
+				isHead: true,
+				toMultiHash: true,
+				deferIndexWrite: true,
+			});
+		}
+		return [entries[0]!.hash];
+	};
+
+	for (const fails of [false, true]) {
+		it(`keeps unrelated idle writes on time when a receipt flush ${fails ? "fails" : "succeeds"}`, async () => {
+			const index = log.entryIndex;
+			const clock = sinon.useFakeTimers({
+				now: Date.now(),
+				toFake: ["Date", "setTimeout", "clearTimeout"],
+			});
+			try {
+				const hashes = await deferTwoHeads();
+				await clock.tickAsync(200);
+				if (fails) {
+					const failure = new Error("receipt flush failed");
+					const put = sinon
+						.stub(index.properties.index, "put")
+						.rejects(failure);
+					try {
+						expect(
+							await index.flushPendingWrites(hashes).catch((error) => error),
+						).to.equal(failure);
+					} finally {
+						put.restore();
+					}
+				} else {
+					await index.flushPendingWrites(hashes);
+				}
+				await clock.tickAsync(49);
+				expect(await index.properties.index.getSize()).to.equal(fails ? 0 : 1);
+				await clock.tickAsync(1);
+				expect(await index.properties.index.getSize()).to.equal(2);
+			} finally {
+				clock.restore();
+			}
+		});
+	}
+
+	it("keeps the idle deadline when a queued receipt finds its hashes already flushed", async () => {
+		const index = log.entryIndex;
 		const clock = sinon.useFakeTimers({
 			now: Date.now(),
 			toFake: ["Date", "setTimeout", "clearTimeout"],
 		});
 		try {
-			for (const entry of entries) {
-				await index.put(entry, {
-					unique: true,
-					isHead: true,
-					toMultiHash: true,
-					deferIndexWrite: true,
-				});
-			}
-			const hashes = [entries[0]!.hash];
+			const hashes = await deferTwoHeads();
 			const owner = await index.acquireHashMutationLocks(hashes);
 			const queued = index.flushPendingWrites(hashes);
 			try {
