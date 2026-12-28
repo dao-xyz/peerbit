@@ -972,12 +972,10 @@ export class NativeBackboneWriteThroughBlockStore {
 			if (!cleanupBarrier && this.queueColumnarMirror(cids, bytes))
 				return stored;
 			this.throwIfNativeDurableCommitFailed();
+			// A direct handoff can still enqueue an immutable write. The caller
+			// can reuse its buffers as soon as this synchronous method returns.
 			const durableBlocks = cids.map(
-				(cid, index) =>
-					[
-						cid,
-						cleanupBarrier ? new Uint8Array(bytes[index]!) : bytes[index]!,
-					] as const,
+				(cid, index) => [cid, new Uint8Array(bytes[index]!)] as const,
 			);
 			durableResult = cleanupBarrier
 				? cleanupBarrier.then(() => {

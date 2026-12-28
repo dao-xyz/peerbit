@@ -30,6 +30,21 @@ describe("receive admission — native columnar block persistence", () => {
 		return { gates, starts, calls, durable, store, submit };
 	};
 
+	it("owns the bytes of a direct batch until the durable store consumes them", async () => {
+		const { gates, calls, store } = fixture();
+		const first = Buffer.from([8, 9]).subarray(1);
+		const second = Uint8Array.of(7);
+		store.putKnownManyColumns(["a", "b"], [first, second]);
+		first[0] = 0;
+		second[0] = 0;
+		gates[0]!.resolve();
+		await store.waitForDurableWrites();
+		expect(calls[0]!.map(([cid, value]) => [cid, ...value])).to.deep.equal([
+			["a", 9],
+			["b", 7],
+		]);
+	});
+
 	it("drains the follow-up group before publication, a crash-safe barrier or stop", async () => {
 		const { gates, starts, calls, durable, store, submit } = fixture();
 		const a = submit("a");
