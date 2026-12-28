@@ -1510,11 +1510,10 @@ export class EntryIndex<T> {
 			return;
 		}
 		this.throwIfNativeCommittedAppendFactsRollbackFailed();
-		await this.withHashMutationLocks(
+		const wrote = await this.withHashMutationLocks(
 			keys,
 			async () => {
 				this.throwIfNativeCommittedAppendFactsRollbackFailed();
-				this.clearPendingIndexFlushTimer();
 				const writes: Array<{
 					hash: string;
 					generation: number | undefined;
@@ -1526,6 +1525,7 @@ export class EntryIndex<T> {
 					if (!pending) {
 						continue;
 					}
+					if (writes.length === 0) this.clearPendingIndexFlushTimer();
 					writes.push({
 						hash,
 						generation: this.pendingIndexWriteGenerations.get(hash),
@@ -1533,7 +1533,7 @@ export class EntryIndex<T> {
 					});
 				}
 				if (writes.length === 0) {
-					return;
+					return false;
 				}
 				if (writes.length > 1 && this.properties.index.putBatch) {
 					await this.properties.index.putBatch(
@@ -1547,15 +1547,16 @@ export class EntryIndex<T> {
 				for (const write of writes) {
 					this.deletePendingIndexWrite(write.hash, write.generation);
 				}
+				return true;
 			},
 			hashMutationLockOwner,
 		);
-		if (
-			[...this.pendingIndexWrites.keys()].some(
-				(hash) => !this.isPendingIndexWriteRetained(hash),
-			)
-		) {
+		// Polling an already-flushed receipt must not reset unrelated writes' idle deadline.
+		if (!wrote && this.pendingIndexFlushTimer) return;
+		for (const hash of this.pendingIndexWrites.keys()) {
+			if (this.isPendingIndexWriteRetained(hash)) continue;
 			this.schedulePendingIndexWriteFlush();
+			break;
 		}
 	}
 
