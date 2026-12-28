@@ -811,6 +811,43 @@ describe("durable native commit acknowledgement", function () {
 		await expectNativePersistenceErased(directory!);
 	});
 
+	for (const operation of ["close", "drop"] as const) {
+		it(`retains a reasonless native ${operation} failure for exact retry`, async () => {
+			const { store, sharedLog } = await openStore();
+			await store.docs.put(
+				new Document({ id: "terminal", name: "committed" }),
+				{
+					unique: true,
+					replicate: false,
+					target: "none",
+				},
+			);
+			const persistence =
+				sharedLog._coordinates._nativeBackboneCoordinatePersistence;
+			const fault = sinon
+				.stub(
+					persistence.intentStore,
+					operation === "close" ? "close" : "write",
+				)
+				.callThrough();
+			fault.onFirstCall().callsFake(() => Promise.reject());
+			try {
+				const [result] = await Promise.allSettled([store[operation]()]);
+				expect(result).deep.equal({ status: "rejected", reason: undefined });
+				expect(fault.callCount).equal(1);
+				if (operation === "drop") {
+					expect(fault.firstCall.args[0]).equal(
+						"native-backbone-drop.tombstone",
+					);
+				}
+				expect(await store[operation]()).equal(true);
+				expect(fault.callCount).equal(2);
+			} finally {
+				fault.restore();
+			}
+		});
+	}
+
 	it("restarts native drop when failure precedes the durable tombstone", async () => {
 		const first = await openStore();
 		const acknowledged = await first.store.docs.put(
@@ -2765,6 +2802,47 @@ describe("durable native commit acknowledgement", function () {
 			durablePutStub.restore();
 			residentStateStub.restore();
 		}
+	});
+
+	it("does not reflush pending coordinates on an exact poisoned close retry", async () => {
+		const { store, sharedLog, wrapper, durable, backbone } = await openStore();
+		const { entry } = await store.docs.put(
+			new Document({ id: "ack", name: "saved" }),
+			{ unique: true, replicate: false, target: "none" },
+		);
+		const bytes = await durable.get(entry.hash);
+		await sharedLog.isLeader({ entry, replicas: 2 }, { persist: {} });
+		expect(backbone.coordinatePendingJournalLength).greaterThan(0);
+
+		const fault = sinon.stub(durable, "putKnown").rejects(new Error("mirror"));
+		const persistence =
+			sharedLog._coordinates._nativeBackboneCoordinatePersistence;
+		const flush = sinon.spy(persistence, "flushJournal");
+		const close = sinon.spy(persistence, "close");
+		try {
+			const poison = await wrapper
+				.putKnown(entry.hash, bytes)
+				.catch((error: unknown) => error);
+			expect(poison).instanceOf(NativeDurableCommitError);
+			// Latch the failed mirror on the shared log before retiring the generation.
+			expect(await sharedLog.join([]).catch((error: unknown) => error)).equal(
+				poison,
+			);
+			expect(await store.close().catch((error) => error)).equal(poison);
+			expect(close.callCount).equal(1);
+			expect(await store.close()).equal(true);
+			expect(close.callCount).equal(1);
+			expect(flush.callCount).equal(0);
+		} finally {
+			fault.restore();
+			flush.restore();
+			close.restore();
+		}
+		const reopened = await client!.open(store, {
+			args: createOpenArgs(directory!),
+		});
+		expect((await reopened.docs.get("ack"))?.name).equal("saved");
+		await reopened.docs.put(new Document({ id: "next", name: "working" }));
 	});
 
 	it("finishes node shutdown after reporting a retired durable generation's poison", async () => {

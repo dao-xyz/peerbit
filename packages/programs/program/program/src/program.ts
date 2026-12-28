@@ -837,15 +837,15 @@ export abstract class Program<
 		}
 		const results = await Promise.allSettled(childPromises);
 		const failedChildren: FailedTerminalChild[] = [];
-		let firstChildError: unknown;
+		let firstFailure: PromiseRejectedResult | undefined;
 		for (let index = 0; index < results.length; index++) {
 			const result = results[index]!;
 			const attempt = attempts[index]!;
 			const child = attempt.child;
 			if (result.status === "rejected") {
+				firstFailure ??= result;
 				if (attempt.skipped) {
 					if (attempt.previous) failedChildren.push(attempt.previous);
-					firstChildError ??= result.reason;
 					continue;
 				}
 				if (!attempt.startedClosed || attempt.previous) {
@@ -888,7 +888,6 @@ export abstract class Program<
 					child[TERMINAL_OUTER_CLEANUP_RELEASE](attempt.cleanupLease);
 					attempt.cleanupLease = undefined;
 				}
-				firstChildError ??= result.reason;
 				continue;
 			}
 			if (attempt.cleanupLease) {
@@ -916,7 +915,7 @@ export abstract class Program<
 		}
 		this._failedTerminalChildren =
 			failedChildren.length > 0 ? failedChildren : undefined;
-		if (firstChildError !== undefined) throw firstChildError;
+		if (firstFailure) throw firstFailure.reason;
 
 		this._clear();
 		this.closed = true;

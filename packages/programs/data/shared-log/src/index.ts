@@ -19873,19 +19873,19 @@ export class SharedLog<
 			// Do not retain this generation's captured coordinate stores after teardown.
 			this._completeLowerCoordinateRemoval = undefined;
 		}
-		let firstError: unknown;
+		let firstFailure: { reason: unknown } | undefined;
 		const capture = async (operation: () => Promise<unknown> | unknown) => {
 			try {
 				await operation();
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 			}
 		};
 		const captureSync = (operation: () => unknown) => {
 			try {
 				operation();
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 			}
 		};
 		captureSync(() => {
@@ -19985,7 +19985,7 @@ export class SharedLog<
 					await index.stop?.();
 					forget();
 				} catch (error) {
-					firstError ??= error;
+					firstFailure ??= { reason: error };
 				}
 			};
 			await stopIndex(this._replicationRangeIndex, () => {
@@ -19999,8 +19999,8 @@ export class SharedLog<
 		this._coordinates._residentEntryCoordinatesByHash = undefined;
 		captureSync(() => this.cpuUsage?.stop?.());
 
-		if (firstError !== undefined) {
-			throw firstError;
+		if (firstFailure) {
+			throw firstFailure.reason;
 		}
 	}
 
@@ -20110,7 +20110,7 @@ export class SharedLog<
 		} catch {
 			// ignore: close should be resilient even if we were never fully started
 		}
-		let firstError: unknown;
+		let firstFailure: { reason: unknown } | undefined;
 		let superClosed = false;
 		try {
 			superClosed = await super.close(from);
@@ -20122,34 +20122,30 @@ export class SharedLog<
 				// them while merely propagating the base error.
 				throw error;
 			}
-			firstError = error;
+			firstFailure = { reason: error };
 		}
-		if (!superClosed && firstError === undefined) {
+		if (!superClosed && !firstFailure) {
 			return false;
 		}
 		this._nativeStrictDurableTransactionsClosing = true;
-		let strictTransactionsSettled = false;
 		try {
 			await this.settleNativeStrictDurableTransactionsForClose();
-			strictTransactionsSettled = true;
 		} catch (error) {
-			firstError ??= error;
-		}
-		if (!strictTransactionsSettled) {
-			throw firstError;
+			firstFailure ??= { reason: error };
+			throw firstFailure.reason;
 		}
 		try {
 			await this.log.close();
 		} catch (error) {
-			firstError ??= error;
+			firstFailure ??= { reason: error };
 		}
 		try {
 			await this._close();
 		} catch (error) {
-			firstError ??= error;
+			firstFailure ??= { reason: error };
 		}
-		if (firstError !== undefined) {
-			throw firstError;
+		if (firstFailure) {
+			throw firstFailure.reason;
 		}
 		return true;
 	}
@@ -20230,7 +20226,7 @@ export class SharedLog<
 			// ignore: drop should be resilient even if we were never fully started
 		}
 
-		let firstError: unknown;
+		let firstFailure: { reason: unknown } | undefined;
 		let superDropped = false;
 		try {
 			superDropped = await super.drop(from);
@@ -20241,9 +20237,9 @@ export class SharedLog<
 				// failure before the base drop commits must leave all lower data intact.
 				throw error;
 			}
-			firstError = error;
+			firstFailure = { reason: error };
 		}
-		if (!superDropped && firstError === undefined) {
+		if (!superDropped && !firstFailure) {
 			return false;
 		}
 		this._nativeStrictDurableTransactionsClosing = true;
@@ -20251,18 +20247,14 @@ export class SharedLog<
 			try {
 				await operation();
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 			}
 		};
-		let strictTransactionsSettled = false;
 		try {
 			await this.settleNativeStrictDurableTransactionsForClose();
-			strictTransactionsSettled = true;
 		} catch (error) {
-			firstError ??= error;
-		}
-		if (!strictTransactionsSettled) {
-			throw firstError;
+			firstFailure ??= { reason: error };
+			throw firstFailure.reason;
 		}
 		if (nativePersistence) {
 			try {
@@ -20296,12 +20288,12 @@ export class SharedLog<
 					await nativePersistence.drop!(additionalFiles);
 				}
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 				// Quiesce the failed generation without closing the lower block/index
 				// handles: exact drop retry still owns their destructive cleanup.
 				await capture(() => this.log.close());
 				await capture(() => this._close({ preserveDropRetryResources: true }));
-				throw firstError;
+				throw firstFailure.reason;
 			}
 			// These in-memory states only stop being recovery-authoritative after all
 			// six persistence files and both alternating intent slots are durably gone.
@@ -20326,7 +20318,7 @@ export class SharedLog<
 				await index.drop();
 				forget();
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 				destructiveCleanupFailed = true;
 			}
 		};
@@ -20339,7 +20331,7 @@ export class SharedLog<
 		try {
 			await this.log.drop();
 		} catch (error) {
-			firstError ??= error;
+			firstFailure ??= { reason: error };
 			destructiveCleanupFailed = true;
 		}
 		if (destructiveCleanupFailed) {
@@ -20347,11 +20339,11 @@ export class SharedLog<
 			// the rest of the generation without turning an erase failure into a
 			// successful close or forgetting the only object that can retry it.
 			await capture(() => this._close({ preserveDropRetryResources: true }));
-			throw firstError;
+			throw firstFailure!.reason;
 		}
 		await capture(() => this._close());
-		if (firstError !== undefined) {
-			throw firstError;
+		if (firstFailure) {
+			throw firstFailure.reason;
 		}
 		return true;
 	}
