@@ -1826,20 +1826,26 @@ export class CoordinatePersistenceCoordinator<R extends "u32" | "u64"> {
 			// files after a successful terminal drop.
 			return;
 		}
-		if (
+		const discardPending =
 			this.deps.getDurableCommitFailure() &&
-			!this.deps.isDurableRecoveryReadyForReopen()
-		) {
+			!this.deps.isDurableRecoveryReadyForReopen();
+		if (!discardPending) {
+			await this.flushNativeBackboneCoordinateJournal();
+		}
+		await persistence.close?.();
+		// An exact retry may still owe other cleanup. Never flush discarded
+		// journals through a retired adapter, or forget one that failed to close.
+		if (this._nativeBackboneCoordinatePersistence !== persistence) {
+			return;
+		}
+		this._nativeBackboneCoordinatePersistence = undefined;
+		if (discardPending) {
 			// The failed native transaction was never published by the lower log.
 			// Its coordinate/document/signer records are still only in the wasm
 			// pending journals. Closing without flushing discards that generation;
 			// the next backbone hydrates the last acknowledged checkpoint.
-			await persistence.close?.();
 			this.deps.setDurableRecoveryReadyForReopen(true);
-			return;
 		}
-		await this.flushNativeBackboneCoordinateJournal();
-		await persistence.close?.();
 	}
 
 	canUseBackboneOnlyCoordinatePersistence(): boolean {
