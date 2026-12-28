@@ -4,7 +4,11 @@ import { expect, use } from "chai";
 import chaiAsPromised from "chai-as-promised";
 import { v4 as uuid } from "uuid";
 import type { SQLiteIndex, SQLiteIndices } from "../src/engine.js";
-import { create } from "../src/index.js";
+import {
+	type SQLitePragmaOptions,
+	create,
+	createDatabase,
+} from "../src/index.js";
 
 use(chaiAsPromised);
 
@@ -31,6 +35,10 @@ const loadNodeFileHelpers = async () => {
 			fs.rmSync(directory, { recursive: true, force: true }),
 		copyDirectory: (from: string, to: string) =>
 			fs.cpSync(from, to, { recursive: true }),
+		writeInvalidDatabase: (directory: string) => {
+			fs.mkdirSync(directory, { recursive: true });
+			fs.writeFileSync(path.join(directory, "db.sqlite"), "not a database");
+		},
 	};
 };
 
@@ -59,6 +67,51 @@ class NestedDurableDocument {
 }
 
 describeNode("SQLite crash-safe durability", () => {
+	it("keeps the advertised FULL setting on first open and reopen", async () => {
+		const { createDirectory, removeDirectory } = await loadNodeFileHelpers();
+		const directory = createDirectory();
+		const pragmas: SQLitePragmaOptions = { synchronous: "FULL" };
+		const db = await createDatabase(directory, { pragmas });
+		const modes = [];
+		try {
+			for (const mode of ["OFF", "NORMAL"] as const) {
+				pragmas.synchronous = mode;
+				await db.open();
+				await db.crashSafeDurability!.barrier();
+				const statement = await db.prepare("PRAGMA synchronous");
+				modes.push((await statement.get())?.synchronous);
+				await db.close();
+			}
+			expect(modes).to.deep.equal([2n, 2n]);
+		} finally {
+			await db.close();
+			removeDirectory(directory);
+		}
+	});
+
+	it("keeps a failed initialization closed until a successful retry", async () => {
+		const { createDirectory, removeDirectory, writeInvalidDatabase } =
+			await loadNodeFileHelpers();
+		const directory = createDirectory();
+		const indices = await create(directory);
+		const db = indices.properties.db;
+		try {
+			writeInvalidDatabase(directory);
+			await expect(indices.start()).to.be.rejectedWith(/not a database/);
+			expect(await db.status()).to.equal("closed");
+			await expect(
+				Promise.resolve().then(() => db.crashSafeDurability!.barrier()),
+			).to.be.rejectedWith(/Database not open/);
+
+			removeDirectory(directory);
+			await indices.start();
+			await db.crashSafeDurability!.barrier();
+		} finally {
+			await indices.stop();
+			removeDirectory(directory);
+		}
+	});
+
 	it("exposes and propagates an awaitable barrier for directory-backed FULL mode", async () => {
 		const { createDirectory, removeDirectory } = await loadNodeFileHelpers();
 		const directory = createDirectory();

@@ -104,9 +104,17 @@ let create = async (
 	options?: { pragmas?: SQLitePragmaOptions },
 ) => {
 	const persistentDirectory = normalizeSQLiteDirectory(directory);
+	// The durability contract is fixed at creation, including across restarts.
+	const { synchronous, lockingMode, tempStore } = options?.pragmas ?? {};
+	const pragmas = { synchronous, lockingMode, tempStore };
+	const crashSafe =
+		persistentDirectory != null &&
+		(synchronous ?? "FULL").toUpperCase() === "FULL";
 	let db: DB.Database | undefined = undefined;
 	let statements: Map<string, IStatement> = new Map();
-	let dbFileName: string;
+	const dbFileName = persistentDirectory
+		? `${persistentDirectory}/db.sqlite`
+		: ":memory:";
 
 	let close = () => {
 		for (const stmt of statements.values()) {
@@ -131,24 +139,27 @@ let create = async (
 			return db;
 		}
 
-		if (!db) {
-			if (persistentDirectory) {
-				// if directory is provided, check if directory exist, if not create it
-				if (!fs.existsSync(persistentDirectory)) {
-					fs.mkdirSync(persistentDirectory, { recursive: true });
-				}
-				dbFileName = `${persistentDirectory}/db.sqlite`;
-			} else {
-				dbFileName = ":memory:";
-			}
-
-			db = new DB(dbFileName, {
-				fileMustExist: false,
-				readonly: false /* , verbose: (message) => console.log(message)  */,
-			});
+		if (persistentDirectory && !fs.existsSync(persistentDirectory)) {
+			fs.mkdirSync(persistentDirectory, { recursive: true });
 		}
 
-		applyPragmas(db, options?.pragmas);
+		const connection = new DB(dbFileName);
+		try {
+			applyPragmas(connection, pragmas);
+			if (
+				crashSafe &&
+				(connection.pragma("journal_mode", { simple: true }) !== "wal" ||
+					connection.pragma("synchronous", { simple: true }) !== 2n)
+			) {
+				throw new Error(
+					"SQLite durability requires WAL and FULL synchronous mode",
+				);
+			}
+		} catch (error) {
+			connection.close();
+			throw error;
+		}
+		db = connection;
 	};
 
 	return {
@@ -180,24 +191,22 @@ let create = async (
 		drop,
 		open,
 		status: () => (db ? "open" : "closed"),
-		crashSafeDurability:
-			persistentDirectory != null &&
-			(options?.pragmas?.synchronous ?? "FULL").toUpperCase() === "FULL"
-				? {
-						crashSafe: true,
-						barrier: () => {
-							if (!db) throw new Error("Database not open");
-							// A failed rollback can leave a savepoint open. Releasing
-							// later, nested savepoints does not commit their writes.
-							if (db.inTransaction) {
-								throw new Error(
-									"SQLite durability barrier inside an open transaction",
-								);
-							}
-							// Nothing left to do: a FULL commit returns once the WAL is synced.
-						},
-					}
-				: undefined,
+		crashSafeDurability: crashSafe
+			? {
+					crashSafe: true,
+					barrier: () => {
+						if (!db) throw new Error("Database not open");
+						// A failed rollback can leave a savepoint open. Releasing
+						// later, nested savepoints does not commit their writes.
+						if (db.inTransaction) {
+							throw new Error(
+								"SQLite durability barrier inside an open transaction",
+							);
+						}
+						// Nothing left to do: a FULL commit returns once the WAL is synced.
+					},
+				}
+			: undefined,
 	} as IDatabase; // TODO fix this
 };
 

@@ -367,7 +367,10 @@ class FakeOPFSFileHandle {
 		}
 		this.directory.syncAccessCount++;
 		return {
-			getSize: () => this.directory.fileBytes(this.name).byteLength,
+			getSize: () => {
+				this.directory.onSyncSize?.();
+				return this.directory.fileBytes(this.name).byteLength;
+			},
 			write: (buffer, options) => {
 				const written = this.directory.nextSyncWriteCount(buffer.byteLength);
 				if (written > 0 && written <= buffer.byteLength) {
@@ -384,6 +387,7 @@ class FakeOPFSFileHandle {
 			},
 			close: () => {
 				this.directory.syncCloseCount++;
+				this.directory.onSyncClose?.();
 			},
 		};
 	}
@@ -413,6 +417,8 @@ class FakeOPFSDirectoryHandle implements NativeBackboneOPFSDirectoryHandle {
 	syncWriteCount = 0;
 	syncFlushCount = 0;
 	syncCloseCount = 0;
+	onSyncClose?: () => void;
+	onSyncSize?: () => void;
 	arrayBufferCount = 0;
 
 	constructor(
@@ -5705,7 +5711,7 @@ describe("native peerbit backbone", () => {
 		}
 	};
 
-	it("completes short Node WAL writes and poisons zero-progress writes", async () => {
+	describe("Node WAL writes", () => {
 		const createStore = (writeCounts: (number | "reject")[]) => {
 			const files = new Map<string, Uint8Array>();
 			let writeCalls = 0;
@@ -5756,37 +5762,65 @@ describe("native peerbit backbone", () => {
 			return { store, files, writeCalls: () => writeCalls };
 		};
 
-		const short = createStore([2]);
-		await short.store.append("coordinates.wal", new Uint8Array([1, 2, 3, 4]));
-		expect(short.writeCalls()).equal(2);
-		expect([...short.files.values()][0]).deep.equal(
-			new Uint8Array([1, 2, 3, 4]),
-		);
+		it("rejects queued hydrate after an unbuffered write fails", async () => {
+			const counts: (number | "reject")[] = [];
+			const { store, writeCalls } = createStore(counts);
+			const source = await createNativePeerbitBackbone({
+				clockId: publicKey,
+				privateKey,
+				publicKey,
+			});
+			const persistence = new NativeBackboneCoordinatePersistence(store);
+			await persistence.hydrate(source);
+			source.putEntryCoordinates("a", "a", [1n], false, 1, 1n);
+			await persistence.flushJournal(source);
+			source.putEntryCoordinates("b", "b", [2n], false, 1, 2n);
+			counts.push("reject");
+			const results = await Promise.allSettled([
+				persistence.flushJournal(source),
+				persistence.hydrate(source),
+			]);
+			await persistence.close();
+			expect(writeCalls()).equal(2);
+			for (const result of results) {
+				expect(result).to.deep.equal({ status: "rejected", reason: undefined });
+			}
+			expect(source.coordinatePendingJournalLength).equal(1);
+		});
 
-		const torn = createStore([1, "reject"]);
-		await expectStickyUndefinedWrite(torn.store);
-		expect(torn.writeCalls()).equal(2);
-		expect([...torn.files.values()][0]).deep.equal(new Uint8Array(1));
+		it("completes short Node WAL writes and poisons zero-progress writes", async () => {
+			const short = createStore([2]);
+			await short.store.append("coordinates.wal", new Uint8Array([1, 2, 3, 4]));
+			expect(short.writeCalls()).equal(2);
+			expect([...short.files.values()][0]).deep.equal(
+				new Uint8Array([1, 2, 3, 4]),
+			);
 
-		const zero = createStore([0]);
-		let firstError: unknown;
-		try {
-			await zero.store.append("coordinates.wal", new Uint8Array([5, 6]));
-		} catch (error) {
-			firstError = error;
-		}
-		expect(String(firstError)).to.contain(
-			"Invalid Node coordinate WAL write progress",
-		);
-		let secondError: unknown;
-		try {
-			await zero.store.append("coordinates.wal", new Uint8Array([7]));
-		} catch (error) {
-			secondError = error;
-		}
-		expect(secondError).equal(firstError);
-		expect(zero.writeCalls()).equal(1);
-		expect([...zero.files.values()][0]?.byteLength ?? 0).equal(0);
+			const torn = createStore([1, "reject"]);
+			await expectStickyUndefinedWrite(torn.store);
+			expect(torn.writeCalls()).equal(2);
+			expect([...torn.files.values()][0]).deep.equal(new Uint8Array(1));
+
+			const zero = createStore([0]);
+			let firstError: unknown;
+			try {
+				await zero.store.append("coordinates.wal", new Uint8Array([5, 6]));
+			} catch (error) {
+				firstError = error;
+			}
+			expect(String(firstError)).to.contain(
+				"Invalid Node coordinate WAL write progress",
+			);
+			let secondError: unknown;
+			try {
+				await zero.store.append("coordinates.wal", new Uint8Array([7]));
+			} catch (error) {
+				secondError = error;
+			}
+			expect(secondError).equal(firstError);
+			expect(zero.writeCalls()).equal(1);
+			expect([...zero.files.values()][0]?.byteLength ?? 0).equal(0);
+		});
 	});
 
 	it("refuses a Node WAL acknowledgement without FileHandle.sync", async () => {
@@ -7499,6 +7533,35 @@ describe("native peerbit backbone", () => {
 		expect(directory.asyncWritableCount).to.equal(0);
 	});
 
+	it("does not retry a written OPFS prefix after sync handle close fails", async () => {
+		const directory = new FakeOPFSDirectoryHandle(true);
+		directory.onSyncClose = () => {
+			throw undefined;
+		};
+		await expectStickyUndefinedWrite(
+			new NativeBackboneOPFSCoordinatePersistenceStore(directory),
+		);
+		expect(directory.syncAccessCount).equal(1);
+		expect(directory.fileBytes("coordinates.wal").byteLength).equal(2);
+	});
+
+	it("closes the OPFS handle and permits retry when sizing fails before writing", async () => {
+		const directory = new FakeOPFSDirectoryHandle(true);
+		const store = new NativeBackboneOPFSCoordinatePersistenceStore(directory);
+		const failure = new Error("could not read size");
+		directory.onSyncSize = () => {
+			throw failure;
+		};
+		const append = () => store.append("coordinates.wal", new Uint8Array([1]));
+		expect(await Promise.allSettled([append()])).deep.equal([
+			{ status: "rejected", reason: failure },
+		]);
+		expect(directory.syncCloseCount).equal(1);
+		directory.onSyncSize = undefined;
+		await append();
+		expect(directory.syncWriteCount).equal(1);
+	});
+
 	it("completes short OPFS WAL writes and poisons zero-progress writes", async () => {
 		const shortDirectory = new FakeOPFSDirectoryHandle(true, [2]);
 		const shortStore = new NativeBackboneOPFSCoordinatePersistenceStore(
@@ -7511,6 +7574,9 @@ describe("native peerbit backbone", () => {
 		);
 
 		const torn = new FakeOPFSDirectoryHandle(true);
+		torn.onSyncClose = () => {
+			throw new Error("close failed too");
+		};
 		let writes = 0;
 		torn.nextSyncWriteCount = () => {
 			if (++writes === 2) throw undefined;
