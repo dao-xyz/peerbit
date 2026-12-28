@@ -195,6 +195,39 @@ describe("append delivery options — persisted receipts", function () {
 		);
 	};
 
+	it("blocks a receipt after a reasonless rollback marker failure", async () => {
+		const { receiver } = await openPair(true);
+		const remote = receiver.log as any;
+		const handle = { intent: { lowerMarkerCommitted: true } };
+		const write = sinon
+			.stub(remote, "writeNativeStrictDurableTransactionIntent")
+			.callsFake(() => Promise.reject());
+		try {
+			const failed = await remote
+				.markNativeStrictDurableTransactionRollback(handle)
+				.then(
+					() => false,
+					(reason: unknown) => reason === undefined,
+				);
+			expect(failed).to.equal(true);
+			expect(handle.intent.lowerMarkerCommitted).to.equal(true);
+			const probe = sinon.spy(remote, "resolvePersistedReceiptStorage");
+			const result = await remote
+				.commitPersistedReceipts(
+					[{ hashes: ["pending"], current: () => true }],
+					new AbortController(),
+				)
+				.catch((error: unknown) => error);
+			expect(probe.called).to.equal(false);
+			expect(result).to.have.property("cause", undefined);
+			expect(result.message).to.include("Native durable transaction recovery");
+		} finally {
+			write.restore();
+			remote.clearNativeStrictDurableTransactionFailure();
+		}
+		remote.throwIfNativeDurableCommitFailed();
+	});
+
 	it("negotiates a pipelined probe but requires the receiver's strict barrier", async () => {
 		const { writer, receiver } = await openPair(true);
 		await waitForPersistedCapability(writer, receiver);

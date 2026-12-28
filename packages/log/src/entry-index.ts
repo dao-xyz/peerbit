@@ -725,7 +725,7 @@ export class EntryIndex<T> {
 	>;
 	private failedNativeCommittedAppendFactsRollbacks: Set<NativeCommittedAppendFactsTransaction>;
 	private nativeCommittedAppendFactsRollbackFailure?: unknown;
-	private nativeDurableTransactionMutationFailure?: unknown;
+	private nativeDurableTransactionMutationFailure?: { cause: unknown };
 	private retainedNativeCommittedAppendFacts =
 		new Set<NativeCommittedAppendFactsTransaction>();
 	private pendingIndexFlushTimer?: ReturnType<typeof setTimeout>;
@@ -881,7 +881,8 @@ export class EntryIndex<T> {
 
 	/** Reject mutations while exact compensation remains incomplete. */
 	throwIfNativeCommittedAppendFactsRollbackFailed() {
-		if (this.nativeCommittedAppendFactsRollbackFailure !== undefined) {
+		// A rejected compensation can have no rejection reason.
+		if (this.failedNativeCommittedAppendFactsRollbacks.size > 0) {
 			throw new Error(
 				"Entry index is poisoned by an incomplete native transaction rollback",
 				{ cause: this.nativeCommittedAppendFactsRollbackFailure },
@@ -892,7 +893,7 @@ export class EntryIndex<T> {
 	/** Reject new lower mutations while a durable intent needs recovery. */
 	poisonNativeDurableTransactionMutations(cause: unknown) {
 		this.mutationGeneration = Symbol();
-		this.nativeDurableTransactionMutationFailure ??= cause;
+		this.nativeDurableTransactionMutationFailure ??= { cause };
 	}
 
 	/** Recovery has retired the durable intent. */
@@ -906,7 +907,7 @@ export class EntryIndex<T> {
 		if (this.nativeDurableTransactionMutationFailure !== undefined) {
 			throw new Error(
 				"Entry index is poisoned by a retained native durable transaction intent",
-				{ cause: this.nativeDurableTransactionMutationFailure },
+				this.nativeDurableTransactionMutationFailure,
 			);
 		}
 	}

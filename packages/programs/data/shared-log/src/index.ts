@@ -2346,7 +2346,7 @@ export class SharedLog<
 	private _nativeStrictDurableTransactionJournalState?: NativeStrictDurableTransactionJournalState;
 	private _nativeStrictDurableDocumentRecoveryDeferred = false;
 	private _nativeStrictDurableTransactionsClosing = false;
-	private _nativeStrictDurableTransactionFailure?: unknown;
+	private _nativeStrictDurableTransactionFailure?: { cause: unknown };
 	private _defaultAppendReplicaMetadataCache?: {
 		source: MinReplicas;
 		value: number;
@@ -2691,7 +2691,7 @@ export class SharedLog<
 		if (this._nativeStrictDurableTransactionFailure !== undefined) {
 			throw new Error(
 				"Native durable transaction recovery is required before another mutation",
-				{ cause: this._nativeStrictDurableTransactionFailure },
+				this._nativeStrictDurableTransactionFailure,
 			);
 		}
 		const wrapperFailure = (
@@ -2711,9 +2711,10 @@ export class SharedLog<
 	}
 
 	private poisonNativeStrictDurableTransaction(cause: unknown): void {
-		this._nativeStrictDurableTransactionFailure ??= cause;
+		// Even a rejection without a reason must block receipts until recovery.
+		this._nativeStrictDurableTransactionFailure ??= { cause };
 		this.log?.entryIndex?.poisonNativeDurableTransactionMutations(
-			this._nativeStrictDurableTransactionFailure,
+			this._nativeStrictDurableTransactionFailure.cause,
 		);
 	}
 
