@@ -9907,6 +9907,19 @@ export class NativeBackboneCoordinatePersistence {
 		);
 	}
 
+	private async readHydrationFiles(names: string[]) {
+		const reads: Promise<Uint8Array | undefined>[] = [];
+		try {
+			for (const name of names) reads.push(this.store.read(name));
+			return await Promise.all(reads);
+		} catch (error) {
+			// A failed read (even a synchronous adapter throw) must not release
+			// the persistence queue to close or retry while siblings still use it.
+			await Promise.allSettled(reads);
+			throw error;
+		}
+	}
+
 	async hydrate(backbone: NativePeerbitBackbone): Promise<number> {
 		this.assertActive("hydrate");
 		// Claim the lifecycle synchronously. close() queues after this complete
@@ -9990,11 +10003,11 @@ export class NativeBackboneCoordinatePersistence {
 						coordinateJournal,
 						valueJournal,
 						signerJournal,
-					] = await Promise.all([
-						this.store.read(checkpointFile),
-						this.store.read(journalNames.coordinate),
-						this.store.read(journalNames.document),
-						this.store.read(journalNames.signer),
+					] = await this.readHydrationFiles([
+						checkpointFile,
+						journalNames.coordinate,
+						journalNames.document,
+						journalNames.signer,
 					]);
 					this.assertHydrating();
 					try {
@@ -10042,13 +10055,13 @@ export class NativeBackboneCoordinatePersistence {
 						documentJournal,
 						documentSignerSnapshot,
 						documentSignerJournal,
-					] = await Promise.all([
-						this.store.read(this.snapshotFile),
-						this.store.read(this.journalFile),
-						this.store.read(this.documentSnapshotFile),
-						this.store.read(this.documentJournalFile),
-						this.store.read(this.documentSignerSnapshotFile),
-						this.store.read(this.documentSignerJournalFile),
+					] = await this.readHydrationFiles([
+						this.snapshotFile,
+						this.journalFile,
+						this.documentSnapshotFile,
+						this.documentJournalFile,
+						this.documentSignerSnapshotFile,
+						this.documentSignerJournalFile,
 					]);
 					this.assertHydrating();
 				}
