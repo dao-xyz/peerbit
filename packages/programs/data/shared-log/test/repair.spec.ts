@@ -347,6 +347,19 @@ describe("repair", () => {
 		expectSame(a, b);
 	});
 
+	it("asks at once about entries that were on their way at the same time", async () => {
+		const sent = entries(0, 100);
+		const a = device("a").add(sent);
+		device("b").add(sent);
+		for (const hash of sent) {
+			a.repair.offer("b", [toHeld(hash)], 500);
+			await clock.tickAsync(10);
+		}
+		await clock.tickAsync(1_000);
+		expect(a.offered).to.have.length(100);
+		expect(a.asked).to.have.length.within(4, 5);
+	});
+
 	it("does not send an entry that was removed meanwhile", async () => {
 		const [kept, removed] = entries(0, 2);
 		const a = device("a").add([kept, removed]);
@@ -394,6 +407,40 @@ describe("repair", () => {
 		await clock.tickAsync(20_000);
 		expectSame(a, b);
 		expect(a.sentTo("b")).to.have.length(count);
+	});
+
+	it("offers what one device lacks to the devices that follow", async () => {
+		const [entry] = entries(0, 1);
+		const a = device("a").add([entry]);
+		const [b, c, d] = ["b", "c", "d"].map((name) => device(name));
+		d!.add([entry]);
+		device("e");
+		a.repair.offer("b", [toHeld(entry)], 500, ["c", "d", "e"]);
+		await clock.tickAsync(1_000);
+		expect(a.sent.map(({ to }) => to)).to.deep.equal(["b", "c"]);
+		for (const other of [b!, c!, d!]) expectSame(a, other);
+		// The one that has it knows about those after it.
+		expect(a.asked).to.have.length(3);
+	});
+
+	it("goes on to the devices that follow over a new connection", async () => {
+		const [entry] = entries(0, 1);
+		const a = device("a").add([entry]);
+		device("b");
+		const c = device("c");
+		a.repair.offer("b", [toHeld(entry)], 500, ["c"]);
+		a.repair.connected("b");
+		await clock.tickAsync(1_000);
+		expectSame(a, c);
+	});
+
+	it("compares all entries with the devices that follow when there are many", async () => {
+		const count = MAX_OFFERED_ENTRIES * 2;
+		const a = device("a").add(entries(0, count));
+		const others = ["b", "c"].map((name) => device(name));
+		for (const hash of a.log) a.repair.offer("b", [toHeld(hash)], 500, ["c"]);
+		await clock.tickAsync(30_000);
+		for (const other of others) expectSame(a, other);
 	});
 
 	it("stops sending an entry that the other device does not take", async () => {

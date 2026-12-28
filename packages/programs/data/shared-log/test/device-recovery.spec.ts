@@ -97,11 +97,13 @@ class Device {
 	}
 
 	/** Loses some of the messages that this device gets from now on. */
-	lose(isLost: (message: TransportMessage) => boolean) {
+	lose(isLost: (message: TransportMessage, from: string) => boolean) {
 		const { log } = this.store;
 		const onMessage = log.onMessage;
 		log.onMessage = async (message, context) => {
-			if (!isLost(message)) return onMessage.call(log, message, context);
+			if (!isLost(message, context.from!.hashcode())) {
+				return onMessage.call(log, message, context);
+			}
 		};
 	}
 }
@@ -327,6 +329,28 @@ describe("device recovery", function () {
 				expect(await b!.hashes()).to.be.empty;
 				await b!.connect(a!);
 				await expectUpToDate(a!, b!);
+			});
+
+			it("passes on what a device wrote that does not know everyone", async () => {
+				const [writer, known, ...others] = await startAll(4, {
+					connected: false,
+				});
+				await writer!.store.log.unreplicate();
+				const knownHash = known!.peer.identity.publicKey.hashcode();
+				writer!.lose((_message, from) => from !== knownHash);
+				for (const [i, device] of [known!, ...others].entries()) {
+					for (const other of devices.slice(0, i + 1)) {
+						await device.connect(other);
+					}
+				}
+				await waitForResolved(async () => {
+					for (const [i, { store }] of devices.entries()) {
+						const { size } = await store.log.getReplicators();
+						expect(size).to.equal(i === 0 ? 1 : 3);
+					}
+				});
+				await write(writer!, "for everyone");
+				await expectUpToDate(known!, ...others);
 			});
 
 			it("passes on what another device wrote", async () => {
