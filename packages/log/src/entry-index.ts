@@ -1511,6 +1511,10 @@ export class EntryIndex<T> {
 			return;
 		}
 		this.throwIfNativeCommittedAppendFactsRollbackFailed();
+		// A receipt owns only its requested hashes, not the idle deadline of
+		// unrelated rows. If the timer fires during I/O, its drain queues on
+		// the same locks and rechecks the pending generations.
+		const receipt = hashes !== undefined && !hashMutationLockOwner;
 		const wrote = await this.withHashMutationLocks(
 			keys,
 			async () => {
@@ -1526,7 +1530,8 @@ export class EntryIndex<T> {
 					if (!pending) {
 						continue;
 					}
-					if (writes.length === 0) this.clearPendingIndexFlushTimer();
+					if (!receipt && writes.length === 0)
+						this.clearPendingIndexFlushTimer();
 					writes.push({
 						hash,
 						generation: this.pendingIndexWriteGenerations.get(hash),
@@ -1548,12 +1553,14 @@ export class EntryIndex<T> {
 				for (const write of writes) {
 					this.deletePendingIndexWrite(write.hash, write.generation);
 				}
+				if (receipt && this.pendingIndexWrites.size === 0)
+					this.clearPendingIndexFlushTimer();
 				return true;
 			},
 			hashMutationLockOwner,
 		);
 		// Polling an already-flushed receipt must not reset unrelated writes' idle deadline.
-		if (!wrote && this.pendingIndexFlushTimer) return;
+		if ((receipt || !wrote) && this.pendingIndexFlushTimer) return;
 		for (const hash of this.pendingIndexWrites.keys()) {
 			if (this.isPendingIndexWriteRetained(hash)) continue;
 			this.schedulePendingIndexWriteFlush();
