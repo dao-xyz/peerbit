@@ -406,6 +406,28 @@ describe("ordinary append batch metadata ownership", () => {
 		}
 	});
 
+	it("keeps a failed rollback fenced even for a reasonless rejection", async () => {
+		const predecessor = await append(222);
+		const gate = holdSecondChunk();
+		const failedDelete = sinon
+			.stub(log.entryIndex.properties.index, "del")
+			.callsFake(() => Promise.reject());
+		gate.release.resolve();
+		try {
+			const result = await within(outcome(batch(predecessor)), "rollback");
+			expect(containsError(result.error, gate.failure)).to.equal(true);
+			expect(failedDelete.called).to.equal(true);
+			expect(() =>
+				log.entryIndex.throwIfNativeCommittedAppendFactsRollbackFailed(),
+			).to.throw("incomplete native transaction rollback");
+		} finally {
+			failedDelete.restore();
+			await log.entryIndex.retryFailedNativeCommittedAppendFactsRollbacks();
+		}
+		log.entryIndex.throwIfNativeCommittedAppendFactsRollbackFailed();
+		await exact([predecessor], [predecessor]);
+	});
+
 	it("restores a pre-existing batch hash exactly instead of treating it as newly owned", async () => {
 		const predecessor = await append(230);
 		const existing = await append(231, [predecessor]);

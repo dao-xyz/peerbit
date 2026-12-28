@@ -88,6 +88,43 @@ describe("native mutation ownership", () => {
 		index.releaseHashMutationLocks(recovered);
 	});
 
+	it("blocks queued and fresh receipt flushes after a reasonless receive failure", async () => {
+		const entry = await EntryV0.create({
+			store,
+			identity,
+			encoding: NO_ENCODING,
+			data: Uint8Array.of(1),
+			deferStore: true,
+			meta: { next: [] },
+		});
+		const index = log.entryIndex;
+		const flush = () =>
+			index.flushPendingWrites([entry.hash]).catch((error) => error);
+		let queued: ReturnType<typeof flush> | undefined;
+		const failed = await log
+			.join([entry], {
+				__peerbitOnJoinCommitted: () => {
+					queued = flush();
+					return Promise.reject();
+				},
+			} as any)
+			.then(
+				() => false,
+				(reason) => reason === undefined,
+			);
+		try {
+			expect(failed).to.equal(true);
+			expect(queued).to.exist;
+			expect(await queued).to.have.property("cause", undefined);
+			expect(await flush()).to.have.property("cause", undefined);
+			index.poisonNativeDurableTransactionMutations(new Error("later"));
+			expect(await flush()).to.have.property("cause", undefined);
+		} finally {
+			index.clearNativeDurableTransactionMutationFailure();
+		}
+		await index.flushPendingWrites([entry.hash]);
+	});
+
 	it("limits poison bypass to a releasing recovery scope without clearing poison", async () => {
 		const index = log.entryIndex;
 		index.poisonNativeDurableTransactionMutations(new Error("recover me"));
