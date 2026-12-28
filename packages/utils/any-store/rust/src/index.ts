@@ -115,7 +115,7 @@ export class RustAnyStore implements AnyStore {
 	private mutationQueue: Promise<unknown> = Promise.resolve();
 	private queuedMutations = 0;
 	private journalQueue: Promise<unknown> = Promise.resolve();
-	private journalError?: unknown;
+	private journalFailure?: { reason: unknown };
 	private journalByteLength = 0;
 	private journalBytesSinceCheckpoint = 0;
 	private checkpointJournalByteLength = 0;
@@ -227,25 +227,25 @@ export class RustAnyStore implements AnyStore {
 			return;
 		}
 		this._status = "closing";
-		let closeError: unknown;
+		let closeFailure: { reason: unknown } | undefined;
 		await drainTail;
 		try {
 			await this.waitForJournal();
 		} catch (error) {
-			closeError = error;
+			closeFailure = { reason: error };
 		}
 		for (const child of this.children.values()) {
 			try {
 				await child.close();
 			} catch (error) {
-				closeError ??= error;
+				closeFailure ??= { reason: error };
 			}
 		}
 		if (this.native && this.directory && this.shouldCompactOnClose()) {
 			try {
 				await this.compact();
 			} catch (error) {
-				closeError ??= error;
+				closeFailure ??= { reason: error };
 			}
 		}
 		const persistence = this.persistence;
@@ -254,11 +254,11 @@ export class RustAnyStore implements AnyStore {
 		try {
 			await persistence?.close();
 		} catch (error) {
-			closeError ??= error;
+			closeFailure ??= { reason: error };
 		}
 		this._status = "closed";
-		if (closeError) {
-			throw closeError;
+		if (closeFailure) {
+			throw closeFailure.reason;
 		}
 	}
 
@@ -306,9 +306,8 @@ export class RustAnyStore implements AnyStore {
 		}
 		const normalNative = this.openNormalDurabilityNative();
 		if (normalNative && this.directory) {
-			const journalError = this.pendingJournalError();
-			if (journalError) {
-				return Promise.reject(journalError);
+			if (this.journalFailure) {
+				return Promise.reject(this.journalFailure.reason);
 			}
 			this.recordJournal(
 				this.journaledNative(normalNative).encode_put_record(key, value),
@@ -381,9 +380,8 @@ export class RustAnyStore implements AnyStore {
 		}
 		const normalNative = this.openNormalDurabilityNative();
 		if (normalNative && this.directory) {
-			const journalError = this.pendingJournalError();
-			if (journalError) {
-				return Promise.reject(journalError);
+			if (this.journalFailure) {
+				return Promise.reject(this.journalFailure.reason);
 			}
 			this.recordJournal(
 				this.journaledNative(normalNative).encode_put_records(keys, values),
@@ -653,7 +651,7 @@ export class RustAnyStore implements AnyStore {
 		}
 		// A journal failure poisons the current open generation. Only a complete
 		// close/reopen that replays a verified checkpoint may clear it.
-		this.journalError = undefined;
+		this.journalFailure = undefined;
 		this.journalQueue = Promise.resolve();
 	}
 
@@ -725,16 +723,15 @@ export class RustAnyStore implements AnyStore {
 		}
 	}
 
-	private pendingJournalError(): unknown {
-		return this.journalError;
+	private throwIfJournalFailed(): void {
+		if (this.journalFailure) throw this.journalFailure.reason;
 	}
 
 	private enqueueMutation<T>(
 		fn: (native: NativeAnyStore) => Promise<T>,
 	): Promise<T> {
-		const journalError = this.pendingJournalError();
-		if (journalError) {
-			return Promise.reject(journalError);
+		if (this.journalFailure) {
+			return Promise.reject(this.journalFailure.reason);
 		}
 		if (this.explicitlyClosed) {
 			return Promise.reject(new Error("RustAnyStore is closed"));
@@ -748,11 +745,9 @@ export class RustAnyStore implements AnyStore {
 			// waiting for fsync. Re-check poison after reaching the head of the queue;
 			// the enqueue-time check alone would let this follower mutate memory/WAL
 			// after its predecessor recorded the generation's sticky first error.
-			const queuedError = this.pendingJournalError();
-			if (queuedError) throw queuedError;
+			this.throwIfJournalFailed();
 			const native = await this.ensureOpen(drainAllowed);
-			const openError = this.pendingJournalError();
-			if (openError) throw openError;
+			this.throwIfJournalFailed();
 			const result = await fn(native);
 			const checkpointFloor = this.options.compactMaxJournalBytes;
 			if (
@@ -825,8 +820,8 @@ export class RustAnyStore implements AnyStore {
 		try {
 			await this.compactNative(native);
 		} catch (error) {
-			this.journalError ??= error;
-			throw this.journalError;
+			this.journalFailure ??= { reason: error };
+			throw this.journalFailure.reason;
 		}
 	}
 
@@ -860,8 +855,7 @@ export class RustAnyStore implements AnyStore {
 		const recordByteLength = record.byteLength;
 		const write = this.journalQueue
 			.then(async () => {
-				const journalError = this.pendingJournalError();
-				if (journalError) throw journalError;
+				this.throwIfJournalFailed();
 				if (!this.persistence) {
 					throw new Error("RustAnyStore persistence backend is not open");
 				}
@@ -875,8 +869,8 @@ export class RustAnyStore implements AnyStore {
 				}
 			})
 			.catch((error) => {
-				this.journalError ??= error;
-				throw this.journalError;
+				this.journalFailure ??= { reason: error };
+				throw this.journalFailure.reason;
 			});
 		this.journalQueue = write.then(
 			() => undefined,
@@ -887,10 +881,7 @@ export class RustAnyStore implements AnyStore {
 
 	private async waitForJournal(): Promise<void> {
 		await this.journalQueue;
-		const journalError = this.pendingJournalError();
-		if (journalError) {
-			throw journalError;
-		}
+		this.throwIfJournalFailed();
 	}
 
 	private async removeSublevelsDirectory(): Promise<void> {

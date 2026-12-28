@@ -1749,7 +1749,33 @@ describe("@peerbit/any-store-rust", () => {
 		await store.close();
 	});
 
-	it("rejects strict mutations queued behind the sticky first journal error", async () => {
+	it("keeps a falsy journal failure across normal immutable writes and close", async () => {
+		const directory = await tempDirectory();
+		cleanup.push(directory);
+		const store = createStore(directory);
+		await store.open();
+		const internals = internalsOf(store);
+		internals.persistence.appendJournal = () => Promise.reject(null);
+		await store.putImmutable("failed", new Uint8Array([1]));
+		await internals.journalQueue;
+
+		const results = await Promise.allSettled([
+			store.putImmutable("later", new Uint8Array([2])),
+			store.putManyImmutable([["batch", new Uint8Array([3])]]),
+			store.close(),
+		]);
+		expect(store.status()).equal("closed");
+		await store.open();
+		expect(await store.get("failed")).equal(undefined);
+		expect(await store.get("later")).equal(undefined);
+		expect(await store.get("batch")).equal(undefined);
+		await store.close();
+		for (const result of results) {
+			expect(result).deep.equal({ status: "rejected", reason: null });
+		}
+	});
+
+	const checkQueuedJournalFailure = async (failure: unknown) => {
 		const directory = await tempDirectory();
 		cleanup.push(directory);
 
@@ -1762,7 +1788,8 @@ describe("@peerbit/any-store-rust", () => {
 		const internals = internalsOf(store);
 		await internals.journalQueue;
 
-		const failure = new Error("strict first journal append failed");
+		const persistence = internals.persistence;
+		const append = persistence.appendJournal.bind(persistence);
 		let markStarted!: () => void;
 		const started = new Promise<void>((resolve) => {
 			markStarted = resolve;
@@ -1772,8 +1799,8 @@ describe("@peerbit/any-store-rust", () => {
 			releaseFailure = resolve;
 		});
 		let appendCalls = 0;
-		internals.persistence.appendJournal = async () => {
-			appendCalls++;
+		persistence.appendJournal = async (record, durability) => {
+			if (++appendCalls > 1) return append(record, durability);
 			markStarted();
 			await failureGate;
 			throw failure;
@@ -1805,18 +1832,21 @@ describe("@peerbit/any-store-rust", () => {
 		expect(await store.get("queued-b")).to.equal(undefined);
 		expect(await store.get("kept")).to.deep.equal(new Uint8Array([1]));
 
-		const closeFailure = await store.close().then(
-			() => undefined,
-			(error: unknown) => error,
-		);
-		expect(closeFailure).to.equal(failure);
+		const [closed] = await Promise.allSettled([store.close()]);
+		expect(closed).deep.equal({ status: "rejected", reason: failure });
 		await store.open();
 		expect(await store.get("failed")).to.equal(undefined);
 		expect(await store.get("queued-a")).to.equal(undefined);
 		expect(await store.get("queued-b")).to.equal(undefined);
 		expect(await store.get("kept")).to.deep.equal(new Uint8Array([1]));
 		await store.close();
-	});
+	};
+
+	it("rejects strict mutations queued behind the sticky first journal error", () =>
+		checkQueuedJournalFailure(new Error("strict first journal append failed")));
+
+	it("rejects strict mutations queued behind a reasonless journal failure", () =>
+		checkQueuedJournalFailure(undefined));
 
 	it("reaches closed status when the journal flush fails during close", async () => {
 		const directory = await tempDirectory();
