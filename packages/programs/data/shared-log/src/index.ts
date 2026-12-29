@@ -22978,14 +22978,15 @@ export class SharedLog<
 				Promise.all(coordinates),
 			]);
 			const rows = [];
-			for (const [i, coordinate] of positions.entries()) {
+			for (const [i, hash] of hashes.entries()) {
+				const coordinate = positions[i];
 				if (
 					present[i] === true &&
-					entries[i] &&
-					coordinate &&
+					entries[i]?.value?.hash === hash &&
+					coordinate?.hash === hash &&
 					coordinate.gid === coordinate.meta.gid
 				) {
-					rows.push({ hash: hashes[i]!, coordinate });
+					rows.push({ hash, coordinate });
 				}
 			}
 			return rows;
