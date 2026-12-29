@@ -965,17 +965,23 @@ export class SQLiteIndex<T extends Record<string, any>>
 	/** Fetches and reads child rows, and then the ones that these do not hold. */
 	private async readChildRows(missing: ChildRows[]): Promise<void> {
 		while (missing.length > 0) {
-			await Promise.all(
-				missing.splice(0).map(async ({ parentId, table, read }) => {
-					const stmt = await this.getOrPrepareStatement(
-						resolveChildrenStatement(table),
-						selectChildren(table),
-					);
-					const rows = await stmt.all([parentId]);
-					await stmt.reset?.();
-					read(rows);
-				}),
-			);
+			const reads = missing.splice(0).map(async ({ parentId, table, read }) => {
+				const stmt = await this.getOrPrepareStatement(
+					resolveChildrenStatement(table),
+					selectChildren(table),
+				);
+				const rows = await stmt.all([parentId]);
+				await stmt.reset?.();
+				read(rows);
+			});
+			try {
+				await Promise.all(reads);
+			} catch (error) {
+				// Keep the database queue until all siblings have stopped using
+				// the shared statements, even when one read fails early.
+				await Promise.allSettled(reads);
+				throw error;
+			}
 		}
 	}
 

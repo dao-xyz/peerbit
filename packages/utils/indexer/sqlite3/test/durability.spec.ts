@@ -2,6 +2,7 @@ import { field, variant, vec } from "@dao-xyz/borsh";
 import { id, toId } from "@peerbit/indexer-interface";
 import { expect, use } from "chai";
 import chaiAsPromised from "chai-as-promised";
+import pDefer from "p-defer";
 import { v4 as uuid } from "uuid";
 import type { SQLiteIndex, SQLiteIndices } from "../src/engine.js";
 import {
@@ -64,6 +65,15 @@ class NestedDurableDocument {
 		this.id = id;
 		this.tags = [`${id}-child`];
 	}
+}
+
+@variant("sqlite_durability_group")
+class DurableGroup {
+	@id({ type: "string" })
+	id = "group";
+
+	@field({ type: vec(NestedDurableDocument) })
+	items = [new NestedDurableDocument("a"), new NestedDurableDocument("b")];
 }
 
 describeNode("SQLite crash-safe durability", () => {
@@ -282,6 +292,73 @@ describeNode("SQLite crash-safe durability", () => {
 				statement.get = originalGet;
 			}
 			expect(await documents.getSize()).to.equal(2);
+		} finally {
+			await indices.stop();
+			removeDirectory(directory);
+		}
+	});
+
+	it("keeps a failed read in the database queue until sibling reads settle", async () => {
+		const { createDirectory, removeDirectory } = await loadNodeFileHelpers();
+		const directory = createDirectory();
+		const indices = (await create(directory)) as SQLiteIndices;
+		try {
+			await indices.start();
+			const groups = await indices.init<DurableGroup, never>({
+				schema: DurableGroup,
+				indexBy: ["id"],
+			});
+			const entries = await (
+				await indices.scope("entries")
+			).init<DurableDocument, never>({
+				schema: DurableDocument,
+				indexBy: ["id"],
+			});
+			const key = toId("group");
+			await groups.put(new DurableGroup());
+			await groups.get(key);
+			const tags = [
+				...(groups as unknown as SQLiteIndex<DurableGroup>).tables.values(),
+			].find((table) => table.parentPath?.at(-1) === "tags")!;
+			const statement = indices.properties.db.statements.get(
+				`${tags.name}_resolve_children`,
+			)!;
+			const original = statement.all;
+			const first = pDefer<never>();
+			const started = pDefer<void>();
+			const release = pDefer<void>();
+			const events: string[] = [];
+			let calls = 0;
+			statement.all = async (...args) => {
+				if (++calls === 1) return first.promise;
+				started.resolve();
+				await release.promise;
+				const rows = await original.apply(statement, args);
+				events.push("sibling");
+				return rows;
+			};
+			try {
+				const failure = new Error("first child failed");
+				const read = Promise.resolve(groups.get(key)).catch((error) => {
+					events.push("failed");
+					return error;
+				});
+				await started.promise;
+				const barrier = Promise.resolve(
+					entries.crashSafeDurability!.barrier(),
+				).then(() => events.push("barrier"));
+				first.reject(failure);
+				// Let the rejection and any prematurely released queue drain.
+				await new Promise<void>((resolve) => setImmediate(resolve));
+				release.resolve();
+				expect(await read).to.equal(failure);
+				await barrier;
+				expect(events[0]).to.equal("sibling");
+			} finally {
+				release.resolve();
+				statement.all = original;
+			}
+			expect((await groups.get(key))?.value).to.deep.equal(new DurableGroup());
 		} finally {
 			await indices.stop();
 			removeDirectory(directory);
