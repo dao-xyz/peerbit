@@ -5260,11 +5260,12 @@ export class Documents<
 			return;
 		}
 		const results = await this._index.putManyWithContext(versions);
-		let failure: unknown;
+		// Prefer a non-access failure even when its rejection reason is falsy.
+		let failure: PromiseRejectedResult | undefined;
 		results.forEach((result, i) => {
 			if (result.status === "rejected") {
-				if (!failure || failure instanceof AccessError) {
-					failure = result.reason;
+				if (!failure || failure.reason instanceof AccessError) {
+					failure = result;
 				}
 				return;
 			}
@@ -5277,7 +5278,7 @@ export class Documents<
 			);
 		});
 		if (failure) {
-			throw failure;
+			throw failure.reason;
 		}
 	}
 

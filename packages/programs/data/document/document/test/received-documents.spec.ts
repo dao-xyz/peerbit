@@ -1,4 +1,5 @@
 import { field, variant, vec } from "@dao-xyz/borsh";
+import { AccessError } from "@peerbit/crypto";
 import { toId } from "@peerbit/indexer-interface";
 import { type Entry, Timestamp } from "@peerbit/log";
 import { TestSession } from "@peerbit/test-utils";
@@ -253,9 +254,43 @@ describe("received documents", () => {
 		expect(await getName(target)).to.equal("newer");
 	});
 
-	for (const step of ["transform", "storage"] as const) {
-		it(`indexes the others when the ${step} of one document fails`, async () => {
-			const failure = new Error(`${step} failed`);
+	it("propagates falsy projection failures even alongside access denials", async () => {
+		const { source, target } = await openStores();
+		const index = target.docs.index as any;
+		index.transformerIsIdentity = false;
+		const failures = new Map<string, unknown>();
+		index.transformer = async (document: Document) => {
+			if (failures.has(document.id)) throw failures.get(document.id);
+			return document;
+		};
+		const { entries } = await source.docs.putMany(
+			["denied", "failed", "later"].map((id) => new Document({ id })),
+			{ target: "none" },
+		);
+		failures.set("denied", new AccessError());
+		failures.set("later", new Error("later failure"));
+		const [denied, failed, later] = entries;
+		await receive(target, [denied!]);
+		for (const reason of [undefined, null, false, 0, "", NaN]) {
+			failures.set("failed", reason);
+			for (const batch of [
+				[failed!],
+				[denied!, failed!, later!],
+				[failed!, denied!],
+			]) {
+				const [result] = await Promise.allSettled([receive(target, batch)]);
+				expect(result).to.deep.equal({ status: "rejected", reason });
+			}
+		}
+	});
+
+	for (const [step, failure] of [
+		["transform", new Error("transform failed")],
+		["storage", new Error("storage failed")],
+		["storage", undefined],
+	] as const) {
+		const reason = failure === undefined ? " without a reason" : "";
+		it(`indexes the others when the ${step} of one document fails${reason}`, async () => {
 			const { source, target } = await openStores();
 			const index = target.docs.index as any;
 			if (step === "transform") {
@@ -277,9 +312,10 @@ describe("received documents", () => {
 				),
 				{ target: "none" },
 			);
-			expect(await receive(target, entries).catch((error) => error)).to.equal(
-				failure,
-			);
+			const [result] = await Promise.allSettled([receive(target, entries)]);
+			expect(result?.status).to.equal("rejected");
+			if (result?.status === "rejected")
+				expect(result.reason).to.equal(failure);
 			expect(
 				await Promise.all(
 					["before", "failing", "after"].map((id) => getName(target, id)),
