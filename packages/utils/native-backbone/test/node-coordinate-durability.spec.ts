@@ -467,6 +467,81 @@ describe("Node coordinate persistence sync access", () => {
 		expect(directorySyncs).to.equal(0);
 	});
 
+	for (const operation of ["replace", "remove"]) {
+		it(`does not cache a detached WAL handle during ${operation}`, async () => {
+			const name = "coordinates.wal";
+			const gate = Promise.withResolvers<void>();
+			const entered = Promise.withResolvers<void>();
+			const pause = async () => {
+				entered.resolve();
+				await gate.promise;
+			};
+			const backend = store["fs"]!;
+			backend.rename = async (from, to) => {
+				await pause();
+				await fs.rename(from, to);
+			};
+			backend.rm = async (path, options) => {
+				if (path === join(directory, name)) await pause();
+				await fs.rm(path, options);
+			};
+			await store.append(name, Uint8Array.of(1));
+			const replace = operation === "replace";
+			const mutation = replace
+				? store.atomicReplace!(name, Uint8Array.of(2))
+				: store.remove(name);
+			await entered.promise;
+			const append = (file: string) =>
+				store.append(file, Uint8Array.of(3)).catch((error) => error);
+			let overlap, temporary;
+			try {
+				overlap = await append(name);
+				if (replace) temporary = await append(name + ".tmp");
+				await store.append("other.wal", Uint8Array.of(9));
+			} finally {
+				gate.resolve();
+				await mutation;
+			}
+			// This append starts after the mutation and must reach the named file.
+			await store.append(name, Uint8Array.of(4));
+			await store.durableBarrier!(name);
+			expect(Array.from((await store.read(name)) ?? [])).to.deep.equal(
+				replace ? [2, 4] : [4],
+			);
+			expect(overlap).to.be.instanceOf(Error);
+			if (replace) expect(temporary).to.be.instanceOf(Error);
+		});
+	}
+
+	it("releases both names and restores buffered bytes after a failed rename", async () => {
+		const name = "coordinates.wal";
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const failure = new Error("rename failed");
+		const backend = store["fs"]!;
+		backend.rename = async () => {
+			await buffered.append(name, Uint8Array.of(3));
+			const conflict = await buffered.durableBarrier!(name).catch(
+				(error) => error,
+			);
+			expect(String(conflict)).to.include("mutation is still in progress");
+			const remove = await store.remove(name + ".tmp").catch((error) => error);
+			expect(String(remove)).to.include("mutation is still in progress");
+			throw failure;
+		};
+		await store.append(name, Uint8Array.of(1));
+		expect(
+			await store.atomicReplace!(name, Uint8Array.of(2)).catch(
+				(error) => error,
+			),
+		).to.equal(failure);
+		await store.remove(name + ".tmp");
+		await buffered.append(name, Uint8Array.of(4));
+		await buffered.durableBarrier!(name);
+		expect(Array.from((await store.read(name))!)).to.deep.equal([1, 3, 4]);
+	});
+
 	it("syncs an atomic coordinate replacement before publishing its bytes", async () => {
 		const path = join(directory, "coordinates.snapshot");
 		await fs.writeFile(path, new Uint8Array([1]));

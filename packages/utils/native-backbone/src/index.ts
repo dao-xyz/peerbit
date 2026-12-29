@@ -8636,6 +8636,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		Promise<NativeBackboneNodeAppendFileHandle>
 	>();
 	private readonly filePaths = new Map<string, string>();
+	private readonly mutatingPaths = new Set<string>();
 	private directoryEnsured = false;
 	readonly readLimited?: (
 		name: string,
@@ -8689,6 +8690,23 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		return fs;
 	}
 
+	private assertPathAvailable(path: string): void {
+		if (this.mutatingPaths.has(path)) {
+			throw new Error("Coordinate file mutation is still in progress");
+		}
+	}
+
+	// Reserve every affected name before retiring any handle. Otherwise a
+	// racing append can cache a new handle to the file about to be unlinked,
+	// and even a later successful sync can refer to that detached file.
+	private reserveMutation(...paths: string[]): () => void {
+		for (const path of paths) this.assertPathAvailable(path);
+		for (const path of paths) this.mutatingPaths.add(path);
+		return () => {
+			for (const path of paths) this.mutatingPaths.delete(path);
+		};
+	}
+
 	private async closeAppendHandle(path: string): Promise<void> {
 		const handle = this.appendHandles.get(path);
 		if (!handle) {
@@ -8705,6 +8723,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		if (!fs.open) {
 			return undefined;
 		}
+		this.assertPathAvailable(path);
 		const cached = this.appendHandles.get(path);
 		if (cached) return cached;
 		const handle = fs.open(path, "a");
@@ -8850,8 +8869,13 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 	async write(name: string, bytes: Uint8Array): Promise<void> {
 		const fs = await this.ensureDirectory();
 		const path = await this.filePath(name);
-		await this.closeAppendHandle(path);
-		await fs.writeFile(path, bytes);
+		const release = this.reserveMutation(path);
+		try {
+			await this.closeAppendHandle(path);
+			await fs.writeFile(path, bytes);
+		} finally {
+			release();
+		}
 	}
 
 	private async replaceAtomically(
@@ -8868,35 +8892,40 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 		const temporaryName = validateCoordinatePersistenceName(`${validName}.tmp`);
 		const path = await this.filePath(validName);
 		const temporaryPath = await this.filePath(temporaryName);
-		await this.closeAppendHandle(path);
-		await this.closeAppendHandle(temporaryPath);
-		await fs.rm(temporaryPath, { force: true });
-		await fs.writeFile(temporaryPath, bytes);
-		let temporaryHandle: NativeBackboneNodeAppendFileHandle | undefined;
+		const release = this.reserveMutation(path, temporaryPath);
 		try {
-			// Windows fsync requires a writable handle; r+ preserves existing bytes.
-			temporaryHandle = await fs.open(temporaryPath, "r+");
-			if (typeof temporaryHandle.sync !== "function") {
-				throw new Error(
-					"Node coordinate persistence atomic replacement does not expose FileHandle.sync",
-				);
+			await this.closeAppendHandle(path);
+			await this.closeAppendHandle(temporaryPath);
+			await fs.rm(temporaryPath, { force: true });
+			await fs.writeFile(temporaryPath, bytes);
+			let temporaryHandle: NativeBackboneNodeAppendFileHandle | undefined;
+			try {
+				// Windows fsync requires a writable handle; r+ preserves existing bytes.
+				temporaryHandle = await fs.open(temporaryPath, "r+");
+				if (typeof temporaryHandle.sync !== "function") {
+					throw new Error(
+						"Node coordinate persistence atomic replacement does not expose FileHandle.sync",
+					);
+				}
+				await temporaryHandle.sync();
+			} finally {
+				await temporaryHandle?.close();
 			}
-			await temporaryHandle.sync();
-		} finally {
-			await temporaryHandle?.close();
-		}
-		await fs.rename(temporaryPath, path);
-		let directoryHandle: NativeBackboneNodeAppendFileHandle | undefined;
-		try {
-			directoryHandle = await fs.open(this.directory, "r");
-			if (typeof directoryHandle.sync !== "function") {
-				throw new Error(
-					"Node coordinate persistence atomic replacement does not expose directory sync",
-				);
+			await fs.rename(temporaryPath, path);
+			let directoryHandle: NativeBackboneNodeAppendFileHandle | undefined;
+			try {
+				directoryHandle = await fs.open(this.directory, "r");
+				if (typeof directoryHandle.sync !== "function") {
+					throw new Error(
+						"Node coordinate persistence atomic replacement does not expose directory sync",
+					);
+				}
+				await directoryHandle.sync();
+			} finally {
+				await directoryHandle?.close();
 			}
-			await directoryHandle.sync();
 		} finally {
-			await directoryHandle?.close();
+			release();
 		}
 	}
 
@@ -8922,6 +8951,7 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 			}
 			return;
 		}
+		this.assertPathAvailable(path);
 		try {
 			await fs.appendFile(path, bytes);
 		} catch (error) {
@@ -8934,13 +8964,16 @@ export class NativeBackboneNodeCoordinatePersistenceStore
 	async remove(name: string): Promise<void> {
 		const fs = await this.nodeFs();
 		const path = await this.filePath(name);
-		await this.closeAppendHandle(path);
+		const release = this.reserveMutation(path);
 		try {
-			await fs.rm(path, { force: true });
-		} catch (error) {
-			if (!isNotFoundError(error)) {
-				throw error;
+			await this.closeAppendHandle(path);
+			try {
+				await fs.rm(path, { force: true });
+			} catch (error) {
+				if (!isNotFoundError(error)) throw error;
 			}
+		} finally {
+			release();
 		}
 	}
 
