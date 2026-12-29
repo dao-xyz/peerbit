@@ -91,3 +91,42 @@ generation and scan base together; the coordinate/document-fact checkpointing
 described above does not alter it. Memory storage is a non-crash-safe reference
 adapter, and OPFS remains unsupported until its lifetime lease and
 worker-termination barriers have a dedicated conformance gate.
+
+## Experimental native Rust journal
+
+On Unix hosts (Rust 1.89+), enable the `native-journal` Cargo feature for
+`durability::writer::JournalWriter`. This is a separate, single-segment
+storage primitive, not a change to the Node adapter, Wasm, or live ACKs.
+It neither interprets the opaque redo payload nor implements projections,
+checkpoint rotation, pruning, or replication.
+
+1. `create` takes a **new** private directory, a program ID, a unique
+   writer-domain ID and a byte limit (up to 256 MiB). Use a local filesystem
+   with exclusive advisory locks, atomic rename, and file and directory
+   sync. The directory and files must not be modified by any other party.
+   Never reuse a legacy directory. An interrupted creation without a valid
+   manifest fails closed.
+2. `prepare` takes a strictly increasing transaction sequence, unique ID,
+   operation kind, plan digest and a verified, self-contained redo payload.
+   The entire frame body must fit the codec's 64 MiB limit. One synced
+   prepare is **not** a commit. Apply the hidden native and host projections
+   before calling `finish` with that exact sequence, ID and digest. Only
+   no-trim plans are supported. The writer reserves space for the decision
+   up front and syncs through `Clean` before returning a finish receipt.
+   A full segment refuses new work; it never recycles acknowledged bytes.
+3. On startup or an uncertain write, discard the old writer and `open` with
+   the same namespace. Replay into private, disposable state. Verify payloads
+   and their digests; reject invalid data in the callback. Discard that state
+   on **any** error. Only a structurally incomplete final frame is truncated.
+   A valid unfinished prepare blocks new work: reapply it idempotently and
+   call `finish` to complete missing markers. Do not retry under a fresh ID
+   or publish partial state. Receipts are local to the directory and are not
+   proofs of current replica ownership.
+
+Open takes the directory lock, streams one frame at a time, re-syncs the
+accepted prefix, and persists a new writer epoch. The in-memory validator
+retains transaction metadata, not payload history; the segment cap bounds
+both journal bytes and the number of retained IDs. Append checks file
+identity and length without rereading prior frames. This does not detect
+external same-length rewrites during a lease or rollback to an older valid
+directory. Tests cover process crashes, not hardware power loss.
