@@ -1708,12 +1708,12 @@ export class RemoteBlocks implements IBlocks {
 	}
 
 	async stop(): Promise<void> {
-		let firstError: unknown;
+		let firstFailure: { reason: unknown } | undefined;
 		const capture = async (operation: () => Promise<unknown> | unknown) => {
 			try {
 				await operation();
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 			}
 		};
 
@@ -1743,8 +1743,8 @@ export class RemoteBlocks implements IBlocks {
 		this._rustProviderCache?.clear();
 		this._open = false;
 		// we dont cleanup subscription because we dont know if someone else is sbuscribing also
-		if (firstError !== undefined) {
-			throw firstError;
+		if (firstFailure) {
+			throw firstFailure.reason;
 		}
 	}
 
