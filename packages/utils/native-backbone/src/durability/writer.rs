@@ -72,7 +72,7 @@ pub struct JournalReceipt {
 }
 
 pub struct JournalWriter {
-    directory: File,
+    directory: Lease,
     path: PathBuf,
     file: File,
     limit: u64,
@@ -82,11 +82,33 @@ pub struct JournalWriter {
     end: u64,
     poisoned: bool,
 }
-fn lock(dir: &File) -> Result<(), WriterError> {
-    dir.try_lock().map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => WriterError::Busy,
-        std::fs::TryLockError::Error(e) => WriterError::Io(e),
-    })
+struct Lease {
+    dir: File,
+    pid: u32,
+}
+
+impl Lease {
+    fn acquire(path: &Path) -> Result<Self, WriterError> {
+        let dir = File::open(path)?;
+        dir.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => WriterError::Busy,
+            std::fs::TryLockError::Error(e) => WriterError::Io(e),
+        })?;
+        Ok(Self {
+            dir,
+            pid: std::process::id(),
+        })
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A concurrent spawn may still hold our open file description until
+        // exec. Release explicitly, but never unlock a parent's lease.
+        if self.pid == std::process::id() {
+            let _ = self.dir.unlock();
+        }
+    }
 }
 
 fn context(
@@ -156,8 +178,7 @@ impl JournalWriter {
         let cx = context(program, domain, 1)?;
         let path = std::path::absolute(path)?;
         fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let directory = File::open(&path)?;
-        lock(&directory)?;
+        let directory = Lease::acquire(&path)?;
         File::open(path.parent().ok_or(WriterError::InvalidSegment)?)?.sync_all()?;
         let file = OpenOptions::new()
             .read(true)
@@ -166,7 +187,7 @@ impl JournalWriter {
             .mode(0o600)
             .open(path.join(JOURNAL))?;
         file.sync_all()?;
-        publish(&path, &directory, &metadata(program, domain, limit, 1))?;
+        publish(&path, &directory.dir, &metadata(program, domain, limit, 1))?;
         Ok(Self {
             directory,
             path,
@@ -189,8 +210,7 @@ impl JournalWriter {
         visit: impl FnMut(&DurabilityJournalRecord) -> io::Result<()>,
     ) -> Result<Self, WriterError> {
         let path = std::path::absolute(path)?;
-        let directory = File::open(&path)?;
-        lock(&directory)?;
+        let directory = Lease::acquire(&path)?;
         let mut m = [0; 48];
         let mut meta = File::open(path.join(META))?;
         if meta.metadata()?.len() != 48 {
@@ -222,7 +242,7 @@ impl JournalWriter {
         w.recover(visit)?;
         publish(
             &w.path,
-            &w.directory,
+            &w.directory.dir,
             &metadata(program, domain, limit, next),
         )?;
         w.validator.current_writer_epoch = next;
@@ -293,6 +313,9 @@ impl JournalWriter {
     }
 
     fn check_file(&self, size: u64) -> Result<(), WriterError> {
+        if self.directory.pid != std::process::id() {
+            return Err(WriterError::Busy);
+        }
         let held = self.file.metadata()?;
         let current = fs::symlink_metadata(self.path.join(JOURNAL))?;
         if !held.is_file()

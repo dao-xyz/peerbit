@@ -66,6 +66,21 @@ fn incremental_prefixes_match_full_scan_even_across_reopen() {
 }
 
 #[test]
+fn drop_releases_lease_even_with_an_inherited_descriptor() {
+    let d = Temp::new();
+    let w = d.create(8192);
+    // A concurrent process spawn can hold the open file description from
+    // fork until exec, even with close-on-exec. Model it without a race.
+    let inherited = w.directory.dir.try_clone().unwrap();
+    assert!(matches!(d.open(), Err(Busy)));
+    drop(w);
+    let successor = d.open().unwrap();
+    drop(inherited);
+    assert!(matches!(d.open(), Err(Busy)));
+    drop(successor);
+}
+
+#[test]
 fn rejects_stale_identity_and_sequence_without_advancing() {
     let d = Temp::new();
     let mut w = d.create(8192);
