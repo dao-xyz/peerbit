@@ -9278,11 +9278,18 @@ export class NativeBackboneOPFSCoordinatePersistenceStore
 
 const nodeCoordinateStoreFlush =
 	NativeBackboneNodeCoordinatePersistenceStore.prototype.flush;
+const nodeCoordinateStoreAppend =
+	NativeBackboneNodeCoordinatePersistenceStore.prototype.append;
 
 export class NativeBackboneBufferedCoordinatePersistenceStore
 	implements NativeBackboneCoordinatePersistenceStore
 {
 	private readonly buffers = new Map<string, Uint8Array[]>();
+	private readonly draining = new Set<string>();
+	private readonly failedDrains = new Map<
+		string,
+		CoordinatePersistenceFailure
+	>();
 	private bufferedBytes = 0;
 	readonly readLimited?: (
 		name: string,
@@ -9353,6 +9360,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 	): Promise<Uint8Array | undefined> {
 		const validName = validateCoordinatePersistenceName(name);
 		const limit = validateCoordinatePersistenceReadMaxBytes(maxBytes);
+		this.assertDrainable(validName);
 		const pending = this.buffers.get(validName);
 		if (!pending || pending.length === 0) {
 			return innerReadLimited(validName, limit);
@@ -9420,6 +9428,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 			} catch (reason) {
 				// A threshold flush can fail *after* the inner append succeeded.
 				// Never append a retry behind an indeterminate prefix or header.
+				this.failedDrains.set(name, { reason });
 				failCoordinateAppend(this, reason);
 			}
 		}
@@ -9429,6 +9438,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 		// Chunks buffered for a file that is being removed would be deleted
 		// right after being written; discard them instead of flushing.
 		const validName = validateCoordinatePersistenceName(name);
+		this.assertIdle(validName);
 		const chunks = this.buffers.get(validName);
 		if (chunks) {
 			this.buffers.delete(validName);
@@ -9442,21 +9452,61 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 			);
 		}
 		await this.inner.remove(name);
+		this.failedDrains.delete(validName);
+	}
+
+	private assertIdle(name?: string): void {
+		if (name ? this.draining.has(name) : this.draining.size > 0) {
+			throw new Error("Buffered coordinate append is still in progress");
+		}
+	}
+
+	private assertDrainable(name?: string): void {
+		this.assertIdle(name);
+		const failed = name
+			? this.failedDrains.get(name)
+			: this.failedDrains.values().next().value;
+		if (failed) throw failed.reason;
 	}
 
 	private async drainBuffers(name?: string): Promise<void> {
+		this.assertDrainable(name);
 		const names = name
 			? [validateCoordinatePersistenceName(name)]
 			: [...this.buffers.keys()];
 		for (const fileName of names) {
+			if (!name) this.assertDrainable(fileName);
 			const chunks = this.buffers.get(fileName);
 			if (!chunks || chunks.length === 0) {
 				continue;
 			}
-			this.buffers.delete(fileName);
 			const bytes = chunks.length === 1 ? chunks[0]! : concatBytes(chunks);
+			const append = this.inner.append;
+			this.draining.add(fileName);
+			this.buffers.delete(fileName);
 			this.bufferedBytes -= bytes.byteLength;
-			await this.inner.append(fileName, bytes);
+			try {
+				await append.call(this.inner, fileName, bytes);
+			} catch (reason) {
+				// Only the stock Node append distinguishes setup errors from a
+				// possibly partial write. Never replay a custom store's owned bytes.
+				if (
+					this.inner instanceof NativeBackboneNodeCoordinatePersistenceStore &&
+					append === nodeCoordinateStoreAppend &&
+					!coordinateAppendFailures.has(this.inner)
+				) {
+					const suffix = this.buffers.get(fileName);
+					this.buffers.set(fileName, suffix ? chunks.concat(suffix) : chunks);
+					this.bufferedBytes += bytes.byteLength;
+					throw reason;
+				}
+				// Keep the affected file fenced until explicit removal. Drop must
+				// still be able to persist and sync its separate tombstone.
+				this.failedDrains.set(fileName, { reason });
+				failCoordinateAppend(this, reason);
+			} finally {
+				this.draining.delete(fileName);
+			}
 		}
 	}
 
@@ -9467,6 +9517,7 @@ export class NativeBackboneBufferedCoordinatePersistenceStore
 
 	async close(options?: { flush?: boolean }): Promise<void> {
 		if (options?.flush === false) {
+			this.assertIdle();
 			this.buffers.clear();
 			this.bufferedBytes = 0;
 		} else {
@@ -9535,6 +9586,7 @@ export class NativeBackboneCoordinatePersistence {
 	private persistenceFailure?: CoordinatePersistenceFailure;
 	private closeMode: "flush" | "withoutFlush" | undefined;
 	private closeFlushCompleted = false;
+	private closeDrainFailure?: CoordinatePersistenceFailure;
 	private closeStoreCompleted = false;
 	private closePromise: Promise<void> | undefined;
 
@@ -10714,21 +10766,35 @@ export class NativeBackboneCoordinatePersistence {
 			this.persistenceLifecycle = "closing";
 		}
 		const closeAttempt = this.enqueuePersistence(async () => {
-			if (closeMode === "flush") {
+			// A queued strict cut may have failed after close was admitted.
+			// Never publish its buffered bytes while tearing down the owner.
+			const buffered =
+				this.store instanceof NativeBackboneBufferedCoordinatePersistenceStore;
+			const discardFailedCut =
+				buffered &&
+				(this.persistenceFailure !== undefined ||
+					coordinateAppendFailures.has(this.store));
+			if (closeMode === "flush" && !discardFailedCut) {
 				this.persistenceLifecycle = "closing";
-				if (!this.closeFlushCompleted) {
-					await this.store.flush?.();
-					this.closeFlushCompleted = true;
-				}
-				if (!this.closeStoreCompleted) {
+				try {
+					if (!this.closeFlushCompleted) {
+						await this.store.flush?.();
+						this.closeFlushCompleted = true;
+					}
 					await this.store.close?.();
 					this.closeStoreCompleted = true;
+					this.persistenceLifecycle = "closed";
+					return;
+				} catch (reason) {
+					// Release handles after a permanent drain failure, but never
+					// report that the failed close persisted its buffered prefix.
+					if (!buffered || !coordinateAppendFailures.has(this.store))
+						throw reason;
+					this.closeDrainFailure = { reason };
 				}
-				this.persistenceLifecycle = "closed";
-				return;
 			}
-			// A drop already in flight wins. Drain no buffered bytes after its
-			// tombstone erase and preserve the dropped terminal lifecycle.
+			// A drop already in flight also wins. Drain no buffered bytes after
+			// its tombstone erase and preserve the dropped terminal lifecycle.
 			if (!this.closeStoreCompleted) {
 				await this.store.close?.({ flush: false });
 				this.closeStoreCompleted = true;
@@ -10736,6 +10802,7 @@ export class NativeBackboneCoordinatePersistence {
 			if (this.persistenceLifecycle !== "dropped") {
 				this.persistenceLifecycle = "closed";
 			}
+			if (this.closeDrainFailure) throw this.closeDrainFailure.reason;
 		});
 		this.closePromise = closeAttempt;
 		void closeAttempt.catch(() => {

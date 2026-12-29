@@ -7,6 +7,7 @@ import {
 	NativeBackboneCoordinatePersistence,
 	NativeBackboneNodeCoordinatePersistence,
 	NativeBackboneNodeCoordinatePersistenceStore,
+	createNativePeerbitBackbone,
 } from "../src/index.js";
 
 describe("Node coordinate persistence sync access", () => {
@@ -93,6 +94,160 @@ describe("Node coordinate persistence sync access", () => {
 		await new NativeBackboneCoordinatePersistence(store).close();
 		expect(opened).to.have.length(1);
 		expect(opened[0]).to.include({ syncs: 1, closed: true });
+	});
+
+	it("preserves buffered bytes across a failed WAL open and a close retry", async () => {
+		const name = "coordinates.wal";
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const owner = new NativeBackboneCoordinatePersistence(buffered);
+		await buffered.append(name, new Uint8Array([1]));
+		appendOpenError = new Error("failed open during close");
+		expect(await owner.close().catch((error) => error)).to.equal(
+			appendOpenError,
+		);
+		appendOpenError = undefined;
+		await owner.close();
+		expect(Array.from(await fs.readFile(join(directory, name)))).to.deep.equal([
+			1,
+		]);
+		expect(opened[0]).to.include({ syncs: 2, closed: true });
+	});
+
+	it("keeps a failed buffered prefix ahead of a concurrent suffix on retry", async () => {
+		const name = "coordinates.wal";
+		const path = join(directory, name);
+		await fs.writeFile(path, new Uint8Array([0]));
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+			{
+				maxBufferedBytes: 4,
+			},
+		);
+		await buffered.append(name, new Uint8Array([1]));
+		await buffered.append(name, new Uint8Array([2]));
+		appendOpenError = new Error("failed open during barrier");
+		const barrier = buffered.durableBarrier!(name).catch((error) => error);
+		const overlapping = buffered.flush().catch((error) => error);
+		await buffered.append(name, new Uint8Array([3]));
+		expect(String(await overlapping)).to.contain("still in progress");
+		expect(await barrier).to.equal(appendOpenError);
+		appendOpenError = undefined;
+		// Retried bytes count toward the threshold exactly once.
+		await buffered.append(name, new Uint8Array([4]));
+		expect(Array.from(await fs.readFile(path))).to.deep.equal([0, 1, 2, 3, 4]);
+		await buffered.durableBarrier!(name);
+		expect(Array.from(await fs.readFile(path))).to.deep.equal([0, 1, 2, 3, 4]);
+	});
+
+	it("does not publish a rejected strict WAL cut during queued close", async () => {
+		const create = () =>
+			createNativePeerbitBackbone({
+				clockId: new Uint8Array(32),
+				privateKey: Buffer.from(
+					"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+					"hex",
+				),
+				publicKey: Buffer.from(
+					"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+					"hex",
+				),
+			});
+		const source = await create();
+		const owner = new NativeBackboneCoordinatePersistence(
+			new NativeBackboneBufferedCoordinatePersistenceStore(store),
+		);
+		await owner.hydrate(source);
+		source.putEntryCoordinates("failed", "gid", [1n], false, 1, 1n);
+		appendOpenError = new Error("failed open during strict flush");
+		const failure = appendOpenError;
+		const result = owner.flushJournal(source).catch((error) => {
+			appendOpenError = undefined;
+			return error;
+		});
+		await owner.close();
+		expect(await result).to.equal(failure);
+		expect(source.coordinatePendingJournalLength).to.equal(1);
+		const reopened = new NativeBackboneNodeCoordinatePersistence(directory);
+		expect(await reopened.hydrate(await create())).equal(0);
+		await reopened.close();
+	});
+
+	it("does not revive a rejected threshold append on a later barrier", async () => {
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+			{ maxBufferedBytes: 1 },
+		);
+		const name = "coordinates.wal";
+		appendOpenError = new Error("failed open at threshold");
+		const failure = appendOpenError;
+		expect(
+			await buffered.append(name, new Uint8Array([1])).catch((error) => error),
+		).equal(failure);
+		appendOpenError = undefined;
+		expect(await buffered.durableBarrier!(name).catch((error) => error)).equal(
+			failure,
+		);
+		await new NativeBackboneCoordinatePersistence(buffered).close();
+		expect(await fs.readdir(directory)).to.deep.equal([]);
+	});
+
+	it("fences an uncertain append without blocking explicit drop", async () => {
+		const name = "coordinates.wal";
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const owner = new NativeBackboneCoordinatePersistence(buffered);
+		const append = store.append;
+		let attempts = 0;
+		store.append = async (file, bytes) => {
+			attempts++;
+			store.append = append;
+			await store.append(file, bytes.subarray(0, 1));
+			return Promise.reject();
+		};
+		await buffered.append(name, new Uint8Array([1, 2]));
+		const rejected = { status: "rejected", reason: undefined };
+		expect(
+			await Promise.allSettled([buffered.durableBarrier!(name)]),
+		).to.deep.equal([rejected]);
+		expect(
+			await Promise.allSettled([
+				buffered.flush(),
+				buffered.durableBarrier!(name),
+				buffered.append(name, new Uint8Array([3])),
+			]),
+		).to.deep.equal([rejected, rejected, rejected]);
+		expect(attempts).equal(1);
+		expect(Array.from(await fs.readFile(join(directory, name)))).to.deep.equal([
+			1,
+		]);
+		await owner.drop();
+		await owner.close();
+		expect(await fs.readdir(directory)).to.deep.equal([]);
+	});
+
+	it("keeps an uncertain close failure visible even after releasing handles", async () => {
+		const buffered = new NativeBackboneBufferedCoordinatePersistenceStore(
+			store,
+		);
+		const owner = new NativeBackboneCoordinatePersistence(buffered);
+		const failure = new Error("partial write during close");
+		const name = "coordinates.wal";
+		const append = store.append.bind(store);
+		store.append = async (file, bytes) => {
+			await append(file, bytes.subarray(0, 1));
+			throw failure;
+		};
+		await buffered.append(name, new Uint8Array([1, 2]));
+		for (let attempt = 0; attempt < 2; attempt++) {
+			expect(await owner.close().catch((error) => error)).equal(failure);
+		}
+		expect(opened[0]).to.include({ closed: true });
+		expect(Array.from(await fs.readFile(join(directory, name)))).to.deep.equal([
+			1,
+		]);
 	});
 
 	it("syncs a reopened coordinate WAL without truncating its bytes", async () => {
