@@ -1402,14 +1402,39 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     fn signed_storage_block() -> Vec<u8> {
+        signed_storage_block_with_payload(b"payload")
+    }
+
+    fn signed_storage_block_with_payload(data: &[u8]) -> Vec<u8> {
         let signing_key = SigningKey::from_bytes(&[7u8; 32]);
         let public_key = signing_key.verifying_key().to_bytes();
         let meta = encode_meta_parts(&[1u8; 4], 1, 0, "gid", &[], 0, None);
-        let payload = encode_payload(b"payload");
+        let payload = encode_payload(data);
         let signable = encode_entry_v0_parts_unsigned_for_signing(&meta, &payload);
         let signature = sign_ed25519_with_key(&signing_key, &signable);
         let signature_with_key = encode_signature_with_key_parts(&signature, &public_key, 0);
         signable_entry_to_signed_storage(signable, &signature_with_key)
+    }
+
+    #[test]
+    fn raw_receive_matches_large_signed_entry_across_hash_backends() {
+        let block = signed_storage_block_with_payload(&vec![91; 64 * 1024]);
+        // Independently encoded, signed and hashed with Node's crypto library.
+        let cid = "zb2rhnsKmBrBk6AJa14T9VYyq6RoYhbKRSzzQ6WJ5HpmmNrJx";
+        let entries = prepare_raw_entry_v0_blocks_with_expected_cids(
+            vec![block.clone()],
+            Some(vec![cid.to_owned()]),
+        )
+        .unwrap();
+        assert!(entries[0].signature_verified);
+        assert_eq!(entries[0].storage_bytes, block);
+
+        // Recompute the CID but keep the old signature to exercise batch fallback.
+        let mut changed = block.clone();
+        changed[1024] ^= 1;
+        let mixed = prepare_raw_entry_v0_blocks(vec![block, changed]).unwrap();
+        assert!(mixed[0].signature_verified);
+        assert!(!mixed[1].signature_verified);
     }
 
     #[test]
