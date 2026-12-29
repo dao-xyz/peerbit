@@ -5026,6 +5026,44 @@ describe("append delivery options — persisted receipts", function () {
 		return { log, a, b, c, block, index, stale, request, waitQueued, release };
 	};
 
+	for (const [phase, label] of [
+		"before the journal cut",
+		"after the barriers",
+		"after leader selection",
+	].entries()) {
+		it(`excludes mismatched receipt rows ${label}`, async () => {
+			const { log, a, b, c, request, waitQueued, release } =
+				await openReceiptReceiver();
+			const lower = log.log.entryIndex.properties.index;
+			const coordinates = log._coordinates;
+			// Substitute a valid sibling in exactly one pass for each index.
+			const read = lower.get.bind(lower);
+			const locate =
+				coordinates.getAuthoritativeCoordinateEntryForReceipt.bind(coordinates);
+			let entries = 0;
+			let positions = 0;
+			sinon.stub(lower, "get").callsFake(async (...args: any[]) => {
+				const row = await read(...args);
+				return row?.value.hash === b && entries++ === phase
+					? read(toId(a), args[1])
+					: row;
+			});
+			sinon
+				.stub(coordinates, "getAuthoritativeCoordinateEntryForReceipt")
+				.callsFake(async (...args: any[]) =>
+					locate(args[0] === c && positions++ === phase ? a : args[0]),
+				);
+			const receipt = request("first", [a, b, c]);
+			try {
+				await waitQueued(1);
+			} finally {
+				await release();
+			}
+			expect((await receipt)?.hashes).to.deep.equal([a]);
+			expect((await request("second", [b, c]))?.hashes).to.deep.equal([b, c]);
+		});
+	}
+
 	it("does not certify a coordinate first published during the group's journal cut", async () => {
 		const { log, a, b, request, waitQueued, release } =
 			await openReceiptReceiver();
