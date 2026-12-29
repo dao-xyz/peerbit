@@ -537,12 +537,14 @@ export class NativeBackboneWriteThroughBlockStore {
 		// mirror writes have settled before the durable store is torn down. Closing
 		// the durable store is unconditional: a prior columnar mirror failure must
 		// not leak the store lifecycle resource.
-		let firstError: unknown;
-		let shutdownError: unknown;
+		// A rejection reason can itself be undefined. Track mandatory shutdown
+		// separately so a prior mirror failure cannot mask a needed stop retry.
+		let firstFailure: { reason: unknown } | undefined;
+		let shutdownFailed = false;
 		try {
 			await this.drainDurable();
 		} catch (error) {
-			firstError = error;
+			firstFailure = { reason: error };
 		}
 		// Tokens not consumed by EntryIndex belong to native prepares that never
 		// published their lower-log trim. Release their read tombstones, but never
@@ -551,16 +553,16 @@ export class NativeBackboneWriteThroughBlockStore {
 		try {
 			await this.retryNativeDeleteCleanup({ allowPoisoned: true });
 		} catch (error) {
-			firstError ??= error;
-			shutdownError ??= error;
+			firstFailure ??= { reason: error };
+			shutdownFailed = true;
 		}
 		try {
 			await this.durable.stop();
 		} catch (error) {
-			firstError ??= error;
-			shutdownError ??= error;
+			firstFailure ??= { reason: error };
+			shutdownFailed = true;
 		}
-		if (shutdownError === undefined) {
+		if (!shutdownFailed) {
 			// A durable poison belongs to the generation being closed. Report it once
 			// so the owning terminal call observes the failed append, but remember that
 			// every mandatory shutdown stage completed. Conservative content-addressed
@@ -570,8 +572,8 @@ export class NativeBackboneWriteThroughBlockStore {
 			// rethrowing the same latched poison forever.
 			this.stopCompleted = true;
 		}
-		if (firstError !== undefined) {
-			throw firstError;
+		if (firstFailure) {
+			throw firstFailure.reason;
 		}
 	}
 
@@ -719,13 +721,13 @@ export class NativeBackboneWriteThroughBlockStore {
 				})
 			: [];
 		this.noteNativeBlockWrite(restoreNativeCids);
-		let firstError: unknown;
+		let firstFailure: { reason: unknown } | undefined;
 		try {
 			if (safeDurableDeletes.length > 0) {
 				await this.durable.rmMany(safeDurableDeletes);
 			}
 		} catch (error) {
-			firstError = error;
+			firstFailure = { reason: error };
 		}
 		// A native prepare runs before ownership can observe the hot map, so it cannot
 		// prove that a CID was absent there before this operation. Keep native bytes as
@@ -742,11 +744,11 @@ export class NativeBackboneWriteThroughBlockStore {
 					this.native.putKnownMany(restore);
 				}
 			} catch (error) {
-				firstError ??= error;
+				firstFailure ??= { reason: error };
 			}
 		}
 		this.releaseNativeCommitOwnership(ownershipToken);
-		if (firstError !== undefined) throw firstError;
+		if (firstFailure) throw firstFailure.reason;
 	}
 
 	/**
