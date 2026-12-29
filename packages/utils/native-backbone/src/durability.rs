@@ -13,6 +13,13 @@ use wasm_bindgen::JsCast;
 
 use js_sys::{Array, Uint8Array};
 
+#[cfg(all(
+    unix,
+    not(target_arch = "wasm32"),
+    any(test, feature = "native-journal")
+))]
+pub mod writer;
+
 pub const JOURNAL_FORMAT_VERSION: u16 = 1;
 pub const MAX_JOURNAL_BODY_LENGTH: usize = 64 * 1024 * 1024;
 pub const MAX_PROGRAM_ID_LENGTH: usize = 4096;
@@ -780,6 +787,89 @@ pub fn encode_journal_frame(
     Ok(frame)
 }
 
+// Recovery may read a frame at a time. Never use a length from disk for
+// allocation until the same header checks as the slice scanner have passed.
+fn frame_lengths(header: &[u8], offset: usize) -> Result<(usize, usize), DurabilityJournalError> {
+    if &header[..JOURNAL_MAGIC.len()] != JOURNAL_MAGIC {
+        return Err(DurabilityJournalError::InvalidMagic { offset });
+    }
+    let version = read_u16_at(header, 8);
+    if version != JOURNAL_FORMAT_VERSION {
+        return Err(DurabilityJournalError::UnsupportedVersion { offset, version });
+    }
+    let header_length = read_u16_at(header, 10) as usize;
+    if header_length != HEADER_LENGTH {
+        return Err(DurabilityJournalError::InvalidHeaderLength {
+            offset,
+            length: header_length,
+        });
+    }
+    if Sha256::digest(&header[..HEADER_PREFIX_LENGTH]).as_slice()
+        != &header[HEADER_CHECKSUM_OFFSET..FRAME_CHECKSUM_OFFSET]
+    {
+        return Err(DurabilityJournalError::InvalidHeaderChecksum { offset });
+    }
+
+    let frame_length = read_u32_at(header, 12) as usize;
+    let body_length = read_u32_at(header, 16) as usize;
+    if body_length > MAX_JOURNAL_BODY_LENGTH {
+        return Err(DurabilityJournalError::InvalidBodyLength {
+            offset,
+            length: body_length,
+        });
+    }
+    let expected_frame_length = HEADER_LENGTH
+        .checked_add(body_length)
+        .and_then(|value| value.checked_add(TRAILER_LENGTH))
+        .ok_or(DurabilityJournalError::LengthOverflow)?;
+    if frame_length != expected_frame_length {
+        return Err(DurabilityJournalError::InvalidFrameLength {
+            offset,
+            length: frame_length,
+        });
+    }
+    Ok((frame_length, body_length))
+}
+
+fn decode_frame(
+    frame: &[u8],
+    offset: usize,
+    last_record_lsn: u64,
+    validator: &mut TransactionValidator,
+) -> Result<DurabilityJournalRecord, DurabilityJournalError> {
+    let frame_length = frame.len();
+    let trailer_offset = frame_length - TRAILER_LENGTH;
+    if &frame[trailer_offset..trailer_offset + JOURNAL_TRAILER_MAGIC.len()] != JOURNAL_TRAILER_MAGIC
+    {
+        return Err(DurabilityJournalError::InvalidTrailer { offset });
+    }
+    let trailer_frame_length = read_u32_at(frame, trailer_offset + 8) as usize;
+    if trailer_frame_length != frame_length {
+        return Err(DurabilityJournalError::InvalidTrailerLength {
+            offset,
+            length: trailer_frame_length,
+        });
+    }
+    if frame_checksum(frame).as_slice() != &frame[FRAME_CHECKSUM_OFFSET..HEADER_LENGTH] {
+        return Err(DurabilityJournalError::InvalidFrameChecksum { offset });
+    }
+
+    let body = &frame[HEADER_LENGTH..trailer_offset];
+    let record = decode_record_body(body)?;
+    let expected_lsn = last_record_lsn
+        .checked_add(1)
+        .ok_or(DurabilityJournalError::RecordLsnOverflow(last_record_lsn))?;
+    if record.record_lsn != expected_lsn {
+        return Err(DurabilityJournalError::RecordLsnMismatch {
+            offset,
+            expected: expected_lsn,
+            actual: record.record_lsn,
+        });
+    }
+    validator.validate(&record, offset)?;
+    Ok(record)
+}
+
 pub fn scan_journal(
     bytes: &[u8],
     context: &DurabilityJournalValidationContext,
@@ -806,44 +896,7 @@ pub fn scan_journal(
         }
 
         let header = &bytes[offset..offset + HEADER_LENGTH];
-        if &header[..JOURNAL_MAGIC.len()] != JOURNAL_MAGIC {
-            return Err(DurabilityJournalError::InvalidMagic { offset });
-        }
-        let version = read_u16_at(header, 8);
-        if version != JOURNAL_FORMAT_VERSION {
-            return Err(DurabilityJournalError::UnsupportedVersion { offset, version });
-        }
-        let header_length = read_u16_at(header, 10) as usize;
-        if header_length != HEADER_LENGTH {
-            return Err(DurabilityJournalError::InvalidHeaderLength {
-                offset,
-                length: header_length,
-            });
-        }
-        if Sha256::digest(&header[..HEADER_PREFIX_LENGTH]).as_slice()
-            != &header[HEADER_CHECKSUM_OFFSET..FRAME_CHECKSUM_OFFSET]
-        {
-            return Err(DurabilityJournalError::InvalidHeaderChecksum { offset });
-        }
-
-        let frame_length = read_u32_at(header, 12) as usize;
-        let body_length = read_u32_at(header, 16) as usize;
-        if body_length > MAX_JOURNAL_BODY_LENGTH {
-            return Err(DurabilityJournalError::InvalidBodyLength {
-                offset,
-                length: body_length,
-            });
-        }
-        let expected_frame_length = HEADER_LENGTH
-            .checked_add(body_length)
-            .and_then(|value| value.checked_add(TRAILER_LENGTH))
-            .ok_or(DurabilityJournalError::LengthOverflow)?;
-        if frame_length != expected_frame_length {
-            return Err(DurabilityJournalError::InvalidFrameLength {
-                offset,
-                length: frame_length,
-            });
-        }
+        let (frame_length, body_length) = frame_lengths(header, offset)?;
         let frame_end = offset
             .checked_add(frame_length)
             .ok_or(DurabilityJournalError::LengthOverflow)?;
@@ -866,39 +919,10 @@ pub fn scan_journal(
         }
 
         let frame = &bytes[offset..frame_end];
-        let trailer_offset = frame_length - TRAILER_LENGTH;
-        if &frame[trailer_offset..trailer_offset + JOURNAL_TRAILER_MAGIC.len()]
-            != JOURNAL_TRAILER_MAGIC
-        {
-            return Err(DurabilityJournalError::InvalidTrailer { offset });
-        }
-        let trailer_frame_length = read_u32_at(frame, trailer_offset + 8) as usize;
-        if trailer_frame_length != frame_length {
-            return Err(DurabilityJournalError::InvalidTrailerLength {
-                offset,
-                length: trailer_frame_length,
-            });
-        }
-        if frame_checksum(frame).as_slice() != &frame[FRAME_CHECKSUM_OFFSET..HEADER_LENGTH] {
-            return Err(DurabilityJournalError::InvalidFrameChecksum { offset });
-        }
-
-        let body = &frame[HEADER_LENGTH..trailer_offset];
-        let record = decode_record_body(body)?;
-        let expected_lsn = last_record_lsn
-            .checked_add(1)
-            .ok_or(DurabilityJournalError::RecordLsnOverflow(last_record_lsn))?;
-        if record.record_lsn != expected_lsn {
-            return Err(DurabilityJournalError::RecordLsnMismatch {
-                offset,
-                expected: expected_lsn,
-                actual: record.record_lsn,
-            });
-        }
-        validator.validate(&record, offset)?;
+        let record = decode_frame(frame, offset, last_record_lsn, &mut validator)?;
+        last_record_lsn = record.record_lsn;
         records.push(record);
         offset = frame_end;
-        last_record_lsn = expected_lsn;
     }
 
     Ok(DurabilityJournalScan {

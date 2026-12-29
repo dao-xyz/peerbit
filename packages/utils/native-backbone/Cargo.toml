@@ -8,6 +8,9 @@ description = "Native transaction backbone for Peerbit"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+native-journal = []
+
 [dependencies]
 js-sys = "0.3.80"
 peerbit_indexer_core = { path = "../indexer/core" }
