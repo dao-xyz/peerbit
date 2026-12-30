@@ -1,5 +1,13 @@
 # @peerbit/any-store-rust
 
+## 0.1.9
+
+### Patch Changes
+
+- [#1614](https://github.com/dao-xyz/peerbit/pull/1614) [`cfc17d7`](https://github.com/dao-xyz/peerbit/commit/cfc17d79a3573042f6416fa8de034339306289c8) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Grow the memory of the WebAssembly modules by at least an eighth at a time instead of 64 KiB. Once a module used more than 64 MiB, V8 answered almost every growth with a full garbage collection, which took most of the CPU time of devices with large logs.
+
+- [#1640](https://github.com/dao-xyz/peerbit/pull/1640) [`0a33efd`](https://github.com/dao-xyz/peerbit/commit/0a33efda1767117f95fad3cfce3576d821a6ec7b) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep the first journal or checkpoint failure until reopen even when a promise rejects without a reason. Queued mutations and close now report the original failure.
+
 ## 0.1.8
 
 ### Patch Changes

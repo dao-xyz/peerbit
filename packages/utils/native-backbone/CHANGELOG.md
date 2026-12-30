@@ -1,5 +1,61 @@
 # @peerbit/native-backbone
 
+## 0.3.0
+
+### Minor Changes
+
+- [#1627](https://github.com/dao-xyz/peerbit/pull/1627) [`0cb1444`](https://github.com/dao-xyz/peerbit/commit/0cb1444ed3215567daabc5831b0954a0e48a75e7) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Stop remembering which peers already have which entries. When ranges change, entries are offered to the peers that lead them, and those answer which ones they lack. When every replicator covers everything, a peer that joins or leaves moves no entry, so the rows are no longer read to find that out. `addPeersToGidPeerHistory` and the `clearCache` option of `rebalanceAll` are gone, and so are the engine functions that reported the graph ids of trimmed entries.
+
+- [#1617](https://github.com/dao-xyz/peerbit/pull/1617) [`12082e7`](https://github.com/dao-xyz/peerbit/commit/12082e789039d17e06bfc386044645c83820f455) Thanks [@peerbit-org](https://github.com/peerbit-org)! - There is one way to bring a peer up to date: offer entries to it, send those it lacks, and offer them again unless it confirms them. When a peer connects or starts to replicate, both sides first compare the sums of small groups of entries, and only groups that differ are offered. This replaces the warmup and repair after a join, the inventory recovery after a reconnect and the timed repeats, including the changes to them that other notes of this release describe.
+  - Entries are sent once. Before, a new device received most entries two or three times, and a device that came back received all entries again although it already had them.
+  - All devices that share a log need this version, because older ones do not answer offers.
+  - The first open of an existing store writes the placement of all entries again, about 17 seconds for 100,000 entries. Stores that an older version wrote with the native Rust engine can not be opened.
+  - A device that restarts counts as a replicator from the start, so entries that arrive while it opens are kept.
+  - Entries outside the ranges of all devices move to another device when its range becomes the closest one. Before, some stayed behind.
+  - Document stores with `mode: "native"` send their writes to the other replicas. Before, writes only spread during the first seconds after a device joined.
+  - In document stores, a device with a strict range is no longer sent every write, only those in its range.
+
+- [#1621](https://github.com/dao-xyz/peerbit/pull/1621) [`5d3291c`](https://github.com/dao-xyz/peerbit/commit/5d3291c2b581c79d03ae909d872931466e0f8210) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep placement rows only in the index. The default engine no longer mirrors every row in WebAssembly memory, and no longer reads all rows to fill that mirror when a log opens. The join that admits an entry writes its row, and nothing writes it again. `NativeSharedLogState` and the planning functions that only it used are no longer exported.
+
+- [#1620](https://github.com/dao-xyz/peerbit/pull/1620) [`5cc0db0`](https://github.com/dao-xyz/peerbit/commit/5cc0db0407e0894f48b63e653aef9c4867cb2b16) Thanks [@peerbit-org](https://github.com/peerbit-org)! - The synchronizers `SimpleSyncronizer` and `RatelessIBLTSynchronizer` are gone. Nothing has used them since peers are offered the entries they lack.
+
+  A device no longer keeps a list of every entry that each of its peers has. After 105,020 entries were synced, that frees about 110 MB on both sides.
+  - These options are gone: `syncronizer`, also in `setup`, and `sync.priority`, `sync.maxSimpleEntries`, `sync.maxRatelessReceiveRangeEntries`, `sync.maxSimpleHashesPerMessage`, `sync.maxSimpleCoordinatesPerMessage`, `sync.maxConvergentTrackedHashes` and `sync.repairSweepTargetBufferSize`.
+  - `log.syncronizer` and the types of its interface are gone.
+  - The Rust planner and the native backbone no longer mirror which peers know an entry or a gid, and no longer plan repairs. `planRequestPruneAllConfirmed` takes no peer and returns the gids or undefined.
+
+### Patch Changes
+
+- [#1652](https://github.com/dao-xyz/peerbit/pull/1652) [`19aa81f`](https://github.com/dao-xyz/peerbit/commit/19aa81f69258b580e7cc1387970b0bf38ac41373) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Add an experimental Unix Rust journal writer with incremental validation, bounded storage and process-crash recovery. The Cargo feature is opt-in and does not change Node or Wasm persistence.
+
+- [#1654](https://github.com/dao-xyz/peerbit/pull/1654) [`67305f5`](https://github.com/dao-xyz/peerbit/commit/67305f50781581a45430f7452f1d2c4249ddffa4) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Add compact current-state checkpoints and signed graph recovery to the opt-in Rust projection journal.
+
+- [#1643](https://github.com/dao-xyz/peerbit/pull/1643) [`3758fbb`](https://github.com/dao-xyz/peerbit/commit/3758fbb8567395e24aefb77e381a85459b31bbf6) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Wait for outstanding snapshot and journal reads after a recovery error before allowing close or retry.
+
+- [#1632](https://github.com/dao-xyz/peerbit/pull/1632) [`c667447`](https://github.com/dao-xyz/peerbit/commit/c66744709197eef37b889ecf17ded30c5bad722e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Serialize manual Node write-buffer flushes with journal writes so a failed append cannot be acknowledged. Wait for all WAL syncs and closes to settle before reporting a failure.
+
+- [#1649](https://github.com/dao-xyz/peerbit/pull/1649) [`9bb94dd`](https://github.com/dao-xyz/peerbit/commit/9bb94dd6593c6e8baa3184d08088b1f840703c80) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Reject conflicting appends during Node coordinate file replacement or removal so later journal writes cannot sync a detached file handle.
+
+- [#1630](https://github.com/dao-xyz/peerbit/pull/1630) [`202896e`](https://github.com/dao-xyz/peerbit/commit/202896e85a9bccf66c198e97b8077b12c174b7f2) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep persisted receipts tied to the native blocks and coordinates covered by their durability barriers. Serialize reentrant journal flushes and reject queued recovery after failed writes so pending records cannot be silently lost.
+
+- [#1614](https://github.com/dao-xyz/peerbit/pull/1614) [`cfc17d7`](https://github.com/dao-xyz/peerbit/commit/cfc17d79a3573042f6416fa8de034339306289c8) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Grow the memory of the WebAssembly modules by at least an eighth at a time instead of 64 KiB. Once a module used more than 64 MiB, V8 answered almost every growth with a full garbage collection, which took most of the CPU time of devices with large logs.
+
+- [#1648](https://github.com/dao-xyz/peerbit/pull/1648) [`b321451`](https://github.com/dao-xyz/peerbit/commit/b321451d52d7cf7cf9a193b539d4e7903a3b46ec) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Preserve queued journal bytes when a Node file open fails before writing. Retrying a buffered barrier or close now keeps the original byte order. Reject uncertain retries and discard failed strict journal writes during shutdown.
+
+- [#1629](https://github.com/dao-xyz/peerbit/pull/1629) [`ef006c9`](https://github.com/dao-xyz/peerbit/commit/ef006c9a37f64a458e5193fd1c7675da5e5da7e3) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Overlap file and directory syncs on repeated Node journal appends after the first ordered sync on the same handle. Each barrier still waits for both operations, including directory close.
+
+- [#1591](https://github.com/dao-xyz/peerbit/pull/1591) [`00f20eb`](https://github.com/dao-xyz/peerbit/commit/00f20eba57dd9bd5dfd6eea638ba031d457bf87d) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Overlap negotiated persisted-entry receipt requests with transfer admission, share durability work across adjacent requests, and avoid a redundant buffered Node journal sync. Older peers and explicit deadlines retain the paced transfer path.
+
+- [#1647](https://github.com/dao-xyz/peerbit/pull/1647) [`2ef9fec`](https://github.com/dao-xyz/peerbit/commit/2ef9fec0e3f8a2309bb9529c0278f1d31ce9aed1) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Enable CPU-accelerated SHA-2 for native Rust log and backbone builds on Apple Silicon Macs. WebAssembly builds and the entry format are unchanged.
+
+- [#1644](https://github.com/dao-xyz/peerbit/pull/1644) [`c4aec88`](https://github.com/dao-xyz/peerbit/commit/c4aec88f7f59e94540b001efcab45d1f46aca527) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep Node SQLite's advertised FULL durability settings across opens and reject durability barriers after a failed initialization. Prevent queued recovery from discarding pending changes after an uncertain Node or OPFS journal append.
+
+- [#1634](https://github.com/dao-xyz/peerbit/pull/1634) [`b40f2de`](https://github.com/dao-xyz/peerbit/commit/b40f2de1ce23e7b18c98b9239bf057c032fb46aa) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Let the Node journal store retry a failed open before any write starts. Keep rejecting later appends after an uncertain write or durability failure even when the backend supplied no rejection reason.
+
+- [#1653](https://github.com/dao-xyz/peerbit/pull/1653) [`3a074e6`](https://github.com/dao-xyz/peerbit/commit/3a074e6283d118898d3dc17e04f0060b574352d4) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Support explicit, crash-safe checkpoint rotation and checkpoint-aware replay in the opt-in native Rust journal writer.
+
+- [#1599](https://github.com/dao-xyz/peerbit/pull/1599) [`f770593`](https://github.com/dao-xyz/peerbit/commit/f77059327a8a8f76b5464b6a1f0e1826e170363a) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Allow concurrent strict appends to share their first journal sync on automatically configured Node storage. Each append still waits for a durable cut covering its own records.
+
 ## 0.2.19
 
 ### Patch Changes

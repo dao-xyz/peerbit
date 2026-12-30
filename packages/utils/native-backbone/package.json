@@ -1,6 +1,6 @@
 {
 	"name": "@peerbit/native-backbone",
-	"version": "0.2.19",
+	"version": "0.3.0",
 	"description": "Native transaction backbone for Peerbit",
 	"repository": {
 		"type": "git",

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.22
+
+### Patch Changes
+
+- [#1580](https://github.com/dao-xyz/peerbit/pull/1580) [`a1ef410`](https://github.com/dao-xyz/peerbit/commit/a1ef41059d9912e4aecf2a1f8a62493e40eda00f) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Use LevelDB's native bulk presence check when supported so block stores can check multiple keys without loading their values.
+
 ## 2.2.21
 
 ### Patch Changes

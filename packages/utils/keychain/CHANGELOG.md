@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.22
+
+### Patch Changes
+
+- Updated dependencies [[`a1ef410`](https://github.com/dao-xyz/peerbit/commit/a1ef41059d9912e4aecf2a1f8a62493e40eda00f)]:
+  - @peerbit/any-store@2.2.22
+
 ## 1.2.21
 
 ### Patch Changes
