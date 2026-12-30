@@ -230,3 +230,225 @@ fn namespace_and_physical_files_are_not_silently_adopted() {
     assert!(d.open().is_err());
     assert!(!d.0.join(JOURNAL).exists());
 }
+
+fn put(w: &mut JournalWriter, n: u64, id: &str) {
+    w.prepare(n, id, Append, [n as u8; 32], &n.to_le_bytes())
+        .unwrap();
+    w.finish(n, id, [n as u8; 32]).unwrap();
+}
+
+fn restored(d: &Temp) -> Result<(JournalWriter, Vec<u64>), WriterError> {
+    let mut items = Vec::new();
+    let w = JournalWriter::open_with_checkpoint(&d.0, b"p", "d", |event| {
+        match event {
+            Replay::Checkpoint {
+                payload,
+                last_lsn,
+                tx_sequence,
+                ..
+            } => {
+                assert!(items.is_empty());
+                for word in payload.chunks_exact(8) {
+                    items.push(u64::from_le_bytes(word.try_into().unwrap()))
+                }
+                assert_eq!(last_lsn, items.len() as u64 * 5);
+                assert_eq!(items.last(), Some(&tx_sequence))
+            }
+            Replay::Record(r) if r.phase == DurabilityPhase::Clean => items.push(r.tx_sequence),
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok((w, items))
+}
+
+fn snapshot(w: &mut JournalWriter, n: u64) {
+    let t = w.checkpoint_token().unwrap();
+    let bytes = (1..=n).flat_map(u64::to_le_bytes).collect::<Vec<_>>();
+    w.rotate(&t, &bytes).unwrap();
+}
+
+#[test]
+fn repeated_rotation_bounds_slots_and_preserves_identity() {
+    let d = Temp::new();
+    let mut w = d.create(1250);
+    for n in 1..=8 {
+        let id = if n == 1 {
+            "opaque".to_owned()
+        } else {
+            format!("{n}:item")
+        };
+        put(&mut w, n, &id);
+        assert!(matches!(
+            w.prepare(n + 1, "next", Append, [1; 32], b"x"),
+            Err(Full)
+        ));
+        snapshot(&mut w, n);
+        assert_eq!(w.validator.by_id.len(), 1);
+        assert_eq!(w.validator.id_by_sequence.len(), 1);
+        assert!(matches!(w.checkpoint_token(), Err(StaleCheckpoint)));
+        assert_eq!(fs::read_dir(&d.0).unwrap().count(), 3);
+        drop(w);
+        assert!(d.open().is_err());
+        let (next, items) = restored(&d).unwrap();
+        assert_eq!(items, (1..=n).collect::<Vec<_>>());
+        w = next;
+        for (seq, id) in [(n, "new"), (n + 1, "opaque"), (n + 1, "1:item")] {
+            assert!(w.prepare(seq, id, Append, [2; 32], b"x").is_err())
+        }
+    }
+    put(&mut w, 9, "9:item");
+    drop(w);
+    assert_eq!(restored(&d).unwrap().1, (1..=9).collect::<Vec<_>>());
+}
+
+#[test]
+fn rejects_stale_partial_and_pending_checkpoints() {
+    let d = Temp::new();
+    let mut w = d.create(8192);
+    put(&mut w, 1, "1:tx");
+    let first = w.checkpoint_token().unwrap();
+    assert!(w.rotate(&first, b"").is_err());
+    w.prepare(2, "2:tx", Append, [2; 32], b"x").unwrap();
+    assert!(matches!(w.rotate(&first, b"old"), Err(Pending)));
+    w.finish(2, "2:tx", [2; 32]).unwrap();
+    assert!(matches!(w.rotate(&first, b"old"), Err(StaleCheckpoint)));
+    let old = w.checkpoint_token().unwrap();
+    drop(w);
+    let mut w = d.open().unwrap();
+    assert!(matches!(w.rotate(&old, b"old"), Err(StaleCheckpoint)));
+    snapshot(&mut w, 2);
+    drop(w);
+    let manifest = fs::read(d.0.join(META)).unwrap();
+    assert!(
+        JournalWriter::open_with_checkpoint(&d.0, b"p", "d", |_| Err(io::Error::other(
+            "rejected state"
+        )))
+        .is_err()
+    );
+    assert_eq!(manifest, fs::read(d.0.join(META)).unwrap());
+    assert_eq!(restored(&d).unwrap().1, [1, 2]);
+}
+
+#[test]
+fn checkpoint_is_local_to_one_lease() {
+    let d = Temp::new();
+    let d2 = Temp::new();
+    let mut w = d.create(8192);
+    let mut other = d2.create(8192);
+    put(&mut w, 1, "1:tx");
+    other.prepare(1, "1:tx", Append, [7; 32], b"other").unwrap();
+    other.finish(1, "1:tx", [7; 32]).unwrap();
+    assert!(matches!(
+        w.rotate(&other.checkpoint_token().unwrap(), b"other"),
+        Err(StaleCheckpoint)
+    ));
+    snapshot(&mut w, 1);
+}
+
+#[test]
+fn bad_manifest_fences_rotation() {
+    let d = Temp::new();
+    let mut w = d.create(8192);
+    put(&mut w, 1, "1:tx");
+    let token = w.checkpoint_token().unwrap();
+    fs::write(d.0.join(META), b"bad").unwrap();
+    assert!(matches!(w.rotate(&token, b"state"), Err(InvalidSegment)));
+    assert!(matches!(
+        w.prepare(2, "2:tx", Append, [2; 32], b"x"),
+        Err(Poisoned)
+    ));
+}
+
+#[test]
+fn corrupt_or_wrong_slot_never_falls_back() {
+    let d = Temp::new();
+    let mut w = d.create(8192);
+    for n in 1..=3 {
+        put(&mut w, n, &format!("{n}:tx"));
+        snapshot(&mut w, n);
+    }
+    let active = d.0.join(w.base.journal());
+    drop(w);
+    let good = fs::read(&active).unwrap();
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    let manifest = fs::read(d.0.join(META)).unwrap();
+    for bytes in [bad, good[..good.len() - 1].to_vec(), d.bytes()] {
+        fs::write(&active, &bytes).unwrap();
+        assert!(
+            JournalWriter::open_with_checkpoint(&d.0, b"p", "d", |_| panic!("untrusted slot"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&active).unwrap(), bytes);
+    }
+    fs::write(&active, good).unwrap();
+    let mut bad = manifest.clone();
+    bad[24] ^= 1;
+    fs::write(d.0.join(META), bad).unwrap();
+    assert!(restored(&d).is_err());
+    fs::write(d.0.join(META), manifest).unwrap();
+    assert_eq!(restored(&d).unwrap().1, [1, 2, 3])
+}
+
+#[test]
+fn failed_rotation_fences_until_manifest_recovery() {
+    for stage in ["slot-synced", "before-rename", "after-rename"] {
+        let d = Temp::new();
+        let mut w = d.create(8192);
+        put(&mut w, 1, "1:tx");
+        snapshot(&mut w, 1);
+        put(&mut w, 2, "2:tx");
+        let t = w.checkpoint_token().unwrap();
+        let state = [1u64.to_le_bytes(), 2u64.to_le_bytes()].concat();
+        assert!(w
+            .rotate_with(&t, &state, |s| if s == stage {
+                Err(io::Error::other("failure"))
+            } else {
+                Ok(())
+            })
+            .is_err());
+        assert!(matches!(w.checkpoint_token(), Err(Poisoned)));
+        assert!(matches!(
+            w.prepare(3, "3:tx", Append, [3; 32], b"x"),
+            Err(Poisoned)
+        ));
+        drop(w);
+        let (mut w, items) = restored(&d).unwrap();
+        assert_eq!(items, [1, 2]);
+        assert_eq!(w.base.lsn, if stage == "after-rename" { 10 } else { 5 });
+        put(&mut w, 3, "3:tx");
+        snapshot(&mut w, 3);
+        drop(w);
+        assert_eq!(restored(&d).unwrap().1, [1, 2, 3])
+    }
+}
+
+#[test]
+fn torn_suffix_rolls_forward_after_checkpoint() {
+    let d = Temp::new();
+    let mut w = d.create(8192);
+    put(&mut w, 1, "1:tx");
+    snapshot(&mut w, 1);
+    put(&mut w, 2, "2:tx");
+    w.file.set_len(w.end - 1).unwrap();
+    drop(w);
+    let (mut w, items) = restored(&d).unwrap();
+    assert_eq!(items, [1]);
+    assert_eq!(w.last_lsn(), 9);
+    assert_eq!(w.pending(), Some("2:tx"));
+    assert!(matches!(w.checkpoint_token(), Err(Pending)));
+    let receipt = w.finish(2, "2:tx", [2; 32]).unwrap();
+    assert_eq!(receipt.last_lsn, 10);
+    assert_eq!(receipt.generation, 1);
+    assert_eq!(receipt.writer_epoch, 2);
+    snapshot(&mut w, 2);
+    drop(w);
+    let (mut w, items) = restored(&d).unwrap();
+    assert_eq!(items, [1, 2]);
+    w.last_lsn = u64::MAX - 4;
+    assert!(matches!(
+        w.prepare(3, "3:tx", Append, [3; 32], b"x"),
+        Err(Full)
+    ));
+}

@@ -95,10 +95,10 @@ worker-termination barriers have a dedicated conformance gate.
 ## Experimental native Rust journal
 
 On Unix hosts (Rust 1.89+), enable the `native-journal` Cargo feature for
-`durability::writer::JournalWriter`. This is a separate, single-segment
+`durability::writer::JournalWriter`. This is a separate, opt-in
 storage primitive, not a change to the Node adapter, Wasm, or live ACKs.
-It neither interprets the opaque redo payload nor implements projections,
-checkpoint rotation, pruning, or replication.
+It does not interpret opaque payloads or implement projections, pruning,
+or replication.
 
 1. `create` takes a **new** private directory, a program ID, a unique
    writer-domain ID and a byte limit (up to 256 MiB). Use a local filesystem
@@ -113,8 +113,8 @@ checkpoint rotation, pruning, or replication.
    before calling `finish` with that exact sequence, ID and digest. Only
    no-trim plans are supported. The writer reserves space for the decision
    up front and syncs through `Clean` before returning a finish receipt.
-   A full segment refuses new work; it never recycles acknowledged bytes.
-3. On startup or an uncertain write, discard the old writer and `open` with
+   A full segment refuses new work until explicit rotation.
+3. On startup or an uncertain write, drop the writer and `open_with_checkpoint` with
    the same namespace. Replay into private, disposable state. Verify payloads
    and their digests; reject invalid data in the callback. Discard that state
    on **any** error. Only a structurally incomplete final frame is truncated.
@@ -124,9 +124,38 @@ checkpoint rotation, pruning, or replication.
    proofs of current replica ownership.
 
 Open takes the directory lock, streams one frame at a time, re-syncs the
-accepted prefix, and persists a new writer epoch. The in-memory validator
-retains transaction metadata, not payload history; the segment cap bounds
-both journal bytes and the number of retained IDs. Append checks file
+accepted prefix, and persists a new writer epoch. Append checks file
 identity and length without rereading prior frames. This does not detect
 external same-length rewrites during a lease or rollback to an older valid
 directory. Tests cover process crashes, not hardware power loss.
+
+### Explicit checkpoint and rotation
+
+After new work reaches `Clean`, take `writer.checkpoint_token()?` **before**
+snapshotting. Build and verify a nonempty, self-contained snapshot through
+the token's LSN and transaction sequence. Include native and host state,
+ownership, reference and cleanup ledgers, retained results, and any private
+bytes still needed. Do not reference either reusable journal file. The
+writer checks integrity and freshness, **not** semantic completeness.
+Call `writer.rotate(&token, &snapshot)?`. A pending transaction, intervening
+append, previous rotation, different writer or reopen invalidates the token.
+
+The inactive slot (`journal` or `journal.b`) gets a checksummed checkpoint
+prefix, then a fresh journal suffix. Rotation syncs the slot and directory,
+syncs a replacement manifest, renames it over `segment`, and syncs the
+directory again. Only the manifest selects a generation. Never fall back
+to the older slot on corruption. After a disk error, drop and reopen.
+Offsets in receipts are generation-local; LSNs and sequences do not reset.
+
+`open_with_checkpoint` delivers `Replay::Checkpoint` once if present, then
+`Replay::Record` for the suffix. Validate both in the hidden sink. Original
+unrotated directories still work with `open`; it rejects rotated directories.
+No automatic conversion or deletion of application data occurs.
+
+Each of the two slots allows up to 256 MiB for the checkpoint (including
+identity metadata) plus the configured journal limit. Recovery loads one
+checkpoint into memory. Prefer IDs of the form `<sequence>:<nonce>`: after
+the first rotation a canonical decimal u64 prefix before a colon must match
+the sequence, so the high-water mark prevents reuse without retaining every
+ID. Other IDs require exact, permanent fences. If those or the snapshot
+outgrow the cap, rotation returns `Full` without replacing the active slot.
