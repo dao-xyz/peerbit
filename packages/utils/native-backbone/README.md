@@ -159,3 +159,51 @@ the first rotation a canonical decimal u64 prefix before a colon must match
 the sequence, so the high-water mark prevents reuse without retaining every
 ID. Other IDs require exact, permanent fences. If those or the snapshot
 outgrow the cap, rotation returns `Full` without replacing the active slot.
+
+### Compact native projections
+
+`durability::writer::projection::ProjectionJournal` owns one separate
+directory and its hidden state. Use `create` once, `commit` with an ordered
+slice of `Change` values, `rotate` explicitly after clean work, and `open` to
+recover. Do not mix with other journal payloads. There is no migration,
+automatic rotation, host I/O, block pruning, or change to live replication.
+
+- `Block(cid, bytes)` admits each signed EntryV0 once, parents first. Commit
+  and replay check the CID and signature and rebuild the graph in insertion
+  order. The snapshot keeps the signed bytes, not a second graph or the
+  historical transactions that wrote them.
+- `Put(table, key, bytes)` and `Delete(table, key)` update ordered native
+  indexes. Keys are nonempty; at most 65,536 changes per transaction.
+  Coordinate rows must decode and match their key. Signer rows must use
+  the native signer encoding. Document, host, reference and retained-result
+  values are opaque. Read current values through `rows(table)?.entries()`;
+  operation counters are transient, not recovery watermarks.
+- The caller must authorize and supply **all** durable effects as changes,
+  including ownership, references, tombstones, cleanup and results where
+  required. Signer framing does not authorize a document operation. Use
+  this only for self-contained, no-trim writes, not external projections
+  that need a separate publication barrier.
+- On open, the writer verifies the snapshot namespace and watermarks,
+  restores current rows, applies the suffix privately and finishes any
+  valid interrupted prepare before exposing state. Drop and reopen after
+  uncertain I/O. A checkpoint must fit the existing in-memory and on-disk
+  limits above. Overwrites compact; live blocks and retained facts still
+  consume space. `Full` is possible even immediately after rotation if the
+  next transaction exceeds the configured suffix capacity.
+
+Run the manual native comparison from this package on a local filesystem:
+
+```sh
+cargo test --locked --release --features native-journal --lib \
+  durability::writer::projection::bench::sustained_writes -- \
+  --ignored --exact --nocapture --test-threads=1
+```
+
+Each policy writes the same eight keys in turn (384 durable transactions
+of 4 or 64 KiB, three interleaved orders). Compare `plain` (no switch),
+`history` (test-only full redo snapshots), and `compact` (current rows).
+The latter two rotate every 16 writes and leave a final 16-write suffix.
+Elapsed time includes all 23 rotations, encoding and sync. The benchmark
+checks recovered state after each run and reports reopen time separately.
+`disk` sums final logical file lengths; `total_payload` sums checkpoint
+payload bytes. This is a local storage comparison, not P2P throughput.

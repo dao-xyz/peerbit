@@ -332,7 +332,9 @@ fn encode_document_signer_fact(fact: &DocumentPreviousSignerFact) -> Vec<u8> {
     out
 }
 
-fn decode_document_signer_fact(bytes: &[u8]) -> Result<DocumentPreviousSignerFact, BackboneError> {
+pub(crate) fn decode_document_signer_fact(
+    bytes: &[u8],
+) -> Result<DocumentPreviousSignerFact, BackboneError> {
     let mut offset = 0usize;
     let head = read_encoded_string(bytes, &mut offset, "document signer head")?;
     let public_key = read_bytes(bytes, &mut offset, "document signer public key")?;
