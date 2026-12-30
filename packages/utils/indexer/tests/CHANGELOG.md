@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.0.0
+
+### Major Changes
+
+- [#1622](https://github.com/dao-xyz/peerbit/pull/1622) [`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Look up and write the documents of a received message together, with one query and one transaction. A new device syncs 21,000 entries in 4.3 instead of 5.0 seconds with the default engine.
+  - When two versions of a document were written without knowing of each other, a device that got both in one message, or at the same time, could show the older one and never corrected that. Changes to one document are now applied one after another, and the newest version wins.
+  - A document that can not be transformed or stored does not keep the others of a message out of the index.
+  - Every index has `getMany(ids, options?)`, which reads several rows by id. It replaces `withOrderedWriteSession`, which only the SQLite index had.
+  - `putBatch` of the SQLite index writes all rows or none. Before, it committed every 64 rows.
+  - `DocumentIndex.putManyWithContext` returns an outcome for each document. `DocumentIndex.put` is gone, use `putWithContext`.
+
+### Patch Changes
+
+- [#1613](https://github.com/dao-xyz/peerbit/pull/1613) [`1121f51`](https://github.com/dao-xyz/peerbit/commit/1121f51c8310995e14fd5502cd3d9b845f2823b3) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Check that every indexer returns stored values unchanged, including nested, optional and polymorphic ones.
+
+- Updated dependencies [[`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555)]:
+  - @peerbit/indexer-interface@4.0.0
+
 ## 3.0.17
 
 ### Patch Changes

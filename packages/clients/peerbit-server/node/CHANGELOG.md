@@ -1,5 +1,15 @@
 # Changelog
 
+## 8.0.48
+
+### Patch Changes
+
+- Updated dependencies [[`7ed1171`](https://github.com/dao-xyz/peerbit/commit/7ed11715f92f7bcb14b73f54c0becaae7522eeed), [`20692dc`](https://github.com/dao-xyz/peerbit/commit/20692dc377f568ffee72154c0ca30ea44703628d), [`3c9310a`](https://github.com/dao-xyz/peerbit/commit/3c9310ab219fed9bda0f19988f23ff13ec2a90d2), [`7ec1afd`](https://github.com/dao-xyz/peerbit/commit/7ec1afd603f90f7cff9eefa0ef307dcf6d4a3d58), [`be81710`](https://github.com/dao-xyz/peerbit/commit/be81710f66e8fd21d661514505971c10c41ba915)]:
+  - @peerbit/blocks@4.3.9
+  - @peerbit/program@6.0.74
+  - @peerbit/pubsub@5.4.18
+  - peerbit@5.4.17
+
 ## 8.0.47
 
 ### Patch Changes

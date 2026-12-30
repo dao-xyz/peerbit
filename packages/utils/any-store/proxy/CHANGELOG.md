@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.97
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @peerbit/canonical-client@1.1.77
+  - @peerbit/canonical-host@1.0.97
+
 ## 1.0.96
 
 ### Patch Changes

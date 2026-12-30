@@ -1,5 +1,39 @@
 # Changelog
 
+## 4.0.0
+
+### Major Changes
+
+- [#1622](https://github.com/dao-xyz/peerbit/pull/1622) [`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Look up and write the documents of a received message together, with one query and one transaction. A new device syncs 21,000 entries in 4.3 instead of 5.0 seconds with the default engine.
+  - When two versions of a document were written without knowing of each other, a device that got both in one message, or at the same time, could show the older one and never corrected that. Changes to one document are now applied one after another, and the newest version wins.
+  - A document that can not be transformed or stored does not keep the others of a message out of the index.
+  - Every index has `getMany(ids, options?)`, which reads several rows by id. It replaces `withOrderedWriteSession`, which only the SQLite index had.
+  - `putBatch` of the SQLite index writes all rows or none. Before, it committed every 64 rows.
+  - `DocumentIndex.putManyWithContext` returns an outcome for each document. `DocumentIndex.put` is gone, use `putWithContext`.
+
+- [#1623](https://github.com/dao-xyz/peerbit/pull/1623) [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Remove `scanKeyPrimitives`, an inventory of all keys that every write had to invalidate. The synchronizers that used it are gone.
+
+### Patch Changes
+
+- [#1615](https://github.com/dao-xyz/peerbit/pull/1615) [`01306eb`](https://github.com/dao-xyz/peerbit/commit/01306eb9bf77e371eaad47ace34b28a5f866f0c6) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Let SQLite collect 32 MB of changes in its write-ahead log before it copies them into the database file, instead of 4 MB, and don't force such a copy before every delivery receipt. Commits are synced to the log as before. Receiving a large log spends about 40% less time in commits.
+
+- [#1644](https://github.com/dao-xyz/peerbit/pull/1644) [`c4aec88`](https://github.com/dao-xyz/peerbit/commit/c4aec88f7f59e94540b001efcab45d1f46aca527) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Keep Node SQLite's advertised FULL durability settings across opens and reject durability barriers after a failed initialization. Prevent queued recovery from discarding pending changes after an uncertain Node or OPFS journal append.
+
+- [#1582](https://github.com/dao-xyz/peerbit/pull/1582) [`a0e54b8`](https://github.com/dao-xyz/peerbit/commit/a0e54b85451fcd7a063f1f7153e106a430326a74) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Index child rows by parent on open so full point reads, replacements and deletes do not scan child tables before the first query. Existing databases build missing indexes on first open.
+
+- [#1651](https://github.com/dao-xyz/peerbit/pull/1651) [`7fdd363`](https://github.com/dao-xyz/peerbit/commit/7fdd36356d42957b60d1d1a27d4fa31cfe559b1e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Wait for outstanding SQLite child reads after a sibling fails so later operations and durability barriers cannot overtake them on the same connection.
+
+- [#1613](https://github.com/dao-xyz/peerbit/pull/1613) [`1121f51`](https://github.com/dao-xyz/peerbit/commit/1121f51c8310995e14fd5502cd3d9b845f2823b3) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Read rows through a decoder compiled once per table, which makes opening a large log about a third faster. This also fixes values that were stored correctly but read back wrong: two inlined fields of the same class, and optional objects, polymorphic objects, 64-bit integers and bytes inside array elements. An optional inlined object that contains another inlined object can now be stored.
+
+- [#1611](https://github.com/dao-xyz/peerbit/pull/1611) [`bbe75c6`](https://github.com/dao-xyz/peerbit/commit/bbe75c63fc0dde267b223e153d93b9b755a2805e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Create one index per query shape instead of up to six column orders of it. SQLite writes every index with every row: writing 6,000 file versions through shared-fs takes 10.0 → 7.8 s, and the database shrinks from 34.9 to 26.2 MB. Queries also no longer hash their shape or time their indexes. Databases that already have the extra indexes keep them.
+
+- [#1633](https://github.com/dao-xyz/peerbit/pull/1633) [`497a414`](https://github.com/dao-xyz/peerbit/commit/497a414ac79b2cc71b0e0b2203aa64bdb3d8e20e) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Reject the Node SQLite durability barrier while a transaction is still open, so a failed rollback cannot cause uncommitted writes in another scope to be confirmed as durable.
+
+- [#1582](https://github.com/dao-xyz/peerbit/pull/1582) [`a0e54b8`](https://github.com/dao-xyz/peerbit/commit/a0e54b85451fcd7a063f1f7153e106a430326a74) Thanks [@peerbit-org](https://github.com/peerbit-org)! - Write large scalar vectors in bounded SQLite statements without exceeding the parameter limit. Reuse prepared statements across vector lengths while preserving element order and the enclosing write's rollback behavior.
+
+- Updated dependencies [[`e09bd37`](https://github.com/dao-xyz/peerbit/commit/e09bd3752307919dfff2c5d415f0b7854974174d), [`7f1a22a`](https://github.com/dao-xyz/peerbit/commit/7f1a22a45cb7240211983423c950b7ba9c153555)]:
+  - @peerbit/indexer-interface@4.0.0
+
 ## 3.0.26
 
 ### Patch Changes
