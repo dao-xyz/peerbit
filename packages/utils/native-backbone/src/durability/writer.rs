@@ -1,13 +1,18 @@
-//! Experimental single-segment, no-trim storage for a private Unix directory.
+//! Experimental bounded, no-trim storage for a private Unix directory.
 //!
 //! The caller owns the redo payload and all hidden projection work. A prepare
-//! receipt is NOT a commit. There is deliberately no migration, rotation or
-//! deletion: a full segment refuses new work before writing any part of it.
+//! receipt is NOT a commit. A full segment refuses new work until an explicit
+//! checkpoint covers the complete committed state.
 use super::*;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+mod checkpoint;
+use checkpoint::Base;
+pub use checkpoint::{CheckpointToken, Replay, MAX_CHECKPOINT_BYTES};
 
 #[cfg(test)]
 mod crash;
@@ -18,7 +23,7 @@ const JOURNAL: &str = "journal";
 const META: &str = "segment";
 const NEXT: &str = "segment.next";
 const OWNER: &str = "native-segment";
-/// Hard upper bound on the file and thus also on retained transaction IDs.
+/// Hard upper bound on journal frames per slot, excluding its checkpoint.
 pub const MAX_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
 const TAIL: [DurabilityPhase; 4] = [
     DurabilityPhase::NativeApplied,
@@ -33,6 +38,7 @@ pub enum WriterError {
     Journal(DurabilityJournalError),
     Busy,
     InvalidSegment,
+    StaleCheckpoint,
     Full,
     Pending,
     WrongTransaction,
@@ -68,6 +74,8 @@ pub struct JournalReceipt {
     pub plan_digest: [u8; 32],
     pub phase: DurabilityPhase,
     pub last_lsn: u64,
+    /// Physical offsets are only comparable within the same generation.
+    pub generation: u64,
     pub end_offset: u64,
 }
 
@@ -75,6 +83,7 @@ pub struct JournalWriter {
     directory: Lease,
     path: PathBuf,
     file: File,
+    base: Base,
     limit: u64,
     validator: TransactionValidator,
     pending: Option<String>,
@@ -85,6 +94,7 @@ pub struct JournalWriter {
 struct Lease {
     dir: File,
     pid: u32,
+    marker: Arc<()>,
 }
 
 impl Lease {
@@ -97,6 +107,7 @@ impl Lease {
         Ok(Self {
             dir,
             pid: std::process::id(),
+            marker: Arc::new(()),
         })
     }
 }
@@ -146,7 +157,12 @@ fn metadata(program: &[u8], domain: &str, limit: u64, epoch: u64) -> [u8; 48] {
     m
 }
 
-fn publish(dir: &Path, handle: &File, bytes: &[u8]) -> io::Result<()> {
+fn publish(
+    dir: &Path,
+    handle: &File,
+    bytes: &[u8],
+    mut step: impl FnMut(&'static str) -> io::Result<()>,
+) -> io::Result<()> {
     let target = dir.join(NEXT);
     // A failed previous open may have left an uninstalled temporary file.
     match fs::remove_file(&target) {
@@ -160,8 +176,11 @@ fn publish(dir: &Path, handle: &File, bytes: &[u8]) -> io::Result<()> {
         .open(&target)?;
     tmp.write_all(bytes)?;
     tmp.sync_all()?;
+    step("before-rename")?;
     fs::rename(target, dir.join(META))?;
-    handle.sync_all()
+    step("after-rename")?;
+    handle.sync_all()?;
+    step("published")
 }
 
 impl JournalWriter {
@@ -187,11 +206,17 @@ impl JournalWriter {
             .mode(0o600)
             .open(path.join(JOURNAL))?;
         file.sync_all()?;
-        publish(&path, &directory.dir, &metadata(program, domain, limit, 1))?;
+        publish(
+            &path,
+            &directory.dir,
+            &metadata(program, domain, limit, 1),
+            |_| Ok(()),
+        )?;
         Ok(Self {
             directory,
             path,
             file,
+            base: Base::default(),
             limit,
             validator: TransactionValidator::new(&cx)?,
             pending: None,
@@ -207,27 +232,32 @@ impl JournalWriter {
         path: &Path,
         program: &[u8],
         domain: &str,
-        visit: impl FnMut(&DurabilityJournalRecord) -> io::Result<()>,
+        mut visit: impl FnMut(&DurabilityJournalRecord) -> io::Result<()>,
+    ) -> Result<Self, WriterError> {
+        Self::open_with_checkpoint(path, program, domain, |event| match event {
+            Replay::Record(r) => visit(r),
+            Replay::Checkpoint { .. } => Err(io::Error::other("checkpoint-aware replay required")),
+        })
+    }
+
+    /// Validate and restore a snapshot, then stream committed and pending
+    /// suffix records into the caller's hidden state. Discard on any error.
+    pub fn open_with_checkpoint(
+        path: &Path,
+        program: &[u8],
+        domain: &str,
+        mut visit: impl FnMut(Replay<'_>) -> io::Result<()>,
     ) -> Result<Self, WriterError> {
         let path = std::path::absolute(path)?;
         let directory = Lease::acquire(&path)?;
-        let mut m = [0; 48];
-        let mut meta = File::open(path.join(META))?;
-        if meta.metadata()?.len() != 48 {
-            return Err(WriterError::InvalidSegment);
-        }
-        meta.read_exact(&mut m)?;
-        let limit = u64::from_le_bytes(m[..8].try_into().unwrap());
-        let epoch = u64::from_le_bytes(m[8..16].try_into().unwrap());
-        let cx = context(program, domain, epoch)?;
-        if limit == 0 || limit > MAX_SEGMENT_BYTES || m != metadata(program, domain, limit, epoch) {
-            return Err(WriterError::InvalidSegment);
-        }
+        let (base, limit, epoch) = Base::read(&path, program, domain)?;
+        let mut cx = context(program, domain, epoch)?;
         let next = epoch.checked_add(1).ok_or(WriterError::InvalidSegment)?;
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .append(true)
-            .open(path.join(JOURNAL))?;
+            .open(path.join(base.journal()))?;
+        base.restore(&mut file, &mut cx, &mut visit)?;
         let mut w = Self {
             directory,
             path,
@@ -235,15 +265,18 @@ impl JournalWriter {
             limit,
             validator: TransactionValidator::new(&cx)?,
             pending: None,
-            last_lsn: 0,
-            end: 0,
+            last_lsn: base.lsn,
+            end: base.length,
+            base,
             poisoned: false,
         };
-        w.recover(visit)?;
+        drop(cx);
+        w.recover(|r| visit(Replay::Record(r)))?;
         publish(
             &w.path,
             &w.directory.dir,
-            &metadata(program, domain, limit, next),
+            &w.base.manifest(program, domain, limit, next),
+            |_| Ok(()),
         )?;
         w.validator.current_writer_epoch = next;
         Ok(w)
@@ -254,7 +287,7 @@ impl JournalWriter {
         mut visit: impl FnMut(&DurabilityJournalRecord) -> io::Result<()>,
     ) -> Result<(), WriterError> {
         let size = self.file.metadata()?.len();
-        if size > self.limit {
+        if size < self.base.length || size > self.base.length + self.limit {
             return Err(WriterError::InvalidSegment);
         }
         while self.end < size {
@@ -268,7 +301,7 @@ impl JournalWriter {
             }
             self.file.read_exact(&mut header)?;
             let (len, _) = frame_lengths(&header, offset)?;
-            if self.end + len as u64 > self.limit {
+            if self.end + len as u64 > self.base.length + self.limit {
                 return Err(WriterError::InvalidSegment);
             }
             if len > remaining {
@@ -285,6 +318,7 @@ impl JournalWriter {
             // This version supports only serial transactions with empty no-trim markers.
             match r.phase {
                 DurabilityPhase::DurablePrepared if self.pending.is_none() => {
+                    self.check_id(&r.transaction_id, r.tx_sequence)?;
                     self.ensure_room(&r, len)?;
                     self.pending = Some(r.transaction_id.clone())
                 }
@@ -317,7 +351,7 @@ impl JournalWriter {
             return Err(WriterError::Busy);
         }
         let held = self.file.metadata()?;
-        let current = fs::symlink_metadata(self.path.join(JOURNAL))?;
+        let current = fs::symlink_metadata(self.path.join(self.base.journal()))?;
         if !held.is_file()
             || held.nlink() != 1
             || held.len() != size
@@ -331,7 +365,7 @@ impl JournalWriter {
     fn ensure_room(&self, r: &DurabilityJournalRecord, len: usize) -> Result<(), WriterError> {
         // All markers have the same encoded size, including after an epoch change.
         let required = len + TAIL.len() * (len - r.payload.len());
-        if self.end + required as u64 > self.limit
+        if self.end + required as u64 > self.base.length + self.limit
             || r.record_lsn.checked_add(TAIL.len() as u64).is_none()
         {
             return Err(WriterError::Full);
@@ -384,12 +418,16 @@ impl JournalWriter {
         if self.pending.is_some() {
             return Err(WriterError::Pending);
         }
-        if payload.len() > MAX_JOURNAL_BODY_LENGTH || payload.len() as u64 > self.limit - self.end {
+        if self.last_lsn.checked_add(5).is_none()
+            || payload.len() > MAX_JOURNAL_BODY_LENGTH
+            || payload.len() as u64 > self.limit + self.base.length - self.end
+        {
             return Err(WriterError::Full);
         }
         if id.len() > MAX_TRANSACTION_ID_LENGTH {
             return Err(DurabilityJournalError::TransactionIdTooLong(id.len()).into());
         }
+        self.check_id(id, seq)?;
         let mut r = self.record(seq, id, kind, digest);
         r.payload = payload.to_vec();
         let bytes = encode_journal_frame(&r)?;
@@ -454,7 +492,7 @@ impl JournalWriter {
     ) -> Result<JournalReceipt, WriterError> {
         // No later operation may use the tentative validator on uncertain outcome.
         self.poisoned = true;
-        if self.end + bytes.len() as u64 > self.limit {
+        if self.end + bytes.len() as u64 > self.base.length + self.limit {
             return Err(WriterError::Full);
         }
         self.check_file(self.end)?;
@@ -471,6 +509,7 @@ impl JournalWriter {
             plan_digest: r.plan_digest,
             phase: r.phase,
             last_lsn: self.last_lsn,
+            generation: self.base.generation,
             end_offset: self.end,
         })
     }
