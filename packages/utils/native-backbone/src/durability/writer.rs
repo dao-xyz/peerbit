@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod checkpoint;
+pub mod projection;
 use checkpoint::Base;
 pub use checkpoint::{CheckpointToken, Replay, MAX_CHECKPOINT_BYTES};
 
@@ -38,6 +39,7 @@ pub enum WriterError {
     Journal(DurabilityJournalError),
     Busy,
     InvalidSegment,
+    InvalidProjection,
     StaleCheckpoint,
     Full,
     Pending,

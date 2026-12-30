@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use DurabilityOperationKind::Append;
 use WriterError::*;
 
-struct Temp(PathBuf);
+pub(super) struct Temp(pub(super) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "peerbit-rust-{}-{}",

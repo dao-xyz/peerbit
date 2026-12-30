@@ -194,7 +194,7 @@ impl JournalWriter {
         }
         Ok(())
     }
-    fn namespace(&self) -> (&[u8], &str) {
+    pub(super) fn namespace(&self) -> (&[u8], &str) {
         (
             self.validator.program_id.as_deref().unwrap(),
             self.validator.writer_domain_id.as_deref().unwrap(),
