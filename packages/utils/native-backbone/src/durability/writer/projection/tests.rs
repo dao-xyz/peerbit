@@ -142,10 +142,9 @@ fn refuses_non_projection_redo_and_checkpoints_without_rewriting_them() {
     }
 }
 
-#[test]
-fn signed_block_survives_without_redo_and_rejects_bad_signatures() {
+pub(in crate::durability::writer) fn signed_block() -> (&'static str, Vec<u8>) {
     // Signed EntryV0 ("a", gid "x"). Both CIDs below match their bytes.
-    let mut block: Vec<u8> = vec![
+    let block: Vec<u8> = vec![
         0, 0, 0, 62, 0, 0, 0, 0, 0, 32, 0, 0, 0, 234, 74, 108, 99, 226, 156, 82, 10, 190, 245, 80,
         123, 19, 46, 197, 249, 149, 71, 118, 174, 190, 190, 123, 146, 66, 30, 234, 105, 20, 70,
         210, 44, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 120, 0, 0, 0, 0, 0, 0, 0, 0, 6,
@@ -158,6 +157,12 @@ fn signed_block_survives_without_redo_and_rejects_bad_signatures() {
         210, 44, 0, 0,
     ];
     let cid = "zb2rhXKP3TTRNfeiTvSsT6PsCJwwVnu4fQcpHhLKhtqVeNh1P";
+    (cid, block)
+}
+
+#[test]
+fn signed_block_survives_without_redo_and_rejects_bad_signatures() {
+    let (cid, mut block) = signed_block();
     let invalid = "zb2rhY1RfneX379191k3xdf15BAwRGH6S99B4tFBCfcVXURtq";
     let d = Temp::new();
     let mut w = ProjectionJournal::create(&d.0, b"p", "d", 8192).unwrap();
@@ -180,13 +185,18 @@ fn signed_block_survives_without_redo_and_rejects_bad_signatures() {
 
 #[test]
 fn pending_suffix_is_private_until_roll_forward_finishes() {
-    for torn in [false, true] {
+    let (cid, bytes) = signed_block();
+    for (torn, packed) in [(false, false), (true, false), (false, true), (true, true)] {
         let d = Temp::new();
         let mut w = ProjectionJournal::create(&d.0, b"p", "d", 8192).unwrap();
         w.commit(2, "2:tx", Append, &[Put(Document, "k", b"old")])
             .unwrap();
-        w.rotate().unwrap();
-        let payload = codec::redo(&[Put(Document, "k", b"new")]).unwrap();
+        if packed {
+            w.rotate_packed().unwrap();
+        } else {
+            w.rotate().unwrap();
+        }
+        let payload = codec::redo(&[Block(cid, &bytes), Put(Document, "k", b"new")]).unwrap();
         let digest = Sha256::digest(&payload).into();
         w.writer
             .prepare(8, "8:tx", Append, digest, &payload)
@@ -198,10 +208,19 @@ fn pending_suffix_is_private_until_roll_forward_finishes() {
             w.writer.file.set_len(receipt.end_offset - 1).unwrap();
         }
         drop(w);
-        for _ in 0..2 {
-            let w = open(&d);
+        for pass in 0..2 {
+            let mut w = open(&d);
             assert_eq!(w.last_lsn(), 10);
             assert_eq!(w.rows(Document).unwrap().entries()["k"], b"new");
+            assert_eq!(w.blocks().unwrap().entries()[cid], bytes);
+            if packed {
+                let path = d.0.join("blocks.pack");
+                if pass == 0 {
+                    assert!(fs::read(&path).unwrap().is_empty());
+                    w.rotate().unwrap();
+                }
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
         }
     }
 }
@@ -212,13 +231,19 @@ fn rejects_stale_and_noncanonical_snapshots_even_with_valid_outer_checksum() {
     let mut w = ProjectionJournal::create(&d.0, b"p", "d", 8192).unwrap();
     w.commit(1, "1:tx", Append, &[Put(Document, "k", b"old")])
         .unwrap();
-    let stale =
-        codec::snapshot(&w.state, b"p", "d", &w.writer.checkpoint_token().unwrap()).unwrap();
+    let stale = codec::snapshot(
+        &w.state,
+        b"p",
+        "d",
+        &w.writer.checkpoint_token().unwrap(),
+        false,
+    )
+    .unwrap();
     w.commit(4, "4:tx", Append, &[Put(Document, "k", b"new")])
         .unwrap();
     let fresh = w.writer.checkpoint_token().unwrap();
-    let bytes = codec::snapshot(&w.state, b"p", "d", &fresh).unwrap();
-    let check = |bytes: &[u8]| codec::restore(bytes, b"p", "d", 10, 4);
+    let bytes = codec::snapshot(&w.state, b"p", "d", &fresh, false).unwrap();
+    let check = |bytes: &[u8]| codec::restore(bytes, &d.0, b"p", "d", 10, 4);
     for i in 0..bytes.len() {
         assert!(check(&bytes[..i]).is_err());
     }
@@ -226,12 +251,139 @@ fn rejects_stale_and_noncanonical_snapshots_even_with_valid_outer_checksum() {
     let row = codec::redo(&[Put(Document, "k", b"new")]).unwrap();
     let dupe = [&bytes[..bytes.len() - 1], &row[8..]].concat();
     assert!(check(&dupe).is_err());
-    assert!(codec::restore(&bytes, b"q", "d", 10, 4).is_err());
-    assert!(codec::restore(&bytes, b"p", "d", 10, 5).is_err());
+    assert!(codec::restore(&bytes, &d.0, b"q", "d", 10, 4).is_err());
+    assert!(codec::restore(&bytes, &d.0, b"p", "d", 10, 5).is_err());
     let mut bad = bytes.clone();
     bad[bytes.len() - 14] = 99;
     assert!(check(&bad).is_err());
     w.writer.rotate(&fresh, &stale).unwrap();
     drop(w);
     assert!(ProjectionJournal::open(&d.0, b"p", "d").is_err());
+}
+
+fn packed_fixture(d: &Temp) -> ProjectionJournal {
+    let mut j = ProjectionJournal::create(&d.0, b"p", "d", 8192).unwrap();
+    let (cid, bytes) = signed_block();
+    j.commit(1, "1:x", Append, &[Block(cid, &bytes)]).unwrap();
+    j.rotate_packed().unwrap();
+    j
+}
+
+#[test]
+fn replacing_a_live_pack_fences_writes() {
+    let d = Temp::new();
+    let mut w = packed_fixture(&d);
+    let path = d.0.join("blocks.pack");
+    fs::rename(&path, d.0.join("old")).unwrap();
+    fs::write(&path, signed_block().1).unwrap();
+    assert!(w.commit(2, "2:x", Append, &[Put(Host, "k", b"v")]).is_err());
+    assert_eq!(w.last_lsn(), 5);
+    assert!(matches!(w.rotate(), Err(WriterError::Poisoned)));
+}
+
+#[test]
+fn rejects_missing_corrupt_or_aliased_pack_without_fallback() {
+    let d = Temp::new();
+    drop(packed_fixture(&d));
+    let path = d.0.join("blocks.pack");
+    let meta = fs::read(d.0.join(META)).unwrap();
+    let original = fs::read(&path).unwrap();
+    let other = d.0.join("other");
+    fs::rename(&path, &other).unwrap();
+    let rejected = || {
+        assert!(ProjectionJournal::open(&d.0, b"p", "d").is_err());
+        assert_eq!(fs::read(d.0.join(META)).unwrap(), meta);
+    };
+    rejected();
+    assert!(!path.exists());
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    rejected();
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&other, &path).unwrap();
+    rejected();
+    fs::remove_file(&path).unwrap();
+    let mut corrupt = original.clone();
+    corrupt[10] ^= 1;
+    for bytes in [corrupt, original[..original.len() - 1].to_vec()].iter() {
+        fs::write(&path, bytes).unwrap();
+        rejected();
+        assert_eq!(fs::read(&path).unwrap(), *bytes);
+    }
+    fs::write(&path, &original).unwrap();
+    assert_eq!(open(&d).blocks().unwrap().entries().len(), 1);
+}
+
+#[test]
+fn validate_suffix_before_discarding_an_orphan_tail() {
+    let d = Temp::new();
+    let mut w = packed_fixture(&d);
+    w.commit(2, "2:x", Append, &[Put(Host, "k", b"v")]).unwrap();
+    let slot = d.0.join(w.writer.base.journal());
+    drop(w);
+    let path = d.0.join("blocks.pack");
+    let bytes = fs::read(&path).unwrap();
+    let mut abandoned = bytes.clone();
+    abandoned.extend_from_slice(b"partial append");
+    fs::write(&path, &abandoned).unwrap();
+    let journal = fs::read(&slot).unwrap();
+    let mut broken = journal.clone();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&slot, broken).unwrap();
+    assert!(ProjectionJournal::open(&d.0, b"p", "d").is_err());
+    assert_eq!(fs::read(&path).unwrap(), abandoned);
+    fs::write(&slot, journal).unwrap();
+    let mut w = open(&d);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(w.rows(Host).unwrap().entries()["k"], b"v");
+    w.rotate().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn explicit_conversion_retries_only_an_abandoned_prefix() {
+    let d = Temp::new();
+    let (cid, bytes) = signed_block();
+    let mut w = ProjectionJournal::create(&d.0, b"p", "d", 8192).unwrap();
+    w.commit(1, "1:x", Append, &[Block(cid, &bytes)]).unwrap();
+    w.rotate().unwrap();
+    w.commit(2, "2:x", Append, &[Put(Host, "k", b"v")]).unwrap();
+    let path = d.0.join("blocks.pack");
+    assert!(!path.exists());
+    assert!(w
+        .rotate_packed_with(|s| if s == "before-rename" {
+            Err(io::Error::other("stop"))
+        } else {
+            Ok(())
+        })
+        .is_err());
+    drop(w);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(&path, b"foreign").unwrap();
+    let mut w = open(&d);
+    assert_eq!(w.blocks().unwrap().entries()[cid], bytes);
+    assert!(w.rotate_packed().is_err());
+    drop(w);
+    assert_eq!(fs::read(&path).unwrap(), b"foreign");
+    fs::write(&path, &bytes[..77]).unwrap();
+    let mut w = open(&d);
+    w.rotate_packed().unwrap();
+    for n in 3..=6 {
+        drop(w);
+        w = open(&d);
+        assert_eq!(w.graph().unwrap().heads(Some("x")), [cid]);
+        w.commit(n, &format!("{n}:x"), Append, &[Put(Host, "k", &[n as u8])])
+            .unwrap();
+        w.rotate_packed_with(|stage| {
+            assert!(!stage.starts_with("pack-"));
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(w);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    for slot in ["journal", "journal.b"] {
+        let data = fs::read(d.0.join(slot)).unwrap();
+        assert!(!data.windows(bytes.len()).any(|x| x == bytes));
+    }
+    assert_eq!(open(&d).rows(Host).unwrap().entries()["k"], [6]);
 }

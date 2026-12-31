@@ -170,7 +170,7 @@ automatic rotation, host I/O, block pruning, or change to live replication.
 
 - `Block(cid, bytes)` admits each signed EntryV0 once, parents first. Commit
   and replay check the CID and signature and rebuild the graph in insertion
-  order. The snapshot keeps the signed bytes, not a second graph or the
+  order. The default snapshot keeps the signed bytes, not a second graph or the
   historical transactions that wrote them.
 - `Put(table, key, bytes)` and `Delete(table, key)` update ordered native
   indexes. Keys are nonempty; at most 65,536 changes per transaction.
@@ -190,6 +190,36 @@ automatic rotation, host I/O, block pruning, or change to live replication.
   limits above. Overwrites compact; live blocks and retained facts still
   consume space. `Full` is possible even immediately after rotation if the
   next transaction exceeds the configured suffix capacity.
+
+#### Optional packed checkpoints
+
+Call `rotate_packed()?` after a clean transaction to switch explicitly
+from inline snapshots (`PBPRJ01`) to `PBPRJ02`. Future `rotate()` calls
+stay packed, including after reopen. Older readers cannot use this format.
+There is no automatic conversion or downgrade. Keep the whole directory
+together and private; never edit or share its reserved `blocks.pack` file.
+
+The checkpoint stores ordered CIDs and lengths plus current rows. Signed
+bytes stay in the normal self-contained redo until covered by a checkpoint.
+Rotation appends only newly covered bytes to the pack and syncs it before
+publishing the slot. After conversion, row-only rotations skip pack writes
+and sync. The returned size counts checkpoint payload only, not pack growth.
+
+The selected generation owns an immutable prefix. Open revalidates every
+covered block and parent edge, replays the suffix and completes pending work
+before truncating any unpublished tail. Missing or damaged referenced data
+fails closed. Before the first packed switch, an interrupted attempt can
+leave one unreferenced pack; inline recovery ignores it. Explicit retry
+requires an exact prefix of the verified blocks. External modification
+during a lease is unsupported; bytes are not rehashed on every commit.
+
+This is still an in-memory, no-trim projection. Budget for **512 MiB** of
+packed blocks, the checkpoint limit above and a separate journal suffix.
+The cap applies at rotation, not admission: additional signed writes can
+remain recoverable in the suffix but make future rotations return `Full`.
+Do not use this for unbounded history.
+
+#### Manual comparison
 
 Run the manual native comparison from this package on a local filesystem:
 
