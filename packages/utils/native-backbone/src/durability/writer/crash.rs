@@ -1,4 +1,5 @@
 //! Exercise the real OS lease, unclean shutdown and replay, without sleeps.
+use super::projection::{tests::signed_block, Change, ProjectionJournal, Table};
 use super::{JournalWriter, Replay, WriterError};
 use crate::durability::{DurabilityOperationKind, DurabilityPhase::*};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -10,6 +11,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DIRECTORY: &str = "PEERBIT_WRITER_CRASH_DIRECTORY";
 const POINT: &str = "PEERBIT_WRITER_CRASH_POINT";
+
+// Signed EntryV0 referencing signed_block() as its only parent.
+const CHILD_CID: &str = "zb2rhYkrskZYS8vzFugGhhUz5mjQ7puDWDmBJ1DGKags1Cm5E";
+const CHILD: &[u8] = &[
+    0, 0, 0, 115, 0, 0, 0, 0, 0, 32, 0, 0, 0, 234, 74, 108, 99, 226, 156, 82, 10, 190, 245, 80,
+    123, 19, 46, 197, 249, 149, 71, 118, 174, 190, 190, 123, 146, 66, 30, 234, 105, 20, 70, 210,
+    44, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 120, 1, 0, 0, 0, 49, 0, 0, 0, 122, 98,
+    50, 114, 104, 88, 75, 80, 51, 84, 84, 82, 78, 102, 101, 105, 84, 118, 83, 115, 84, 54, 80, 115,
+    67, 74, 119, 119, 86, 110, 117, 52, 102, 81, 99, 112, 72, 104, 76, 75, 104, 116, 113, 86, 101,
+    78, 104, 49, 80, 0, 0, 0, 0, 6, 0, 0, 0, 0, 1, 0, 0, 0, 97, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0,
+    103, 0, 0, 0, 0, 64, 0, 0, 0, 16, 222, 101, 248, 16, 26, 71, 67, 11, 240, 225, 89, 106, 57, 4,
+    175, 103, 138, 1, 236, 28, 14, 113, 176, 55, 216, 112, 103, 221, 68, 117, 64, 161, 236, 126,
+    88, 17, 95, 163, 85, 55, 223, 197, 67, 232, 41, 254, 43, 43, 158, 43, 128, 88, 32, 84, 169,
+    228, 215, 16, 146, 220, 136, 89, 7, 0, 234, 74, 108, 99, 226, 156, 82, 10, 190, 245, 80, 123,
+    19, 46, 197, 249, 149, 71, 118, 174, 190, 190, 123, 146, 66, 30, 234, 105, 20, 70, 210, 44, 0,
+    0,
+];
 
 fn await_kill() -> ! {
     println!("writer-ready");
@@ -27,6 +45,35 @@ fn child() {
     };
     let dir = PathBuf::from(dir);
     let point = std::env::var(POINT).unwrap();
+    if let Some(target) = point.strip_prefix("packed-") {
+        let mut writer = ProjectionJournal::create(&dir, b"program", "domain", 65536).unwrap();
+        let kind = DurabilityOperationKind::Append;
+        let (cid, bytes) = signed_block();
+        writer
+            .commit(
+                1,
+                "1:tx",
+                kind,
+                &[
+                    Change::Block(cid, &bytes),
+                    Change::Put(Table::Document, "k", b"v"),
+                ],
+            )
+            .unwrap();
+        writer.rotate_packed().unwrap();
+        writer
+            .commit(2, "2:tx", kind, &[Change::Block(CHILD_CID, CHILD)])
+            .unwrap();
+        writer
+            .rotate_packed_with(|stage| {
+                if stage == target {
+                    await_kill();
+                }
+                Ok(())
+            })
+            .unwrap();
+        panic!("missing packed rotation boundary: {target}");
+    }
     if let Some(target) = point.strip_prefix("rotate-") {
         let mut writer = JournalWriter::create(&dir, b"program", "domain", 65536).unwrap();
         append(&mut writer, 1);
@@ -191,6 +238,52 @@ fn kill_during_rotation_preserves_one_authority_and_allows_append() {
         kill_at(&dir, &format!("rotate-{point}"));
         append(&mut recovered(&dir, switched, 1), 2);
         drop(recovered(&dir, switched, 2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn kill_during_packed_rotation_preserves_acknowledged_blocks() {
+    let (cid, bytes) = signed_block();
+    for (stage, generation) in [
+        ("pack-written", 1),
+        ("pack-synced", 1),
+        ("before-rename", 1),
+        ("after-rename", 2),
+        ("published", 2),
+    ] {
+        let dir = fresh_dir();
+        kill_at(&dir, &format!("packed-{stage}"));
+        let open = || ProjectionJournal::open(&dir, b"program", "domain").unwrap();
+        let mut w = open();
+        assert_eq!(w.last_lsn(), 10);
+        assert_eq!(w.rows(Table::Document).unwrap().entries()["k"], b"v");
+        assert_eq!(w.blocks().unwrap().entries()[cid], bytes, "{stage}");
+        let pack = dir.join("blocks.pack");
+        assert_eq!(w.blocks().unwrap().entries()[CHILD_CID], CHILD, "{stage}");
+        let both = [bytes.as_slice(), CHILD].concat();
+        let expected = if generation == 1 { &bytes } else { &both };
+        assert_eq!(&std::fs::read(&pack).unwrap(), expected, "{stage}");
+        let receipt = w
+            .commit(
+                3,
+                "3:tx",
+                DurabilityOperationKind::Append,
+                &[Change::Delete(Table::Document, "k")],
+            )
+            .unwrap();
+        assert_eq!(receipt.generation, generation, "{stage}");
+        w.rotate_packed().unwrap();
+        drop(w);
+        // Either the inline suffix was packed on retry, or the published
+        // prefix was retained. Neither path should append another copy.
+        assert_eq!(std::fs::read(&pack).unwrap(), both);
+        let w = open();
+        assert_eq!(w.last_lsn(), 15);
+        assert!(w.rows(Table::Document).unwrap().entries().is_empty());
+        assert_eq!(w.blocks().unwrap().entries()[cid], bytes);
+        assert_eq!(w.graph().unwrap().heads(None), [CHILD_CID]);
+        drop(w);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

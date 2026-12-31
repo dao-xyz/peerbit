@@ -230,6 +230,19 @@ impl JournalWriter {
         &mut self,
         token: &CheckpointToken,
         payload: &[u8],
+        step: impl FnMut(&'static str) -> io::Result<()>,
+    ) -> Result<(), WriterError> {
+        self.rotate_staged(token, payload, |_, _| Ok(()), step)
+    }
+
+    pub(super) fn rotate_staged(
+        &mut self,
+        token: &CheckpointToken,
+        payload: &[u8],
+        stage: impl FnOnce(
+            &Path,
+            &mut dyn FnMut(&'static str) -> io::Result<()>,
+        ) -> Result<(), WriterError>,
         mut step: impl FnMut(&'static str) -> io::Result<()>,
     ) -> Result<(), WriterError> {
         let current = self.checkpoint_token()?;
@@ -292,6 +305,9 @@ impl JournalWriter {
             return Err(WriterError::StaleCheckpoint);
         }
 
+        // Stage any referenced immutable data under the checked lease. The
+        // directory barrier below covers both it and the new journal slot.
+        stage(&self.path, &mut step)?;
         let target = self.path.join(base.journal());
         match fs::remove_file(&target) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),

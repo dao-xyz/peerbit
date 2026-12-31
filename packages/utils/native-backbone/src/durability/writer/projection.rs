@@ -10,8 +10,9 @@ use WriterError::InvalidProjection;
 #[cfg(test)]
 mod bench;
 mod codec;
+mod pack;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Ordered native fact tables. Coordinates and signer facts use native
 /// encodings. Document, host, reference and result bytes are caller-defined.
@@ -47,6 +48,7 @@ pub enum Change<'a> {
 struct State {
     graph: LogGraphIndex,
     blocks: DurableIndexState,
+    pack: Option<pack::Pack>,
     tables: [DurableIndexState; TABLES.len()],
 }
 
@@ -148,9 +150,10 @@ impl ProjectionJournal {
     /// Rebuild privately, including a possible pending redo. Only return the
     /// projection once the exact transaction has been synced through Clean.
     pub fn open(path: &Path, program: &[u8], domain: &str) -> Result<Self, WriterError> {
+        let path = std::path::absolute(path)?;
         let mut state = State::default();
         let mut pending = None;
-        let mut writer = JournalWriter::open_with_checkpoint(path, program, domain, |event| {
+        let mut writer = JournalWriter::open_with_checkpoint(&path, program, domain, |event| {
             match event {
                 Replay::Checkpoint {
                     payload,
@@ -158,7 +161,7 @@ impl ProjectionJournal {
                     tx_sequence,
                     ..
                 } => {
-                    state = codec::restore(payload, program, domain, last_lsn, tx_sequence)
+                    state = codec::restore(payload, &path, program, domain, last_lsn, tx_sequence)
                         .map_err(io::Error::other)?;
                 }
                 Replay::Record(r) if r.phase == DurabilityPhase::DurablePrepared => {
@@ -177,6 +180,9 @@ impl ProjectionJournal {
         })?;
         if let Some((seq, id, digest)) = pending {
             writer.finish(seq, &id, digest)?;
+        }
+        if let Some(pack) = &state.pack {
+            pack.reclaim(&path)?;
         }
         Ok(Self { writer, state })
     }
@@ -224,6 +230,12 @@ impl ProjectionJournal {
         changes: &[Change<'_>],
     ) -> Result<(JournalReceipt, Vec<u8>), WriterError> {
         self.readable()?;
+        if let Some(pack) = &self.state.pack {
+            if let Err(e) = pack.verify(&self.writer.path) {
+                self.writer.poisoned = true;
+                return Err(e);
+            }
+        }
         let redo = codec::redo(changes)?;
         let graph = self.state.validate(changes)?;
         let digest = Sha256::digest(&redo).into();
@@ -234,10 +246,35 @@ impl ProjectionJournal {
 
     /// Synchronously install the current state and return its encoded size.
     pub fn rotate(&mut self) -> Result<usize, WriterError> {
+        if self.state.pack.is_some() {
+            return self.rotate_packed();
+        }
         let token = self.writer.checkpoint_token()?;
         let (program, domain) = self.writer.namespace();
-        let data = codec::snapshot(&self.state, program, domain, &token)?;
+        let data = codec::snapshot(&self.state, program, domain, &token, false)?;
         self.writer.rotate(&token, &data)?;
+        Ok(data.len())
+    }
+
+    /// Opt in to an immutable block pack. Future rotations stay packed.
+    /// Returns checkpoint payload bytes, excluding newly packed blocks.
+    pub fn rotate_packed(&mut self) -> Result<usize, WriterError> {
+        self.rotate_packed_with(|_| Ok(()))
+    }
+
+    pub(super) fn rotate_packed_with(
+        &mut self,
+        step: impl FnMut(&'static str) -> io::Result<()>,
+    ) -> Result<usize, WriterError> {
+        let token = self.writer.checkpoint_token()?;
+        let (program, domain) = self.writer.namespace();
+        let data = codec::snapshot(&self.state, program, domain, &token, true)?;
+        self.writer.rotate_staged(
+            &token,
+            &data,
+            |dir, step| pack::Pack::stage(&mut self.state.pack, dir, &self.state.blocks, step),
+            step,
+        )?;
         Ok(data.len())
     }
 }
